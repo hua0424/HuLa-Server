@@ -694,7 +694,7 @@ public class AgentCommandService {
             AgentCommand.Result previous = uncertain ? JSON.convertValue(p.getResult(), AgentCommand.Result.class) : null;
             mergeBinding(p.getResult(), callback);
             mergeEffect(p.getRequest(), p.getResult(), callback.getEffect());
-            validateEvidence(p.getRequest(), p.getResult(), callback.getStatus());
+            validateEvidence(p.getRequest(), p.getResult(), callback);
             if (uncertain && !ack && !reconcile) { feedback(decode(raw)); return decode(raw).getResult(); }
             if (ack) {
                 if (!uncertain) p.getResult().setPhase("accepted"); // A lost ACK can pin IDs, never erase unknown.
@@ -901,8 +901,9 @@ public class AgentCommandService {
         }
         result.setEffect(effect);
     }
-    private static void validateEvidence(AgentCommand.Request request, AgentCommand.Result result, String status) {
+    private static void validateEvidence(AgentCommand.Request request, AgentCommand.Result result, AgentCommand.Callback callback) {
         if (!execution(request)) return;
+        String status = callback.getStatus();
         String capability = request.getCapabilityId();
         AgentCommand.NativeRef ref = result.getNativeRef(); AgentCommand.Effect effect = result.getEffect();
         if (skill(capability) && ref != null && ref.getInputId() != null && ref.getParentId() != null
@@ -910,6 +911,13 @@ public class AgentCommandService {
         if (Set.of("accepted", "completed").contains(status) && (skill(capability) || "session.compact".equals(capability))) {
             if (ref == null || result.getGeneration() == null) throw new BizException("invalid_command_result");
             if (skill(capability) && ref.getInputId() == null) throw new BizException("invalid_command_result");
+            if (skill(capability) && "codex".equals(callback.getFramework())) {
+                // Codex correlates a native input item to its thread/turn, not an assistant message's parent.
+                var supplied = callback.getNativeRef();
+                if (callback.getGeneration() == null || supplied == null || supplied.getTurnId() == null || supplied.getInputId() == null
+                        || ref.getMessageId() != null || ref.getParentId() != null) throw new BizException("invalid_command_result");
+                return;
+            }
         }
         if (!"completed".equals(status)) return;
         if (skill(capability)) {

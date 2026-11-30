@@ -310,6 +310,19 @@ class AgentCommandServiceTest {
         var wrongParent = nativeCallback("\"status\":\"completed\",\"generation\":\"old\",\"nativeRef\":{\"sessionId\":\"s1\",\"inputId\":\"u1\",\"messageId\":\"same-http-assistant\",\"parentId\":\"u2\"}");
         assertThrows(BizException.class, () -> service.complete(wrongParent)); verifyNoInteractions(chat);
     }
+    @Test void codexSkillNeedsItsOwnThreadTurnAndInputOnCompletionNotAnAssistantMessage() throws Exception {
+        var r = request("invoke"); r.setCapabilityId("skill:fixture"); service.submit(r);
+        String binding = "\"generation\":\"1\",\"nativeRef\":{\"sessionId\":\"thread\",\"turnId\":\"turn\",\"inputId\":\"item\"}";
+        var done = nativeCallback("\"status\":\"completed\"," + binding);
+        assertThrows(BizException.class, () -> service.complete(done), "untagged adapters still need message/parent evidence");
+        service.complete(nativeCallback("\"status\":\"accepted\",\"phase\":\"accepted\",\"framework\":\"codex\"," + binding));
+        assertThrows(BizException.class, () -> service.complete(nativeCallback("\"status\":\"completed\",\"framework\":\"codex\"")), "ACK alone is not terminal evidence");
+        assertThrows(BizException.class, () -> service.complete(nativeCallback("\"status\":\"completed\",\"framework\":\"codex\"," + binding.replace("\"turn\"", "\"different\""))));
+        verifyNoInteractions(chat);
+        var result = service.complete(nativeCallback("\"status\":\"completed\",\"framework\":\"codex\"," + binding));
+        assertEquals("completed", result.getStatus()); assertNull(result.getNativeRef().getMessageId()); assertNull(result.getNativeRef().getParentId());
+        verify(chat).sendMsg(any(), eq(11L));
+    }
     @Test void modelSelectionHasTypedNextRequestEffectWithoutInventingNativeSession() throws Exception {
         var r = request("invoke"); r.setCapabilityId("model.set");
         r.setParameters(Map.of("providerId", "p", "modelId", "org/model")); service.submit(r);

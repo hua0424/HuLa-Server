@@ -24,6 +24,7 @@ public final class AgentCommand {
     @Data
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class Callback {
+        private String framework;
         private String requestId;
         private String roomId;
         private String status;
