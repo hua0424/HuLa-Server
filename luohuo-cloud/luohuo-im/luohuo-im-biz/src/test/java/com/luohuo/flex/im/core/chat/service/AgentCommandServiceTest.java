@@ -343,6 +343,22 @@ class AgentCommandServiceTest {
         assertEquals("completed", service.complete(oldDone).getStatus());
         ContextUtil.setUid(11L); assertEquals("s2", service.get("reset-1").getEffect().getSessionId());
     }
+    @Test void codexCompactCompletionCarriesTheNativeItemAndTurnNotASyntheticSummary() throws Exception {
+        var r = request("invoke"); r.setCapabilityId("session.compact"); service.submit(r);
+        String evidence = "\"status\":\"completed\",\"generation\":\"1\",\"nativeRef\":{\"sessionId\":\"thread\",\"turnId\":\"turn\"},"
+                + "\"effect\":{\"kind\":\"compact\",\"controlId\":\"item\",\"summary\":false}";
+        assertThrows(BizException.class, () -> service.complete(nativeCallback(evidence)));
+        String codex = "\"framework\":\"codex\"," + evidence;
+        // A prior ACK pins IDs; it cannot supply a missing locator for the final item.
+        service.complete(nativeCallback(codex.replace("\"status\":\"completed\"", "\"status\":\"accepted\",\"phase\":\"accepted\"")));
+        for (String invalid : List.of(codex.replace(",\"turnId\":\"turn\"", ""), codex.replace("\"controlId\":\"item\",", ""),
+                codex.replace("\"summary\":false", "\"summary\":false,\"summaryId\":\"invented\"")))
+            assertThrows(BizException.class, () -> service.complete(nativeCallback(invalid)));
+        verifyNoInteractions(chat);
+        var result = service.complete(nativeCallback(codex));
+        assertEquals("completed", result.getStatus()); assertEquals("item", result.getEffect().getControlId());
+        assertFalse(result.getEffect().getSummary()); assertNull(result.getEffect().getSummaryId());
+    }
     @Test void compactHttpSuccessCannotReplaceSummaryEvidence() throws Exception {
         var r = request("invoke"); r.setCapabilityId("session.compact"); service.submit(r);
         var noEvidence = nativeCallback("\"status\":\"completed\",\"generation\":\"g1\",\"nativeRef\":{\"sessionId\":\"s1\"}");

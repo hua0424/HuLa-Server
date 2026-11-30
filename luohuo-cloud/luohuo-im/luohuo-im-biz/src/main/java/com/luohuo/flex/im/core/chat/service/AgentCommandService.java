@@ -923,7 +923,12 @@ public class AgentCommandService {
         if (skill(capability)) {
             if (ref.getMessageId() == null || !Objects.equals(ref.getInputId(), ref.getParentId())) throw new BizException("invalid_command_result");
         } else if ("session.compact".equals(capability)) {
-            if (effect == null || !Boolean.TRUE.equals(effect.getSummary()) || effect.getSummaryId() == null)
+            if ("codex".equals(callback.getFramework())) {
+                // The terminal native contextCompaction item has an ID, but Codex supplies no summary message.
+                if (callback.getGeneration() == null || callback.getNativeRef() == null || callback.getNativeRef().getTurnId() == null
+                        || callback.getEffect() == null || callback.getEffect().getControlId() == null
+                        || !Boolean.FALSE.equals(effect.getSummary()) || effect.getSummaryId() != null) throw new BizException("invalid_command_result");
+            } else if (effect == null || !Boolean.TRUE.equals(effect.getSummary()) || effect.getSummaryId() == null)
                 throw new BizException("invalid_command_result");
         } else if ("session.reset".equals(capability)) {
             if (effect == null || ref != null && Objects.equals(ref.getSessionId(), effect.getSessionId())
