@@ -42,6 +42,7 @@ public class AgentCommandService {
     /** aichatoverview#505: 主人审批窗口固定 60s，不因重复提交/刷新/GET 续期。 */
     private static final long APPROVAL_MS = 60_000;
     private static final String APPROVAL_PENDING = "pending";
+    private static final String CODEX_COMPACT_SUBMITTED = "native_compact_submitted_outcome_unconfirmed";
     private static final DefaultRedisScript<Long> CAS = new DefaultRedisScript<>(
             "if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end " +
             "local ttl=redis.call('PTTL',KEYS[1]); if ttl<=0 then return 0 end " +
@@ -681,37 +682,49 @@ public class AgentCommandService {
                 if (!execution(p.getRequest())) return expired.getResult();
                 continue;
             }
-            String oldStatus = p.getResult().getStatus();
+            String oldStatus = p.getResult().getStatus(), oldError = p.getResult().getError();
             boolean uncertain = "unknown".equals(oldStatus) && execution(p.getRequest());
             boolean reconcile = uncertain && Boolean.TRUE.equals(callback.getReconciled())
                     && Set.of("completed", "failed", "noop").contains(callback.getStatus());
-            if (!"accepted".equals(oldStatus) && !uncertain || "authorization_changed".equals(p.getResult().getError())) {
+            if (!"accepted".equals(oldStatus) && !uncertain || "authorization_changed".equals(oldError)) {
                 feedback(p); return p.getResult();
             }
             try { authorize(p); }
             catch (BizException revoked) { return finish(raw, "unknown", null, null, "authorization_changed").getResult(); }
-            // Preserve the first uncertain receipt before journal evidence fills previously missing IDs.
-            AgentCommand.Result previous = uncertain ? JSON.convertValue(p.getResult(), AgentCommand.Result.class) : null;
+            boolean compactSubmitted = codexCompactSubmitted(p, callback) && (!uncertain || oldError == null
+                    || Set.of("command_timeout", "dispatch_unknown", "native_timeout", "native_request_failed").contains(oldError));
+            boolean lateSubmission = uncertain && compactSubmitted;
+            // Freeze the first feedback's body and receipt before adding any late evidence to GET.
+            if ((reconcile || lateSubmission) && p.getPreviousResult() == null)
+                p.setPreviousResult(JSON.convertValue(p.getResult(), AgentCommand.Result.class));
+            // Approval's 0 means no native record at probe time; the plugin admits only generation 1 in that case.
+            if (compactSubmitted) mergeId("0".equals(p.getGeneration()) ? "1" : p.getGeneration(), callback.getGeneration());
             mergeBinding(p.getResult(), callback);
             mergeEffect(p.getRequest(), p.getResult(), callback.getEffect());
             validateEvidence(p.getRequest(), p.getResult(), callback);
-            if (uncertain && !ack && !reconcile) { feedback(decode(raw)); return decode(raw).getResult(); }
+            if (uncertain && !ack && !reconcile && !lateSubmission) { feedback(decode(raw)); return decode(raw).getResult(); }
             if (ack) {
                 if (!uncertain) p.getResult().setPhase("accepted"); // A lost ACK can pin IDs, never erase unknown.
+            } else if (compactSubmitted) {
+                outcome(p, "unknown", null, "已提交；压缩结果未确认，不会自动重发。", CODEX_COMPACT_SUBMITTED);
             } else {
                 if (reconcile) {
-                    p.setPreviousResult(previous); p.setPreviousFeedbackMessageId(p.getFeedbackMessageId());
+                    p.setPreviousFeedbackMessageId(p.getFeedbackMessageId());
                     p.setFeedbackMessageId(null); p.getResult().setReconciled(true);
                 }
                 JsonNode catalog = "discover".equals(p.getRequest().getOperation()) && "completed".equals(callback.getStatus())
                         ? policyCatalog(p, callback.getCatalog()) : null;
                 outcome(p, callback.getStatus(), catalog,
-                        Set.of("completed", "noop").contains(callback.getStatus()) ? safeText(callback.getText(), 2000)
+                        Set.of("completed", "noop").contains(callback.getStatus()) && !CODEX_COMPACT_SUBMITTED.equals(callback.getError())
+                                ? safeText(callback.getText(), 2000)
                                 : "unknown".equals(callback.getStatus()) && "ambiguous_compaction".equals(callback.getError())
                                 ? "已观察到原生压缩，但无法确认属于本次请求；不会自动重发。" : null,
                         safeError(callback.getError()));
             }
-            if (save(raw, p)) { feedback(p); return p.getResult(); }
+            if (save(raw, p)) {
+                if (!lateSubmission) feedback(p);
+                return p.getResult();
+            }
         }
         throw new BizException("command_store_busy");
     }
@@ -846,6 +859,13 @@ public class AgentCommandService {
         AgentCommand.Result result = p.getResult();
         result.setStatus(status); result.setPhase("outcome"); result.setCatalog(catalog); result.setText(text); result.setError(error);
         result.setReceiptRevision(result.getReceiptRevision() == null ? 1 : result.getReceiptRevision() + 1);
+    }
+    private static boolean codexCompactSubmitted(Pending p, AgentCommand.Callback callback) {
+        return CODEX_COMPACT_SUBMITTED.equals(callback.getError()) && "codex".equals(callback.getFramework())
+                && "invoke".equals(p.getRequest().getOperation()) && "session.compact".equals(p.getRequest().getCapabilityId())
+                && "unknown".equals(callback.getStatus()) && "outcome".equals(callback.getPhase())
+                && callback.getEffect() == null && p.getResult().getEffect() == null && callback.getGeneration() != null
+                && callback.getNativeRef() != null && callback.getNativeRef().getSessionId() != null;
     }
     private static String mergeId(String previous, String incoming) {
         if (incoming == null) return previous;
@@ -995,10 +1015,12 @@ public class AgentCommandService {
             for (int attempt = 0; attempt < 16; attempt++) {
                 String raw = requiredRaw(p.getTenant(), p.getRequest().getRequestId()); p = decode(raw);
                 if ("accepted".equals(p.getResult().getStatus())) return;
-                boolean previous = p.getPreviousResult() != null && p.getPreviousFeedbackMessageId() == null;
+                boolean reconciled = Boolean.TRUE.equals(p.getResult().getReconciled());
+                boolean previous = reconciled && p.getPreviousResult() != null && p.getPreviousFeedbackMessageId() == null;
                 if (!previous && p.getFeedbackMessageId() != null) return;
                 authorize(p);
-                AgentCommand.Result receipt = previous ? p.getPreviousResult() : p.getResult();
+                // A GET-only revision still uses the original private feedback receipt and message ID slot.
+                AgentCommand.Result receipt = previous || !reconciled && p.getPreviousResult() != null ? p.getPreviousResult() : p.getResult();
                 int revision = receipt.getReceiptRevision() == null ? 1 : receipt.getReceiptRevision();
                 Long messageId = sent.get(revision);
                 if (messageId == null) {

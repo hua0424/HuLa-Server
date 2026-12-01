@@ -14,6 +14,7 @@ import com.luohuo.flex.im.domain.vo.req.aiclaw.AgentCommand;
 import com.luohuo.flex.im.domain.vo.request.ChatMessageReq;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -359,6 +360,131 @@ class AgentCommandServiceTest {
         assertEquals("completed", result.getStatus()); assertEquals("item", result.getEffect().getControlId());
         assertFalse(result.getEffect().getSummary()); assertNull(result.getEffect().getSummaryId());
     }
+    private static final String CODEX_COMPACT_SUBMITTED = "native_compact_submitted_outcome_unconfirmed";
+    private static final String CODEX_COMPACT_SUBMITTED_TEXT = "已提交；压缩结果未确认，不会自动重发。";
+    private static final String CODEX_COMPACT_BINDING = "\"generation\":\"1\",\"nativeRef\":{\"sessionId\":\"thread\"}";
+
+    private AgentCommand.Callback codexCompactSubmitted() throws Exception {
+        return nativeCallback("\"framework\":\"codex\",\"status\":\"unknown\",\"phase\":\"outcome\",\"error\":\""
+                + CODEX_COMPACT_SUBMITTED + "\",\"text\":\"private native text\"," + CODEX_COMPACT_BINDING);
+    }
+
+    @Test void codexCompactSubmissionIsVisibleWithoutAckOrCompletionAndNeverResends() throws Exception {
+        var request = request("invoke"); request.setCapabilityId("session.compact"); service.submit(request);
+        var callback = codexCompactSubmitted();
+        var submitted = service.complete(callback);
+        assertEquals("unknown", submitted.getStatus()); assertEquals("outcome", submitted.getPhase());
+        assertEquals(CODEX_COMPACT_SUBMITTED, submitted.getError()); assertEquals(CODEX_COMPACT_SUBMITTED_TEXT, submitted.getText());
+        assertEquals("1", submitted.getGeneration()); assertEquals("thread", submitted.getNativeRef().getSessionId());
+        assertNull(submitted.getEffect()); assertEquals(1, submitted.getReceiptRevision());
+        assertEquals(submitted, service.complete(callback));
+        ContextUtil.setUid(11L);
+        assertEquals(submitted, service.get("req-1")); assertEquals(submitted, service.submit(request));
+        var sent = ArgumentCaptor.forClass(ChatMessageReq.class);
+        verify(chat).sendMsg(sent.capture(), eq(11L));
+        assertEquals("命令反馈 · req-1 · Agent 30 · unknown\n" + CODEX_COMPACT_SUBMITTED_TEXT, json.valueToTree(sent.getValue().getBody()).path("content").asText());
+        verify(push).submitPushMsg(argThat(ws -> !json.valueToTree(ws.getData()).path("reconcileOnly").asBoolean()), eq(30L), eq(11L));
+    }
+    @ParameterizedTest
+    @ValueSource(strings = {"framework", "capability", "generation", "nativeRef", "phase", "status", "effect"})
+    void codexCompactSubmissionCodeRequiresTheScopedOutcomeAndExplicitBinding(String missing) throws Exception {
+        var request = request("invoke");
+        request.setCapabilityId("capability".equals(missing) ? "session.reset" : "session.compact");
+        service.submit(request);
+        if (!"capability".equals(missing)) {
+            // Even a previous native ACK cannot substitute for exact binding in this callback.
+            service.complete(nativeCallback("\"status\":\"accepted\",\"phase\":\"accepted\"," + CODEX_COMPACT_BINDING));
+        }
+        var callback = codexCompactSubmitted();
+        switch (missing) {
+            case "framework" -> callback.setFramework("opencode");
+            case "generation" -> callback.setGeneration(null);
+            case "nativeRef" -> callback.setNativeRef(null);
+            case "phase" -> callback.setPhase(null);
+            case "status" -> callback.setStatus("noop"); // A marker in another outcome must not turn its text into public feedback.
+            case "effect" -> callback.setEffect(json.readValue("{\"kind\":\"compact\",\"controlId\":\"unconfirmed\",\"summary\":false}", AgentCommand.Effect.class));
+        }
+        assertEquals("native_request_failed", service.complete(callback).getError());
+        ContextUtil.setUid(11L);
+        assertNull(service.get("req-1").getText());
+        verify(chat).sendMsg(argThat(msg -> json.valueToTree(msg.getBody()).path("content").asText().endsWith("\nnative_request_failed")), eq(11L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lateCodexCompactSubmissionEnrichesGetWithoutReplacingTheFirstFeedback(boolean timeout) throws Exception {
+        var request = request("invoke"); request.setCapabilityId("session.compact"); service.submit(request);
+        if (timeout) pastDeadline();
+        else service.complete(nativeCallback("\"status\":\"unknown\",\"error\":\"generic native error\""));
+        ContextUtil.setUid(11L);
+        var first = service.get("req-1");
+        assertEquals(timeout ? "command_timeout" : "native_request_failed", first.getError());
+        assertEquals(1, first.getReceiptRevision());
+        var callback = codexCompactSubmitted();
+        var enriched = service.complete(callback);
+        assertEquals(first.getStatus(), enriched.getStatus()); assertEquals(first.getPhase(), enriched.getPhase());
+        assertEquals(CODEX_COMPACT_SUBMITTED, enriched.getError()); assertEquals(CODEX_COMPACT_SUBMITTED_TEXT, enriched.getText());
+        assertEquals(2, enriched.getReceiptRevision()); assertNull(enriched.getReconciled()); assertNull(enriched.getEffect());
+        assertEquals(enriched, service.complete(callback));
+        ContextUtil.setUid(11L);
+        assertEquals(enriched, service.get("req-1")); assertEquals(enriched, service.submit(request));
+        verify(chat).sendMsg(argThat(msg -> msg.getBody().toString().contains(first.getError())), eq(11L));
+        verify(push).submitPushMsg(argThat(ws -> !json.valueToTree(ws.getData()).path("reconcileOnly").asBoolean()), eq(30L), eq(11L));
+        assertEquals(123L, storedCommand().getFeedbackMessageId());
+
+        var done = nativeCallback("\"framework\":\"codex\",\"status\":\"completed\",\"reconciled\":true,\"generation\":\"1\","
+                + "\"nativeRef\":{\"sessionId\":\"thread\",\"turnId\":\"turn\"},\"effect\":{\"kind\":\"compact\",\"controlId\":\"item\",\"summary\":false}");
+        done.getNativeRef().setSessionId("wrong-thread");
+        assertThrows(BizException.class, () -> service.complete(done));
+        done.getNativeRef().setSessionId("thread"); done.setReconciled(false);
+        assertEquals(enriched, service.complete(done));
+        done.setReconciled(true);
+        var reconciled = service.complete(done);
+        assertEquals("completed", reconciled.getStatus()); assertEquals(3, reconciled.getReceiptRevision());
+        assertEquals(reconciled, service.complete(callback));
+        verify(chat, times(2)).sendMsg(any(), eq(11L));
+    }
+
+    @Test void lateCodexCompactSubmissionHonorsAuthorizationAndPinnedBinding() throws Exception {
+        var request = request("invoke"); request.setCapabilityId("session.compact"); service.submit(request);
+        var first = service.complete(nativeCallback("\"status\":\"unknown\"," + CODEX_COMPACT_BINDING));
+        var submitted = codexCompactSubmitted();
+        submitted.setGeneration("2"); assertThrows(BizException.class, () -> service.complete(submitted));
+        submitted.setGeneration("1"); submitted.getNativeRef().setSessionId("wrong-thread");
+        assertThrows(BizException.class, () -> service.complete(submitted));
+        submitted.getNativeRef().setSessionId("thread");
+        when(admission.admitGroupRun(30L, 20L, 1L, "epoch-1")).thenReturn(GroupRunAdmissionService.Admission.builder().outcome("DENIED").build());
+        assertEquals(first, service.complete(submitted));
+        verify(chat).sendMsg(any(), eq(11L));
+    }
+
+    @Test void lateCodexCompactSubmissionCannotChangeTheFirstFeedbackDuringACasRace() throws Exception {
+        var request = request("invoke"); request.setCapabilityId("session.compact"); service.submit(request); pastDeadline();
+        var submitted = codexCompactSubmitted();
+        var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        doAnswer(i -> {
+            ChatMessageReq message = i.getArgument(0);
+            assertEquals(storedCommand().getFeedbackReceiptId(), message.getRequestId());
+            assertEquals("命令反馈 · req-1 · Agent 30 · unknown\ncommand_timeout", json.valueToTree(message.getBody()).path("content").asText());
+            if (first.getAndSet(false)) {
+                ContextUtil.setUid(30L);
+                assertEquals(CODEX_COMPACT_SUBMITTED, service.complete(submitted).getError());
+                ContextUtil.setUid(11L);
+            }
+            return 123L;
+        }).when(chat).sendMsg(any(), eq(11L));
+        ContextUtil.setUid(11L); service.get("req-1");
+        assertEquals(CODEX_COMPACT_SUBMITTED, service.get("req-1").getError());
+        assertEquals(123L, storedCommand().getFeedbackMessageId());
+        verify(chat).sendMsg(any(), eq(11L));
+    }
+
+    private AgentCommandService.Pending storedCommand() throws Exception {
+        String raw = storage.entrySet().stream().filter(e -> e.getKey().startsWith("aiclaw:command:v1:"))
+                .findFirst().orElseThrow().getValue();
+        return json.readValue(raw, AgentCommandService.Pending.class);
+    }
+
     @Test void compactHttpSuccessCannotReplaceSummaryEvidence() throws Exception {
         var r = request("invoke"); r.setCapabilityId("session.compact"); service.submit(r);
         var noEvidence = nativeCallback("\"status\":\"completed\",\"generation\":\"g1\",\"nativeRef\":{\"sessionId\":\"s1\"}");
@@ -611,6 +737,35 @@ class AgentCommandServiceTest {
         var dispatch = json.valueToTree(sent.getAllValues().get(1));
         assertEquals("1", dispatch.path("data").path("context").path("expectedGeneration").asText());
         verify(chat).sendMsg(argThat(msg -> msg.getBody().toString().contains("主人已批准")), eq(11L));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,1,true", "0,2,false", "0,0,false", "2,1,false", "2,2,true"})
+    void approvedCodexCompactSubmissionMatchesActualGeneration(String frozen, String actual, boolean matches) throws Exception {
+        approvalPending("fp-compact", "session.compact");
+        if (!"0".equals(frozen)) storage.put("aiclaw:generation:v1:1:30:20", frozen);
+        var request = request("invoke"); request.setCapabilityId("session.compact");
+        assertEquals("pending", service.submit(request).getStatus());
+        probeAck("req-1", frozen);
+        asOwner();
+        assertEquals("accepted", service.approve("req-1").getStatus());
+        verify(push).submitPushMsg(argThat(ws -> frozen.equals(json.valueToTree(ws.getData()).path("context").path("expectedGeneration").asText())),
+                eq(30L), eq(11L));
+
+        var submitted = codexCompactSubmitted(); submitted.setGeneration(actual);
+        if (!matches) {
+            assertEquals("command_binding_conflict", assertThrows(BizException.class, () -> service.complete(submitted)).getMessage());
+            ContextUtil.setUid(11L);
+            assertEquals("accepted", service.get("req-1").getStatus());
+            return;
+        }
+        var result = service.complete(submitted);
+        assertEquals("unknown", result.getStatus()); assertEquals(CODEX_COMPACT_SUBMITTED, result.getError());
+        assertEquals(actual, result.getGeneration()); assertEquals("thread", result.getNativeRef().getSessionId());
+        ContextUtil.setUid(11L);
+        assertEquals(result, service.get("req-1"));
+        verify(push).submitPushMsg(argThat(ws -> json.valueToTree(ws.getData()).path("reconcileOnly").asBoolean()
+                && frozen.equals(json.valueToTree(ws.getData()).path("context").path("expectedGeneration").asText())), eq(30L), eq(11L));
     }
 
     @Test void ownerApprovalWhenAgentGoesOfflineReportsNoExecutionAndNeverRetries() {
@@ -1149,10 +1304,14 @@ class AgentCommandServiceTest {
     }
 
     private void approvalPending(String fingerprint) {
-        when(policies.decide(eq(30L), eq(0L), eq("model.list"), eq(11L), eq(false))).thenReturn(
+        approvalPending(fingerprint, "model.list");
+    }
+
+    private void approvalPending(String fingerprint, String capability) {
+        when(policies.decide(eq(30L), eq(0L), eq(capability), eq(11L), eq(false))).thenReturn(
                 AiclawCommandPolicyService.Decision.of(AiclawCommandPolicyService.Verdict.APPROVAL_REQUIRED, "required"));
         when(ownerCache.getOwnerUid(30L)).thenReturn(99L);
-        when(policies.snapshot(eq(30L), eq(0L), eq("model.list"), eq(11L), eq(false))).thenReturn(approvalSnapshot(fingerprint));
+        when(policies.snapshot(eq(30L), eq(0L), eq(capability), eq(11L), eq(false))).thenReturn(approvalSnapshot(fingerprint));
     }
 
     private AiclawCommandPolicyService.Snapshot approvalSnapshot(String fingerprint) {
