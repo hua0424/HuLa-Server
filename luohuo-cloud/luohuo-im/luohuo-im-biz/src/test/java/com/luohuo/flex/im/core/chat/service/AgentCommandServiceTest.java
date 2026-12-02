@@ -86,6 +86,7 @@ class AgentCommandServiceTest {
         // 脚本按 Lua 文本区分：CLOCK/ACCEPT/OBSERVE/GRANT/EXPIRE/CAS；TTL 用测试时钟解码。
         when(redis.execute(any(RedisScript.class), anyList(), any(), any())).thenAnswer(i -> redisScript(i));
         when(redis.execute(any(RedisScript.class), anyList(), any(), any(), any())).thenAnswer(i -> redisScript(i));
+        when(redis.execute(any(RedisScript.class), anyList(), any(), any(), any(), any())).thenAnswer(i -> redisScript(i));
         when(redis.execute(any(RedisScript.class), anyList(), any())).thenAnswer(i -> redisScript(i));
         when(push.submitPushMsg(any(), eq(30L), eq(11L))).thenReturn(PushSubmission.resolved(
                 PushSubmission.targetsOf("node", Map.of("device", 30L))));
@@ -1143,6 +1144,57 @@ class AgentCommandServiceTest {
                 eq(30L), eq(11L));
     }
 
+    @ParameterizedTest @ValueSource(booleans={false,true})
+    void completedResetPublishesNewGenerationBeforeTheNextApproval(boolean reconciled) throws Exception {
+        var first = request("invoke"); first.setCapabilityId("session.reset");
+        var policy = approvalSnapshot("fp-1");
+        when(ownerCache.getOwnerUid(30L)).thenReturn(99L);
+        when(policies.decide(30L, 0L, "session.reset", 11L, false)).thenReturn(policy.decision());
+        when(policies.snapshot(30L, 0L, "session.reset", 11L, false)).thenReturn(policy);
+        assertEquals("pending", service.submit(first).getStatus());
+        probeAck("req-1", "0");
+        asOwner();
+        assertEquals("accepted", service.approve("req-1").getStatus());
+        if (reconciled) {
+            pastDeadline();
+            ContextUtil.setUid(11L);
+            assertEquals("unknown", service.get("req-1").getStatus());
+        }
+        var reset = nativeCallback("\"status\":\"completed\",\"generation\":\"1\",\"effect\":{\"kind\":\"reset\",\"sessionId\":\"s2\",\"generation\":\"2\"}");
+        reset.setReconciled(reconciled);
+        assertEquals("completed", service.complete(reset).getStatus());
+
+        ContextUtil.setUid(11L);
+        var second = request("invoke"); second.setRequestId("req-2"); second.setCapabilityId("session.reset");
+        assertEquals("pending", service.submit(second).getStatus());
+        assertEquals("pending", probe("req-2", "2").getApprovalStatus());
+        asOwner();
+        assertEquals("accepted", service.approve("req-2").getStatus());
+        verify(push).submitPushMsg(argThat(ws -> {
+            var data = json.valueToTree(ws.getData());
+            return "req-2".equals(data.path("requestId").asText()) && !data.path("generationProbe").asBoolean()
+                    && "2".equals(data.path("context").path("expectedGeneration").asText());
+        }), eq(30L), eq(11L));
+    }
+
+    @Test void aLateFirstProbeCannotUndoAnAlreadyPublishedReset() throws Exception {
+        approvalPending("fp-1");
+        assertEquals("pending", service.submit(request("invoke")).getStatus());
+        var resetRequest = request("invoke"); resetRequest.setCapabilityId("session.reset"); resetRequest.setRequestId("reset-1");
+        assertEquals("accepted", service.submit(resetRequest).getStatus());
+        var reset = nativeCallback("\"status\":\"completed\",\"generation\":\"1\",\"effect\":{\"kind\":\"reset\",\"sessionId\":\"s2\",\"generation\":\"2\"}");
+        reset.setRequestId("reset-1");
+        assertEquals("completed", service.complete(reset).getStatus());
+        assertEquals("invalidated", probe("req-1", "1").getApprovalStatus());
+
+        ContextUtil.setUid(11L);
+        var fresh = request("invoke"); fresh.setRequestId("req-2");
+        assertEquals("pending", service.submit(fresh).getStatus());
+        assertEquals("pending", probe("req-2", "2").getApprovalStatus());
+        asOwner();
+        assertEquals("accepted", service.approve("req-2").getStatus());
+    }
+
     @Test void resetObservedBeforeSubmissionStillAllowsLegitimateApproval() {
         approvalPending("fp-1");
         storage.put("aiclaw:generation:epoch:v1:1:30:20", "1");
@@ -1501,28 +1553,35 @@ class AgentCommandServiceTest {
             }
             return 1L;
         }
-        if (script.contains("local known=old")) {                             // OBSERVE_MAX：终态只读对账的单调缓存
-            String generation = i.getArgument(2);
-            String old = storage.get(keys.get(0));
-            long epoch = storage.containsKey(keys.get(1)) ? Long.parseLong(storage.get(keys.get(1))) : 0L;
+        if (script.contains("local known=old")) {                             // OBSERVE_MAX / CAS_RESET
+            boolean reset = keys.size() == 3;
+            if (reset && (!Objects.equals(storage.get(keys.get(0)), i.getArgument(2))
+                    || ttl.getOrDefault(keys.get(0), 0L) <= clock)) return 0L;
+            String generationKey = keys.get(reset ? 1 : 0), epochKey = keys.get(reset ? 2 : 1);
+            String generation = i.getArgument(reset ? 4 : 2);
+            long retainMs = Long.parseLong(i.getArgument(reset ? 5 : 3));
+            String old = storage.get(generationKey);
+            long epoch = Long.parseLong(storage.getOrDefault(epochKey, "0"));
             long known = old == null ? -1 : Long.parseLong(old);
             long value = Long.parseLong(generation);
             if (value > 0 && value > known) {
-                storage.put(keys.get(0), generation);
-                ttl.put(keys.get(0), clock + Long.parseLong(i.getArgument(3)));
+                storage.put(generationKey, generation);
+                ttl.put(generationKey, clock + retainMs);
                 if (value >= 2) {
-                    epoch += 1;
-                    storage.put(keys.get(1), String.valueOf(epoch));
-                    ttl.put(keys.get(1), clock + Long.parseLong(i.getArgument(3)));
+                    storage.put(epochKey, String.valueOf(++epoch));
+                    ttl.put(epochKey, clock + retainMs);
                 }
             }
-            return epoch;
+            if (!reset) return epoch;
+            storage.put(keys.get(0), i.getArgument(3));
+            return 1L;
         }
         if (script.contains("tonumber(ARGV[1]) >= 2")) {                      // OBSERVE
             if (failObserve) { failObserve = false; throw new RuntimeException("observe down"); }
             String generation = i.getArgument(2);
             String old = storage.get(keys.get(0));
             long epoch = storage.containsKey(keys.get(1)) ? Long.parseLong(storage.get(keys.get(1))) : 0L;
+            if (script.contains("epoch ~= ARGV[3]") && epoch != Long.parseLong(i.getArgument(4))) return epoch;
             if ("0".equals(generation)) {
                 storage.remove(keys.get(0)); ttl.remove(keys.get(0));
             } else {

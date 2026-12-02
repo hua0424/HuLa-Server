@@ -43,10 +43,10 @@ public class AgentCommandService {
     private static final long APPROVAL_MS = 60_000;
     private static final String APPROVAL_PENDING = "pending";
     private static final String CODEX_COMPACT_SUBMITTED = "native_compact_submitted_outcome_unconfirmed";
-    private static final DefaultRedisScript<Long> CAS = new DefaultRedisScript<>(
-            "if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end " +
-            "local ttl=redis.call('PTTL',KEYS[1]); if ttl<=0 then return 0 end " +
-            "redis.call('SET',KEYS[1],ARGV[2],'PX',ttl); return 1", Long.class);
+    private static final String CHECK_CAS = "if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end " +
+            "local ttl=redis.call('PTTL',KEYS[1]); if ttl<=0 then return 0 end ";
+    private static final String WRITE_CAS = "redis.call('SET',KEYS[1],ARGV[2],'PX',ttl); return 1";
+    private static final DefaultRedisScript<Long> CAS = new DefaultRedisScript<>(CHECK_CAS + WRITE_CAS, Long.class);
     /**
      * aichatoverview#505: 只有正的 Redis 剩余期限允许批准、拒绝或失效；到点时 EXISTS 可能仍为 1。
      * 返回 -1 表示期限已结束或不可信，0 表示记录已变，1 表示成功。
@@ -83,6 +83,7 @@ public class AgentCommandService {
             "local old=redis.call('GET',KEYS[1]) " +
             "local epoch=redis.call('GET',KEYS[2]) " +
             "if not epoch then epoch='0' end " +
+            "if epoch ~= ARGV[3] then return tonumber(epoch) end " +
             "if ARGV[1] == '0' then redis.call('DEL',KEYS[1]) " +
             "else redis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2]) end " +
             "if tonumber(ARGV[1]) >= 2 and (not old or old ~= ARGV[1]) then " +
@@ -92,17 +93,22 @@ public class AgentCommandService {
      * aichatoverview#505: 终态回包的代次缓存只能单调前进。只读对账可能重放旧代次的 completed 终态，
      * 若用 OBSERVE 无条件 SET 会把已经前进的当前代次写回退、并让新请求的审批被误判失效。
      */
-    private static final DefaultRedisScript<Long> OBSERVE_MAX = new DefaultRedisScript<>(
-            "local old=redis.call('GET',KEYS[1]) " +
-            "local epoch=redis.call('GET',KEYS[2]) " +
-            "if not epoch then epoch='0' end " +
-            "local new=tonumber(ARGV[1]) " +
+    private static final String ADVANCE_GENERATION =
+            "local old=redis.call('GET',generationKey) " +
+            "local epoch=tonumber(redis.call('GET',epochKey) or '0') " +
+            "local new=tonumber(generation) " +
             "local known=old and tonumber(old) or nil " +
             "if new and new > 0 and (not known or new > known) then " +
-            "redis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2]) " +
-            "if new >= 2 then epoch=tostring(tonumber(epoch)+1) " +
-            "redis.call('SET',KEYS[2],epoch,'PX',ARGV[2]) end end " +
-            "return tonumber(epoch)", Long.class);
+            "if new >= 2 then epoch=epoch+1 end " +
+            "redis.call('SET',generationKey,generation,'PX',retention) " +
+            "if new >= 2 then redis.call('SET',epochKey,tostring(epoch),'PX',retention) end end ";
+    private static final DefaultRedisScript<Long> OBSERVE_MAX = new DefaultRedisScript<>(
+            "local generationKey,epochKey,generation,retention=KEYS[1],KEYS[2],ARGV[1],ARGV[2] " +
+            ADVANCE_GENERATION + "return epoch", Long.class);
+    // A new approval must never see a completed reset but freeze the old room epoch.
+    private static final DefaultRedisScript<Long> CAS_RESET = new DefaultRedisScript<>(CHECK_CAS +
+            "local generationKey,epochKey,generation,retention=KEYS[2],KEYS[3],ARGV[3],ARGV[4] " +
+            ADVANCE_GENERATION + WRITE_CAS, Long.class);
     private static final String EPOCH_KEY = "aiclaw:generation:epoch:v1:";
     private final GroupRunAdmissionMapper facts;
     private final GroupRunAdmissionService admission;
@@ -742,7 +748,7 @@ public class AgentCommandService {
                                 ? "已观察到原生压缩，但无法确认属于本次请求；不会自动重发。" : null,
                         safeError(callback.getError()));
             }
-            if (save(raw, p)) {
+            if (saveCallback(raw, p)) {
                 if (!lateSubmission) feedback(p);
                 return p.getResult();
             }
@@ -769,7 +775,8 @@ public class AgentCommandService {
                 return invalidateApproval(raw, p, "authorization_changed").getResult();
             }
             if (p.getGenerationEpoch() == null) return invalidateApproval(raw, p, "authorization_changed").getResult();
-            Long observed = observe(p.getTenant(), id(p.getRequest().getAiclawUid()), id(p.getRequest().getRoomId()), generation);
+            Long observed = observe(p.getTenant(), id(p.getRequest().getAiclawUid()), id(p.getRequest().getRoomId()),
+                    generation, p.getGenerationEpoch());
             if (observed == null || !observed.equals(p.getGenerationEpoch()))
                 return invalidateApproval(raw, p, "authorization_changed").getResult();
             p.setGeneration(generation);
@@ -793,11 +800,11 @@ public class AgentCommandService {
         return value != null && value == 1L;
     }
 
-    /** 观测代次并维护缓存/epoch；返回 null 表示观测失败（调用方按 fail-closed 处理）。 */
-    private Long observe(Long tenant, Long target, long roomId, String generation) {
+    /** 只允许原始 epoch 的探测更新缓存；返回 null 表示观测失败（调用方按 fail-closed 处理）。 */
+    private Long observe(Long tenant, Long target, long roomId, String generation, long expectedEpoch) {
         try {
             return redis.execute(OBSERVE, List.of(generationKey(tenant, target, roomId), epochKey(tenant, target, roomId)),
-                    generation, String.valueOf(RETENTION.toMillis()));
+                    generation, String.valueOf(RETENTION.toMillis()), String.valueOf(expectedEpoch));
         } catch (RuntimeException e) {
             log.warn("Command generation observe unavailable target={} room={}", target, roomId);
             return null;
@@ -869,6 +876,20 @@ public class AgentCommandService {
         Long value = redis.execute(EXPIRE, List.of(key(p.getTenant(), p.getRequest().getRequestId()),
                 approvalDeadlineKey(p.getTenant(), p.getRequest().getRequestId())), raw, encode(p));
         return value == null ? 0L : value;
+    }
+
+    private boolean saveCallback(String raw, Pending p) {
+        AgentCommand.Result result = p.getResult();
+        AgentCommand.Effect effect = result.getEffect();
+        if ("completed".equals(result.getStatus()) && "session.reset".equals(p.getRequest().getCapabilityId())
+                && effect != null && "reset".equals(effect.getKind()) && effect.getGeneration().matches("[1-9]\\d{0,18}")) {
+            Long tenant = p.getTenant(), target = id(p.getRequest().getAiclawUid());
+            long roomId = id(p.getRequest().getRoomId());
+            return Long.valueOf(1).equals(redis.execute(CAS_RESET,
+                    List.of(key(tenant, p.getRequest().getRequestId()), generationKey(tenant, target, roomId), epochKey(tenant, target, roomId)),
+                    raw, encode(p), effect.getGeneration(), String.valueOf(RETENTION.toMillis())));
+        }
+        return save(raw, p);
     }
 
     private boolean save(String raw, Pending p) {
