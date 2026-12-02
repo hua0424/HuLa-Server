@@ -54,6 +54,7 @@ class AgentCommandServiceTest {
         ContextUtil.setUid(11L); ContextUtil.setTenantId(1L);
         human = new User(); human.setId(11L); human.setTenantId(1L); human.setState(0); human.setUserType(3);
         when(facts.selectUser(11L)).thenReturn(human);
+        when(facts.selectUser(99L)).thenReturn(owner());
         room = new Room(); room.setId(20L); room.setType(2);
         when(facts.selectRoom(20L, 1L)).thenReturn(room);
         friend = new RoomFriend(); friend.setUid1(11L); friend.setUid2(30L);
@@ -222,6 +223,15 @@ class AgentCommandServiceTest {
         assertEquals("req-1", sent.getValue().getCommandFeedbackRequestId());
         assertTrue(sent.getValue().getBody().toString().contains("命令反馈 · req-1 · Agent 30 · offline"));
         service.get("req-1"); verify(chat, times(1)).sendMsg(any(), eq(11L));
+    }
+    @Test void offlineReceiptWriteFailureFallsBackToUnknownWithoutResending() {
+        when(push.submitPushMsg(any(), eq(30L), eq(11L))).thenReturn(PushSubmission.noTarget());
+        doThrow(new IllegalStateException("temporary receipt write failure")).doAnswer(this::redisScript)
+                .when(redis).execute(any(RedisScript.class), anyList(), any(), any());
+        var result = service.submit(request("invoke"));
+        assertEquals("unknown", result.getStatus());
+        assertEquals("dispatch_unknown", result.getError());
+        verify(push, times(1)).submitPushMsg(any(), eq(30L), eq(11L));
     }
     @Test void unknownCapabilitiesAndParametersNeverReachNative() {
         var r = request("invoke"); r.setParameters(Map.of("secret", "bad"));
@@ -723,6 +733,13 @@ class AgentCommandServiceTest {
         assertEquals("accepted", service.submit(direct).getStatus());
     }
 
+    private boolean isApprovedNotice(com.luohuo.flex.model.entity.WsBaseResp<?> ws) {
+        var payload = json.valueToTree(ws.getData());
+        return "commandApprovalResult".equals(ws.getType()) && "req-1".equals(payload.path("requestId").asText())
+                && "20".equals(payload.path("roomId").asText()) && "30".equals(payload.path("aiclawUid").asText())
+                && "11".equals(payload.path("callerUid").asText()) && "approved".equals(payload.path("approvalStatus").asText());
+    }
+
     @Test void ownerApprovesFrozenRequestExactlyOnceAndUnlocksViaWsAndMessage() {
         approvalPending("fp-1");
         assertEquals("pending", service.submit(request("invoke")).getStatus());
@@ -736,7 +753,11 @@ class AgentCommandServiceTest {
         verify(push, times(2)).submitPushMsg(sent.capture(), eq(30L), eq(11L));
         var dispatch = json.valueToTree(sent.getAllValues().get(1));
         assertEquals("1", dispatch.path("data").path("context").path("expectedGeneration").asText());
-        verify(chat).sendMsg(argThat(msg -> msg.getBody().toString().contains("主人已批准")), eq(11L));
+        var delivery = inOrder(push, chat);
+        delivery.verify(push).submitPushMsg(argThat(ws -> "invoke".equals(json.valueToTree(ws.getData()).path("operation").asText())),
+                eq(30L), eq(11L));
+        delivery.verify(push).submitPushMsg(argThat(this::isApprovedNotice), eq(11L), eq(99L));
+        delivery.verify(chat).sendMsg(argThat(msg -> msg.getBody().toString().contains("主人已批准")), eq(11L));
     }
 
     @ParameterizedTest
@@ -804,6 +825,48 @@ class AgentCommandServiceTest {
         assertTrue(approval.contains("主人已批准"));
         assertFalse(approval.contains("命令开始执行"), approval);
         assertTrue(execution.contains("离线") && execution.contains("未执行"), execution);
+    }
+
+    @Test void ownerApprovalWithUncertainDeliveryOnlyReconcilesTheOriginalRequest() {
+        var invoke = request("invoke");
+        invoke.setCapabilityId("session.reset");
+        var policy = approvalSnapshot("fp-1");
+        when(ownerCache.getOwnerUid(30L)).thenReturn(99L);
+        when(policies.decide(30L, 0L, "session.reset", 11L, false)).thenReturn(policy.decision());
+        when(policies.snapshot(30L, 0L, "session.reset", 11L, false)).thenReturn(policy);
+        assertEquals("pending", service.submit(invoke).getStatus());
+        probeAck("req-1", "1");
+        when(push.submitPushMsg(any(), eq(30L), eq(11L)))
+                .thenThrow(new IllegalStateException("submission outcome unresolved"))
+                .thenReturn(PushSubmission.resolved(PushSubmission.targetsOf("node", Map.of("device", 30L))));
+
+        asOwner();
+        var result = service.approve("req-1");
+        assertEquals("approved", result.getApprovalStatus());
+        assertEquals("unknown", result.getStatus());
+        assertEquals("dispatch_unknown", result.getError());
+        assertEquals(result, service.approve("req-1"));
+        verify(push, times(2)).submitPushMsg(any(), eq(30L), eq(11L));
+        verify(push).submitPushMsg(argThat(this::isApprovedNotice), eq(11L), eq(99L));
+        ContextUtil.setUid(11L);
+        assertEquals(result, service.get("req-1"));
+        verify(push, times(3)).submitPushMsg(any(), eq(30L), eq(11L));
+        assertEquals(result, service.submit(invoke));
+
+        var sent = ArgumentCaptor.forClass(com.luohuo.flex.model.entity.WsBaseResp.class);
+        verify(push, times(4)).submitPushMsg(sent.capture(), eq(30L), eq(11L));
+        var attempts = sent.getAllValues().stream().map(ws -> json.valueToTree(ws).path("data")).toList();
+        assertTrue(attempts.get(0).path("generationProbe").asBoolean());
+        var execution = attempts.get(1);
+        assertEquals("req-1", execution.path("requestId").asText());
+        assertEquals("invoke", execution.path("operation").asText());
+        assertFalse(execution.path("generationProbe").asBoolean());
+        assertFalse(execution.path("reconcileOnly").asBoolean());
+        for (var recovery : attempts.subList(2, 4)) {
+            assertTrue(recovery.path("reconcileOnly").asBoolean());
+            assertEquals("req-1", recovery.path("requestId").asText());
+        }
+        verify(chat, times(1)).sendMsg(argThat(msg -> msg.getBody().toString().contains("主人已批准")), eq(11L));
     }
 
     @Test void ownerRejectExpiresNeverDispatchAndNewRequestNeedsNewId() throws Exception {
@@ -880,6 +943,25 @@ class AgentCommandServiceTest {
         });
         asOwner();
         assertEquals("expired", service.approve("req-1").getApprovalStatus());
+        verify(push, never()).submitPushMsg(argThat(ws -> !json.valueToTree(ws.getData()).path("generationProbe").asBoolean()),
+                eq(30L), eq(11L));
+    }
+
+    @Test void policyDriftAtDeadlineCannotOverwriteExpiryDuringApproval() {
+        approvalPending("fp-1");
+        var pending = service.submit(request("invoke"));
+        assertEquals("pending", pending.getStatus());
+        probeAck("req-1", "1");
+        when(policies.snapshot(eq(30L), eq(0L), eq("model.list"), eq(11L), eq(false))).thenAnswer(i -> {
+            clock = pending.getExpiresAt();
+            return approvalSnapshot("fp-2");
+        });
+        asOwner();
+        var result = service.approve("req-1");
+        assertEquals("expired", result.getApprovalStatus());
+        assertEquals("approval_expired", result.getError());
+        assertEquals(pending.getExpiresAt(), result.getExpiresAt());
+        assertEquals("expired", service.reject("req-1").getApprovalStatus());
         verify(push, never()).submitPushMsg(argThat(ws -> !json.valueToTree(ws.getData()).path("generationProbe").asBoolean()),
                 eq(30L), eq(11L));
     }
@@ -1247,6 +1329,71 @@ class AgentCommandServiceTest {
                 eq(30L), eq(11L));
     }
 
+    @Test void doesNotCreateAnApprovalForAnAlreadyDisabledApprover() {
+        approvalPending("fp-1");
+        User disabled = owner();
+        disabled.setState(1);
+        when(facts.selectUser(99L)).thenReturn(disabled);
+
+        var failure = assertThrows(BizException.class, () -> service.submit(request("invoke")));
+
+        assertEquals("command_forbidden", failure.getMessage());
+        assertTrue(storage.isEmpty());
+        assertTrue(ttl.isEmpty());
+        verifyNoInteractions(push, chat, sets);
+    }
+
+    @Test void pendingReadInvalidatesAnIneligibleApproverEvenBeforeGenerationArrives() {
+        approvalPending("fp-1");
+        var pending = service.submit(request("invoke"));
+        assertEquals("pending", pending.getStatus());
+        User disabled = owner();
+        disabled.setState(1);
+        when(facts.selectUser(99L)).thenReturn(disabled);
+
+        var invalidated = service.get("req-1");
+
+        assertEquals("invalidated", invalidated.getApprovalStatus());
+        assertEquals("authorization_changed", invalidated.getError());
+        assertEquals(pending.getExpiresAt(), invalidated.getExpiresAt());
+        assertEquals(invalidated, service.submit(request("invoke")));
+        verify(push, never()).submitPushMsg(argThat(ws -> "invoke".equals(json.valueToTree(ws.getData())
+                .path("operation").asText())), eq(30L), eq(11L));
+    }
+
+    @Test void unknownApproverEligibilityDoesNotMaskKnownPolicyChange() {
+        approvalPending("fp-1");
+        var pending = service.submit(request("invoke"));
+        assertEquals("pending", pending.getStatus());
+        when(facts.selectUser(99L)).thenThrow(new IllegalStateException("account lookup unavailable"));
+        assertEquals("pending", service.get("req-1").getStatus());
+        when(policies.snapshot(30L, 0L, "model.list", 11L, false)).thenReturn(approvalSnapshot("fp-2"));
+        var invalidated = service.get("req-1");
+        assertEquals("invalidated", invalidated.getApprovalStatus());
+        assertEquals(pending.getExpiresAt(), invalidated.getExpiresAt());
+    }
+
+    @Test void ownerDisabledDuringApprovalDoesNotDispatch() {
+        approvalPending("fp-1");
+        var pending = service.submit(request("invoke"));
+        assertEquals("pending", pending.getStatus());
+        probeAck("req-1", "1");
+        asOwner();
+        User approver = owner();
+        when(facts.selectUser(99L)).thenReturn(approver);
+        beforeGrant = () -> approver.setState(1);
+
+        var result = service.approve("req-1");
+
+        assertEquals("invalidated", result.getApprovalStatus());
+        assertEquals("authorization_changed", result.getError());
+        assertEquals(pending.getExpiresAt(), result.getExpiresAt());
+        verify(push, never()).submitPushMsg(argThat(ws -> "invoke".equals(json.valueToTree(ws.getData())
+                .path("operation").asText())), eq(30L), eq(11L));
+        ContextUtil.setUid(11L);
+        assertEquals("invalidated", service.get("req-1").getApprovalStatus());
+    }
+
     @Test void approvedExecutionIsNotInvalidatedByLaterPolicyChangeOrApprovalTtl() {
         approvalPending("fp-1");
         assertEquals("pending", service.submit(request("invoke")).getStatus());
@@ -1395,14 +1542,19 @@ class AgentCommandServiceTest {
         Long recordTtl = ttl.get(command);
         if (recordTtl == null || recordTtl <= clock) return 0L;
         if (beforeGrant != null) beforeGrant.run();
-        Long deadlineTtl = ttl.get(keys.get(1));
-        boolean alive = deadlineTtl != null && deadlineTtl > clock;
-        if (script.contains("== 0 then return -1")) {           // GRANT：截止键存活才允许转态
-            if (!alive) return -1L;
+        String deadlineKey = keys.get(1);
+        Long deadline = ttl.get(deadlineKey);
+        // Redis may report EXISTS=1 when PTTL has reached 0; a persistent key has PTTL=-1.
+        boolean exists = storage.containsKey(deadlineKey) && (deadline == null || deadline >= clock);
+        long remaining = !exists ? -2L : deadline == null ? -1L : deadline - clock;
+        boolean byTtl = script.contains("'PTTL',KEYS[2]");
+        boolean live = byTtl ? remaining > 0 : exists;
+        if (script.contains(byTtl ? "<= 0 then return -1" : "== 0 then return -1")) { // GRANT
+            if (!live) return -1L;
             storage.put(command, i.getArgument(3));
             return 1L;
         }
-        if (alive) return -1L;                                // EXPIRE：截止键消失才允许过期
+        if (live) return -1L;                                 // EXPIRE
         storage.put(command, i.getArgument(3));
         return 1L;
     }

@@ -48,19 +48,19 @@ public class AgentCommandService {
             "local ttl=redis.call('PTTL',KEYS[1]); if ttl<=0 then return 0 end " +
             "redis.call('SET',KEYS[1],ARGV[2],'PX',ttl); return 1", Long.class);
     /**
-     * aichatoverview#505: 审批转态的唯一切点。截止键由 Redis 服务端 TTL 解码，脚本在写赢家前检查它是否仍存活；
-     * 慢复核/慢 CAS/迟 timer 都不能把已过 60s 的申请写成 approved。返回 -1 表示已过期、0 表示记录已变、1 表示成功。
+     * aichatoverview#505: 只有正的 Redis 剩余期限允许批准、拒绝或失效；到点时 EXISTS 可能仍为 1。
+     * 返回 -1 表示期限已结束或不可信，0 表示记录已变，1 表示成功。
      */
     private static final DefaultRedisScript<Long> GRANT = new DefaultRedisScript<>(
             "if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end " +
             "local ttl=redis.call('PTTL',KEYS[1]); if ttl<=0 then return 0 end " +
-            "if redis.call('EXISTS',KEYS[2]) == 0 then return -1 end " +
+            "if redis.call('PTTL',KEYS[2]) <= 0 then return -1 end " +
             "redis.call('SET',KEYS[1],ARGV[2],'PX',ttl); return 1", Long.class);
-    /** 同一线性化点上的过期写入：截止键仍存活说明未到点，绝不能提前写 expired。 */
+    /** 同一线性化点上的过期写入：剩余期限为正时不能写 expired。 */
     private static final DefaultRedisScript<Long> EXPIRE = new DefaultRedisScript<>(
             "if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end " +
             "local ttl=redis.call('PTTL',KEYS[1]); if ttl<=0 then return 0 end " +
-            "if redis.call('EXISTS',KEYS[2]) == 1 then return -1 end " +
+            "if redis.call('PTTL',KEYS[2]) > 0 then return -1 end " +
             "redis.call('SET',KEYS[1],ARGV[2],'PX',ttl); return 1", Long.class);
     private static final String APPROVAL_KEY = "aiclaw:approval:deadline:v1:";
     /**
@@ -191,6 +191,7 @@ public class AgentCommandService {
         result.setRequestId(request.getRequestId()); result.setRoomId(request.getRoomId());
         result.setAiclawUid(request.getAiclawUid()); result.setOperation(request.getOperation());
         if (needsApproval) {
+            requireHuman(ownerUid, tenant);
             pending.setApprovalStatus(APPROVAL_PENDING);
             // 受理时冻结代次观测 epoch；读不到可信值（而非“确实没有 reset”）时拒绝受理，不能带未知下发。
             Long acceptedEpoch = readEpoch(tenant, target, roomId);
@@ -239,12 +240,27 @@ public class AgentCommandService {
         return dispatch(pending, raw);
     }
 
-    /** #505: 审批通过后的唯一一次真实下发；调用方必须已赢得 approved CAS。 */
+    /** #505: 已审批请求仅由赢得 approved CAS 的调用者下发。 */
     private AgentCommand.Result dispatch(Pending pending, String raw) {
+        boolean approved = "approved".equals(pending.getApprovalStatus());
+        if (approved) {
+            String blocked = approvalBlocked(pending);
+            if (blocked != null) return invalidateDispatched(raw, pending, blocked);
+        }
         if (pending.getContext() == null) return finish(raw, "unknown", null, null, "authorization_changed").getResult();
         WsBaseResp<JsonNode> ws = commandMessage(pending, false);
         try {
-            PushSubmission submitted = push.submitPushMsg(ws, id(pending.getRequest().getAiclawUid()), pending.getActor());
+            PushSubmission submitted;
+            try {
+                submitted = push.submitPushMsg(ws, id(pending.getRequest().getAiclawUid()), pending.getActor());
+            } finally {
+                if (approved) {
+                    // 不让审批反馈的 I/O 隔开最终授权检查与下发；反馈不等待原生执行。
+                    removeApprovalIndex(pending);
+                    notifyApproval(pending, false);
+                    approvalFeedback(pending);
+                }
+            }
             if (submitted == null || submitted.getRouteStatus() == PushSubmission.RouteStatus.FAILED)
                 return finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
             if (submitted.getRouteStatus() == PushSubmission.RouteStatus.NO_TARGET)
@@ -252,7 +268,7 @@ public class AgentCommandService {
             if (submitted.getAdmission() == PushSubmission.Admission.NONE)
                 return finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
         } catch (RuntimeException failure) {
-            // A throwing transport can have submitted already. Never resend a native command.
+            // A throwing transport can have submitted already. Only settle the receipt; never resend.
             return finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
         }
         long tenant = pending.getTenant();
@@ -380,15 +396,7 @@ public class AgentCommandService {
             if (transition < 0) return expireApproval(raw, p).getResult();
             // 已赢得原子转态：后续复核/下发都基于赢家写入后的最新记录，不能用旧 raw 做二次 CAS。
             raw = requiredRaw(tenant, requestId);
-            if (approve) {
-                // 下发前（CAS 之后）再复核一次；CAS 已保证只有一个赢家，本检查只负责拒绝已漂移的赢家。
-                String blocked = approvalBlocked(p);
-                if (blocked != null) return invalidateDispatched(raw, p, blocked);
-                removeApprovalIndex(p);
-                notifyApproval(p, false);
-                approvalFeedback(p);
-                return dispatch(p, raw);
-            }
+            if (approve) return dispatch(p, raw);
             removeApprovalIndex(p);
             notifyApproval(p, false);
             approvalFeedback(p);
@@ -399,6 +407,7 @@ public class AgentCommandService {
 
     /** 审批/下发前的权威复核：成员与配置代次、策略指纹、最后已知会话代次。 */
     private String approvalBlocked(Pending p) {
+        if (p.getContext() == null) return "authorization_changed";
         try {
             Long tenant = p.getTenant(), actor = p.getActor();
             long roomId = id(p.getRequest().getRoomId()), target = id(p.getRequest().getAiclawUid());
@@ -421,6 +430,8 @@ public class AgentCommandService {
             // 缓存只是最后已知值；读失败(null)不否决可信快照，插件仍照 expectedGeneration 在原生执行前线性化。
             String cached = generation(tenant, target, roomId);
             if (cached != null && !Objects.equals(p.getGeneration(), cached)) return "authorization_changed";
+            // The approver must still qualify when the approved command reaches its final dispatch check.
+            requireHuman(p.getOwnerUid(), tenant);
             return null;
         } catch (RuntimeException e) {
             return "authorization_changed";
@@ -433,6 +444,13 @@ public class AgentCommandService {
      */
     private String approvalStale(Pending p) {
         Long tenant = p.getTenant(), actor = p.getActor();
+        try {
+            requireHuman(p.getOwnerUid(), tenant);
+        } catch (BizException e) {
+            return "authorization_changed";
+        } catch (RuntimeException e) {
+            // An unavailable account read is not revocation and must not mask other known changes.
+        }
         long roomId = id(p.getRequest().getRoomId()), target = id(p.getRequest().getAiclawUid());
         Room room;
         try {
@@ -474,7 +492,7 @@ public class AgentCommandService {
             p.getResult().setStatus("noop");
             p.getResult().setPhase("approval");
             p.getResult().setError("approval_expired");
-            // 与批准共用截止键：键仍存活表示未到点，绝不能提前写 expired。
+            // 与批准共用 Redis 剩余期限裁决；期限为正时不写 expired。
             long transition = expireDue(raw, p);
             if (transition == 1) {
                 removeApprovalIndex(p); notifyApproval(p, false); approvalFeedback(p); return p;
@@ -494,9 +512,12 @@ public class AgentCommandService {
             p.getResult().setStatus("noop");
             p.getResult().setPhase("approval");
             p.getResult().setError(error);
-            if (save(raw, p)) {
+            // 复核跨过截止点时，失效不能抢占过期。
+            long transition = grant(raw, p);
+            if (transition == 1) {
                 removeApprovalIndex(p); notifyApproval(p, false); approvalFeedback(p); return p;
             }
+            if (transition < 0) return expireApproval(raw, expected);
             raw = requiredRaw(p.getTenant(), p.getRequest().getRequestId());
         }
         return expected;
