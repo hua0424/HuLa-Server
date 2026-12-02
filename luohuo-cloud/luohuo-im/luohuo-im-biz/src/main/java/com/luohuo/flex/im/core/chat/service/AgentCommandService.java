@@ -724,11 +724,10 @@ public class AgentCommandService {
             // Freeze the first feedback's body and receipt before adding any late evidence to GET.
             if ((reconcile || lateSubmission) && p.getPreviousResult() == null)
                 p.setPreviousResult(JSON.convertValue(p.getResult(), AgentCommand.Result.class));
-            // Approval's 0 means no native record at probe time; the plugin admits only generation 1 in that case.
-            if (compactSubmitted) mergeId("0".equals(p.getGeneration()) ? "1" : p.getGeneration(), callback.getGeneration());
+            if (compactSubmitted) validateApprovedGeneration(p, callback.getGeneration());
             mergeBinding(p.getResult(), callback);
             mergeEffect(p.getRequest(), p.getResult(), callback.getEffect());
-            validateEvidence(p.getRequest(), p.getResult(), callback);
+            validateEvidence(p, callback);
             if (uncertain && !ack && !reconcile && !lateSubmission) { feedback(decode(raw)); return decode(raw).getResult(); }
             if (ack) {
                 if (!uncertain) p.getResult().setPhase("accepted"); // A lost ACK can pin IDs, never erase unknown.
@@ -741,12 +740,16 @@ public class AgentCommandService {
                 }
                 JsonNode catalog = "discover".equals(p.getRequest().getOperation()) && "completed".equals(callback.getStatus())
                         ? policyCatalog(p, callback.getCatalog()) : null;
-                outcome(p, callback.getStatus(), catalog,
-                        Set.of("completed", "noop").contains(callback.getStatus()) && !CODEX_COMPACT_SUBMITTED.equals(callback.getError())
-                                ? safeText(callback.getText(), 2000)
-                                : "unknown".equals(callback.getStatus()) && "ambiguous_compaction".equals(callback.getError())
-                                ? "已观察到原生压缩，但无法确认属于本次请求；不会自动重发。" : null,
-                        safeError(callback.getError()));
+                String status = callback.getStatus();
+                String text = null;
+                if (Set.of("completed", "noop").contains(status) && !CODEX_COMPACT_SUBMITTED.equals(callback.getError())) {
+                    text = "completed".equals(status) && "session.compact".equals(p.getRequest().getCapabilityId())
+                            && "openclaw".equals(callback.getFramework()) && Boolean.FALSE.equals(callback.getEffect().getSummary())
+                            ? "已完成原生压缩，未生成新摘要。" : safeText(callback.getText(), 2000);
+                } else if ("unknown".equals(status) && "ambiguous_compaction".equals(callback.getError())) {
+                    text = "已观察到原生压缩，但无法确认属于本次请求；不会自动重发。";
+                }
+                outcome(p, status, catalog, text, safeError(callback.getError()));
             }
             if (saveCallback(raw, p)) {
                 if (!lateSubmission) feedback(p);
@@ -909,6 +912,10 @@ public class AgentCommandService {
                 && callback.getEffect() == null && p.getResult().getEffect() == null && callback.getGeneration() != null
                 && callback.getNativeRef() != null && callback.getNativeRef().getSessionId() != null;
     }
+    private static void validateApprovedGeneration(Pending pending, String actual) {
+        // Probe value 0 means no native record; only generation 1 can execute that approval.
+        mergeId("0".equals(pending.getGeneration()) ? "1" : pending.getGeneration(), actual);
+    }
     private static String mergeId(String previous, String incoming) {
         if (incoming == null) return previous;
         opaque(incoming, 256, "invalid_command_result");
@@ -963,8 +970,10 @@ public class AgentCommandService {
         }
         result.setEffect(effect);
     }
-    private static void validateEvidence(AgentCommand.Request request, AgentCommand.Result result, AgentCommand.Callback callback) {
+    private void validateEvidence(Pending pending, AgentCommand.Callback callback) {
+        AgentCommand.Request request = pending.getRequest();
         if (!execution(request)) return;
+        AgentCommand.Result result = pending.getResult();
         String status = callback.getStatus();
         String capability = request.getCapabilityId();
         AgentCommand.NativeRef ref = result.getNativeRef(); AgentCommand.Effect effect = result.getEffect();
@@ -990,8 +999,22 @@ public class AgentCommandService {
                 if (callback.getGeneration() == null || callback.getNativeRef() == null || callback.getNativeRef().getTurnId() == null
                         || callback.getEffect() == null || callback.getEffect().getControlId() == null
                         || !Boolean.FALSE.equals(effect.getSummary()) || effect.getSummaryId() != null) throw new BizException("invalid_command_result");
-            } else if (effect == null || !Boolean.TRUE.equals(effect.getSummary()) || effect.getSummaryId() == null)
-                throw new BizException("invalid_command_result");
+            } else {
+                // An ACK may pin bindings, but cannot supply the compact outcome's evidence.
+                var compact = callback.getEffect();
+                if (compact == null || compact.getControlId() == null) throw new BizException("invalid_command_result");
+                if ("openclaw".equals(callback.getFramework())) {
+                    if (!request.getRequestId().equals(compact.getControlId()) || effect.getSummaryId() != null
+                            || callback.getGeneration() == null || callback.getNativeRef() == null)
+                        throw new BizException("invalid_command_result");
+                    Aiclaw agent = facts.selectAiclaw(id(request.getAiclawUid()));
+                    if (agent == null || !Objects.equals(agent.getTenantId(), pending.getTenant()) || !"openclaw".equals(agent.getAdapterType()))
+                        throw new BizException("invalid_command_result");
+                    validateApprovedGeneration(pending, callback.getGeneration());
+                } else if (!Boolean.TRUE.equals(compact.getSummary()) || compact.getSummaryId() == null) {
+                    throw new BizException("invalid_command_result");
+                }
+            }
         } else if ("session.reset".equals(capability)) {
             if (effect == null || ref != null && Objects.equals(ref.getSessionId(), effect.getSessionId())
                     || result.getGeneration() != null && Objects.equals(result.getGeneration(), effect.getGeneration()))
@@ -1296,9 +1319,13 @@ public class AgentCommandService {
         Object roomType = p.getContext() == null ? null : p.getContext().get("roomType");
         long scope = roomType instanceof Number type && type.intValue() == 2 ? 0L : roomId;
         boolean owner = Objects.equals(ownerCache.getOwnerUid(target), p.getActor());
-        List<String> ids = new ArrayList<>();
+        Set<String> ids = new LinkedHashSet<>();
         for (JsonNode c : sanitized.path("capabilities")) ids.add(c.path("id").asText());
+        String requestedCapability = p.getRequest().getCapabilityId();
+        boolean modelPage = "model.set".equals(requestedCapability) && out.has("models");
+        if (modelPage) ids.add(requestedCapability); // A page belongs to the request even if the agent omits the entry.
         Map<String, String> permissions = policies.permissionsFor(target, scope, p.getActor(), owner, ids);
+        if (modelPage && permissions.get(requestedCapability) == null) out.remove("models");
         var kept = JSON.createArrayNode();
         for (JsonNode c : sanitized.path("capabilities")) {
             String permission = permissions.get(c.path("id").asText());

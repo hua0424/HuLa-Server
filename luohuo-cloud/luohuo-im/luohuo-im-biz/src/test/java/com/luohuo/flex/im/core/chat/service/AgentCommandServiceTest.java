@@ -503,6 +503,82 @@ class AgentCommandServiceTest {
         var done = nativeCallback("\"status\":\"completed\",\"generation\":\"g1\",\"nativeRef\":{\"sessionId\":\"s1\"},\"effect\":{\"kind\":\"compact\",\"controlId\":\"c1\",\"summaryId\":\"a1\",\"summary\":true}");
         assertTrue(service.complete(done).getEffect().getSummary());
     }
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void completedCompactWithoutNativeSummaryIdRequiresItsOwnRequestBoundEvidence(boolean summary) throws Exception {
+        var agent = Aiclaw.builder().tenantId(1L).adapterType("openclaw").build();
+        when(facts.selectAiclaw(30L)).thenReturn(agent);
+        var request = request("invoke"); request.setCapabilityId("session.compact"); service.submit(request);
+        String generation = "\"generation\":\"1\"", session = "\"nativeRef\":{\"sessionId\":\"native-key\"}";
+        String binding = generation + "," + session;
+        String effect = "\"effect\":{\"kind\":\"compact\",\"controlId\":\"req-1\",\"summary\":" + summary + "}";
+        String completed = "\"status\":\"completed\",\"phase\":\"outcome\",";
+        var untagged = nativeCallback(completed + binding + "," + effect);
+        assertEquals("invalid_command_result", assertThrows(BizException.class, () -> service.complete(untagged)).getMessage());
+        completed += "\"framework\":\"openclaw\",";
+        var wrongRequest = nativeCallback(completed + binding + "," + effect.replace("req-1", "another-request"));
+        assertEquals("invalid_command_result", assertThrows(BizException.class, () -> service.complete(wrongRequest)).getMessage());
+        var ack = nativeCallback("\"status\":\"accepted\",\"phase\":\"accepted\"," + binding + "," + effect);
+        assertEquals("accepted", service.complete(ack).getStatus());
+        for (String partial : List.of(binding, generation + "," + effect, session + "," + effect,
+                binding + "," + effect.replace("\"controlId\":\"req-1\",", ""))) {
+            var incomplete = nativeCallback(completed + partial);
+            assertEquals("invalid_command_result", assertThrows(BizException.class, () -> service.complete(incomplete)).getMessage());
+        }
+        var contradictory = nativeCallback(completed + binding + "," + effect.replace("\"summary\":", "\"summaryId\":\"invented\",\"summary\":"));
+        assertEquals("invalid_command_result", assertThrows(BizException.class, () -> service.complete(contradictory)).getMessage());
+        var done = nativeCallback(completed + binding + "," + effect
+                + ",\"nativeResult\":{\"summary\":\"private native summary\",\"reason\":\"private native reason\"},\"receiptRevision\":99");
+        agent.setAdapterType("opencode");
+        assertEquals("invalid_command_result", assertThrows(BizException.class, () -> service.complete(done)).getMessage());
+        verifyNoInteractions(chat);
+        agent.setAdapterType("openclaw");
+        var result = service.complete(done);
+        assertEquals("completed", result.getStatus()); assertEquals("outcome", result.getPhase());
+        assertEquals(1, result.getReceiptRevision()); assertEquals("1", result.getGeneration());
+        assertEquals("native-key", result.getNativeRef().getSessionId());
+        assertEquals("req-1", result.getEffect().getControlId()); assertEquals(summary, result.getEffect().getSummary());
+        assertNull(result.getEffect().getSummaryId());
+        String text = summary ? null : "已完成原生压缩，未生成新摘要。";
+        assertEquals(text, result.getText());
+        assertFalse(json.writeValueAsString(result).contains("private native"));
+        assertEquals(result, service.complete(done));
+        ContextUtil.setUid(11L); assertEquals(result, service.get("req-1"));
+        verify(chat).sendMsg(argThat(msg -> msg.getRoomId().equals(20L)
+                && ("命令反馈 · req-1 · Agent 30 · completed\n" + (text == null ? "" : text))
+                .equals(json.valueToTree(msg.getBody()).path("content").asText())), eq(11L));
+    }
+    @Test void openClawCompactWithoutSummaryOnlyReconcilesUnknownWithExplicitMatchingEvidence() throws Exception {
+        when(facts.selectAiclaw(30L)).thenReturn(Aiclaw.builder().tenantId(1L).adapterType("openclaw").build());
+        var request = request("invoke"); request.setCapabilityId("session.compact"); service.submit(request);
+        var uncertain = nativeCallback("\"status\":\"unknown\",\"error\":\"native_timeout\"");
+        var first = service.complete(uncertain);
+        assertEquals("unknown", first.getStatus()); assertNull(first.getEffect());
+        String binding = "\"framework\":\"openclaw\",\"generation\":\"1\",\"nativeRef\":{\"sessionId\":\"native-key\"}";
+        assertEquals("unknown", service.complete(nativeCallback("\"status\":\"accepted\",\"phase\":\"accepted\"," + binding)).getStatus());
+        var done = nativeCallback("\"status\":\"completed\"," + binding
+                + ",\"effect\":{\"kind\":\"compact\",\"controlId\":\"req-1\",\"summary\":false}");
+        assertEquals("unknown", service.complete(done).getStatus());
+        done.setReconciled(true); done.setGeneration("2");
+        assertEquals("command_binding_conflict", assertThrows(BizException.class, () -> service.complete(done)).getMessage());
+        done.setGeneration("1");
+        var result = service.complete(done);
+        assertEquals("completed", result.getStatus()); assertEquals(2, result.getReceiptRevision()); assertTrue(result.getReconciled());
+        assertEquals(result, service.complete(done));
+        verify(chat, times(2)).sendMsg(any(), eq(11L));
+        verify(push).submitPushMsg(any(), eq(30L), eq(11L));
+    }
+    @ParameterizedTest
+    @ValueSource(strings = {"noop", "failed"})
+    void openClawCompactDoesNotTurnNoopOrRollbackIntoCompletion(String status) throws Exception {
+        var request = request("invoke"); request.setCapabilityId("session.compact"); service.submit(request);
+        var done = nativeCallback("\"framework\":\"openclaw\",\"status\":\"" + status + "\",\"generation\":\"1\","
+                + "\"nativeRef\":{\"sessionId\":\"native-key\"},\"nativeResult\":{\"reason\":\"private rollback reason\"}");
+        if ("failed".equals(status)) done.setError("native_request_failed");
+        var result = service.complete(done);
+        assertEquals(status, result.getStatus()); assertNull(result.getEffect()); assertNull(result.getText());
+        assertFalse(json.writeValueAsString(result).contains("private rollback reason"));
+    }
     @Test void completionRereadsCompetingNativeAckInsteadOfLosingOutcome() throws Exception {
         var r = request("invoke"); r.setCapabilityId("skill:fixture"); service.submit(r);
         var done = nativeCallback("\"status\":\"completed\",\"generation\":\"g1\",\"nativeRef\":{\"sessionId\":\"s1\",\"inputId\":\"u1\",\"messageId\":\"a1\",\"parentId\":\"u1\"}");
@@ -647,6 +723,40 @@ class AgentCommandServiceTest {
         assertFalse(catalog.path("models").path("items").get(0).path("connected").asBoolean());
         assertFalse(catalog.toString().contains("discard")); verifyNoInteractions(chat);
     }
+    @ParameterizedTest
+    @CsvSource({"true,closed", "false,closed", "true,open", "false,open", "true,approval_required"})
+    void targetedModelPageFollowsCurrentCapabilityVisibility(boolean advertised, String permission) throws Exception {
+        var r = request("discover"); r.setCapabilityId("model.set");
+        assertEquals("accepted", service.submit(r).getStatus());
+        when(policies.permissionsFor(eq(30L), eq(0L), eq(11L), eq(false), any())).thenAnswer(inv -> {
+            Collection<String> ids = inv.getArgument(4);
+            return ids.contains("model.set") && !"closed".equals(permission) ? Map.of("model.set", permission) : Map.of();
+        });
+        var supplied = json.readTree("""
+                {"version":"v1","framework":"openclaw","runtimeVersion":"2026.6.5","capabilities":[
+                  {"id":"model.set","kind":"model","name":"Model","supported":true,"executable":true}],
+                 "models":{"items":[{"providerId":"provider","modelId":"native-model","label":"Model","connected":true}],
+                   "total":2,"offset":0,"nextOffset":1}}
+                """);
+        if (!advertised) ((com.fasterxml.jackson.databind.node.ObjectNode) supplied).putArray("capabilities");
+        var c = callback(); c.setText(null); c.setCatalog(supplied);
+        var result = service.complete(c);
+        assertEquals("completed", result.getStatus());
+        var catalog = result.getCatalog();
+        boolean closed = "closed".equals(permission);
+        var entries = catalog.path("capabilities");
+        assertEquals(advertised && !closed ? 1 : 0, entries.size());
+        if (closed) {
+            assertFalse(catalog.has("models"), "a closed capability cannot leak its model inventory or pagination");
+        } else {
+            if (advertised) assertEquals(permission, entries.get(0).path("permission").asText());
+            assertEquals("native-model", catalog.path("models").path("items").get(0).path("modelId").asText());
+            assertEquals(1, catalog.path("models").path("nextOffset").asInt());
+        }
+        ContextUtil.setUid(11L);
+        assertEquals(json.readTree(catalog.toString()), service.get(r.getRequestId()).getCatalog());
+        verifyNoInteractions(chat);
+    }
     @Test void invalidParameterTypesAndExtraKeysNeverDispatch() {
         for (Object value : Arrays.asList(null, List.of("x"), Map.of("x", "y"), 1, "x".repeat(4097), "x\u0000y")) {
             var r = request("invoke"); r.setCapabilityId("skill:fixture");
@@ -673,7 +783,8 @@ class AgentCommandServiceTest {
         for (int i = 0; i < 101; i++) items.addObject().put("providerId", "p").put("modelId", "m" + i).put("label", "M").put("connected", false);
         assertThrows(BizException.class, () -> service.complete(c));
         page.remove("nextOffset"); page.put("offset", 9000); items.removeAll();
-        assertEquals(0, service.complete(c).getCatalog().path("models").path("items").size());
+        var exposedItems = service.complete(c).getCatalog().path("models").path("items");
+        assertTrue(exposedItems.isArray() && exposedItems.isEmpty());
     }
     @Test void catalogPreservesAdvisoryParametersWithoutEnablingExecution() throws Exception {
         service.submit(request("discover")); var c = callback();
@@ -759,6 +870,22 @@ class AgentCommandServiceTest {
                 eq(30L), eq(11L));
         delivery.verify(push).submitPushMsg(argThat(this::isApprovedNotice), eq(11L), eq(99L));
         delivery.verify(chat).sendMsg(argThat(msg -> msg.getBody().toString().contains("主人已批准")), eq(11L));
+    }
+
+    @Test void approvedOpenClawCompactMatchesTheFrozenGenerationWithoutAnExecutionAck() throws Exception {
+        when(facts.selectAiclaw(30L)).thenReturn(Aiclaw.builder().tenantId(1L).adapterType("openclaw").build());
+        approvalPending("fp-compact", "session.compact");
+        var request = request("invoke"); request.setCapabilityId("session.compact");
+        assertEquals("pending", service.submit(request).getStatus());
+        probeAck("req-1", "0");
+        asOwner(); assertEquals("accepted", service.approve("req-1").getStatus());
+
+        var done = nativeCallback("\"framework\":\"openclaw\",\"status\":\"completed\",\"generation\":\"2\","
+                + "\"nativeRef\":{\"sessionId\":\"native-key\"},\"effect\":{\"kind\":\"compact\",\"controlId\":\"req-1\",\"summary\":true}");
+        assertEquals("command_binding_conflict", assertThrows(BizException.class, () -> service.complete(done)).getMessage());
+        done.setGeneration("1");
+        var result = service.complete(done);
+        assertEquals("completed", result.getStatus()); assertEquals("1", result.getGeneration());
     }
 
     @ParameterizedTest
