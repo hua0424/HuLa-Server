@@ -39,6 +39,8 @@ public class AgentCommandService {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Duration RETENTION = Duration.ofHours(24);
     private static final long DEADLINE_MS = 20_000;
+    // Pre-approval invalidation never enters execution, unlike invalidation after a winning grant.
+    private static final long NO_EXECUTION_DEADLINE = -1L;
     /** aichatoverview#505: 主人审批窗口固定 60s，不因重复提交/刷新/GET 续期。 */
     private static final long APPROVAL_MS = 60_000;
     private static final String APPROVAL_PENDING = "pending";
@@ -255,6 +257,7 @@ public class AgentCommandService {
         }
         if (pending.getContext() == null) return finish(raw, "unknown", null, null, "authorization_changed").getResult();
         WsBaseResp<JsonNode> ws = commandMessage(pending, false);
+        AgentCommand.Result result = pending.getResult();
         try {
             PushSubmission submitted;
             try {
@@ -268,18 +271,25 @@ public class AgentCommandService {
                 }
             }
             if (submitted == null || submitted.getRouteStatus() == PushSubmission.RouteStatus.FAILED)
-                return finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
-            if (submitted.getRouteStatus() == PushSubmission.RouteStatus.NO_TARGET)
-                return finish(raw, "offline", null, "目标 Agent 离线，命令未执行，不会在上线后补执行。", "agent_offline").getResult();
-            if (submitted.getAdmission() == PushSubmission.Admission.NONE)
-                return finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
+                result = finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
+            else if (submitted.getAdmissionRejection() != null)
+                result = finish(raw, "failed", null, "系统拒绝下发，命令未执行，不会自动重发。", "dispatch_rejected").getResult();
+            else if (submitted.getRouteStatus() == PushSubmission.RouteStatus.NO_TARGET)
+                result = finish(raw, "offline", null, "目标 Agent 离线，命令未执行，不会在上线后补执行。", "agent_offline").getResult();
+            else if (submitted.getAdmission() == PushSubmission.Admission.NONE)
+                result = finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
         } catch (RuntimeException failure) {
             // A throwing transport can have submitted already. Only settle the receipt; never resend.
-            return finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
+            result = finish(raw, "unknown", null, null, "dispatch_unknown").getResult();
         }
-        long tenant = pending.getTenant();
-        deadlines.schedule(() -> expire(tenant, pending.getRequest().getRequestId()), DEADLINE_MS, TimeUnit.MILLISECONDS);
-        return pending.getResult();
+        String phase = result.getPhase();
+        if ("dispatch".equals(phase) || "delivered".equals(phase)) {
+            // Submission I/O consumes part of the execution budget; neither phase renews it.
+            long delay = Math.max(0L, pending.getDeadline() - System.currentTimeMillis());
+            long tenant = pending.getTenant();
+            deadlines.schedule(() -> expire(tenant, pending.getRequest().getRequestId()), delay, TimeUnit.MILLISECONDS);
+        }
+        return result;
     }
 
     /**
@@ -315,9 +325,26 @@ public class AgentCommandService {
         if (!caller && (!Objects.equals(p.getOwnerUid(), actor)
                 || !Objects.equals(ownerCache.getOwnerUid(id(p.getRequest().getAiclawUid())), actor)))
             throw new BizException("command_not_found");
-        if (caller) requireConversation(actor, tenant, id(p.getRequest().getRoomId()), id(p.getRequest().getAiclawUid()));
+        if (caller && permittedConversation(actor, tenant, id(p.getRequest().getRoomId()), id(p.getRequest().getAiclawUid())) == null)
+            return closedApprovalForRevokedCaller(raw, p);
         Pending settled = settle(raw);
         return caller ? reconcile(settled) : settled.getResult();
+    }
+
+    private AgentCommand.Result closedApprovalForRevokedCaller(String raw, Pending p) {
+        if (APPROVAL_PENDING.equals(p.getApprovalStatus())) p = invalidateApproval(raw, p, "authorization_changed");
+        String approval = p.getApprovalStatus();
+        boolean expired = "expired".equals(approval);
+        if (!expired && !("invalidated".equals(approval) && p.getDeadline() == NO_EXECUTION_DEADLINE))
+            throw new BizException("command_forbidden");
+        // The exact original caller can clear its own saved lock, not read any command result.
+        AgentCommand.Request request = p.getRequest();
+        AgentCommand.Result receipt = new AgentCommand.Result();
+        receipt.setRequestId(request.getRequestId()); receipt.setRoomId(request.getRoomId());
+        receipt.setAiclawUid(request.getAiclawUid()); receipt.setOperation(request.getOperation());
+        receipt.setStatus("noop"); receipt.setPhase("approval"); receipt.setApprovalStatus(approval);
+        receipt.setError(expired ? "approval_expired" : "authorization_changed"); receipt.setExpiresAt(p.getExpiresAt());
+        return receipt;
     }
 
     /** #505: 主人批准；空 body，只能作用于冻结的请求，重复批准幂等。 */
@@ -492,6 +519,8 @@ public class AgentCommandService {
     private Pending expireApproval(String raw, Pending expected) {
         for (int attempt = 0; attempt < 16; attempt++) {
             Pending p = decode(raw);
+            if (!Objects.equals(expected.getFeedbackReceiptId(), p.getFeedbackReceiptId()))
+                throw new BizException("command_not_found"); // request ID may be reused after retention
             if (!APPROVAL_PENDING.equals(p.getApprovalStatus())) return p;
             p.setApprovalStatus("expired");
             p.getResult().setApprovalStatus("expired");
@@ -512,7 +541,10 @@ public class AgentCommandService {
     private Pending invalidateApproval(String raw, Pending expected, String error) {
         for (int attempt = 0; attempt < 16; attempt++) {
             Pending p = decode(raw);
+            if (!Objects.equals(expected.getFeedbackReceiptId(), p.getFeedbackReceiptId()))
+                throw new BizException("command_not_found"); // request ID may be reused after retention
             if (!APPROVAL_PENDING.equals(p.getApprovalStatus())) return p;
+            p.setDeadline(NO_EXECUTION_DEADLINE);
             p.setApprovalStatus("invalidated");
             p.getResult().setApprovalStatus("invalidated");
             p.getResult().setStatus("noop");
@@ -532,9 +564,9 @@ public class AgentCommandService {
     private AgentCommand.Result invalidateDispatched(String raw, Pending expected, String error) {
         for (int attempt = 0; attempt < 16; attempt++) {
             Pending p = decode(raw);
-            // 只有在真实下发前（尚无 native ACK）才允许撤销；已下发则交给执行态超时/回调收敛。
+            // Final pre-push authorization still wins over delivery-only evidence, never over a native ACK.
             if ("accepted".equals(p.getResult().getStatus()) && "approved".equals(p.getApprovalStatus())
-                    && "dispatch".equals(p.getResult().getPhase())) {
+                    && Set.of("dispatch", "delivered").contains(String.valueOf(p.getResult().getPhase()))) {
                 p.setApprovalStatus("invalidated");
                 p.getResult().setApprovalStatus("invalidated");
                 p.getResult().setStatus("noop");
@@ -694,16 +726,29 @@ public class AgentCommandService {
         String phase = callback.getPhase() == null ? "outcome" : callback.getPhase();
         // #505: 审批冻结前由插件回报一次权威原生代次；插件离线/丢包则不回报，批准按 fail-closed 处理。
         if ("generation".equals(phase)) return recordGeneration(callback, tenant, actor);
-        boolean ack = "accepted".equals(phase);
-        if (!(ack && "accepted".equals(callback.getStatus()) || "outcome".equals(phase)
+        boolean ack = "accepted".equals(phase), delivered = "delivered".equals(phase);
+        if (!((ack || delivered && !callback.hasDeliveryExtras()) && "accepted".equals(callback.getStatus()) || "outcome".equals(phase)
                 && Set.of("completed", "failed", "unsupported", "offline", "noop", "unknown").contains(String.valueOf(callback.getStatus()))))
             throw new BizException("invalid_command_result");
-        // Bounded CAS retries preserve competing ACK/outcome updates without executing native work again.
+        // Bounded CAS retries preserve competing delivery/ACK/outcome updates without executing native work again.
         for (int attempt = 0; attempt < 16; attempt++) {
             String raw = requiredRaw(tenant, callback.getRequestId()); Pending p = decode(raw);
             if (!Objects.equals(actor, id(p.getRequest().getAiclawUid())) ||
                     !Objects.equals(callback.getRoomId(), p.getRequest().getRoomId())) throw new BizException("command_not_found");
-            if (ack && !execution(p.getRequest())) throw new BizException("invalid_command_result");
+            if ((ack || delivered) && !execution(p.getRequest())) throw new BizException("invalid_command_result");
+            if (delivered) {
+                if (!p.getRequest().getAiclawUid().equals(callback.getAiclawUid())
+                        || !p.getRequest().getOperation().equals(callback.getOperation())) throw new BizException("command_not_found");
+                var result = p.getResult();
+                if (!"accepted".equals(result.getStatus()) || !"dispatch".equals(result.getPhase()) || overdue(p)) return result;
+                if (p.getContext() == null || p.getEpoch() == null || !p.getEpoch().equals(p.getContext().get("authorizationEpoch")))
+                    throw new BizException("command_forbidden");
+                authorize(p);
+                if (overdue(p)) return result;
+                result.setPhase("delivered"); // Delivery alone never settles execution, renews its deadline, or emits feedback.
+                if (save(raw, p)) return result;
+                continue;
+            }
             if (overdue(p)) {
                 Pending expired = finish(raw, "unknown", null, null, "command_timeout");
                 if (!execution(p.getRequest())) return expired.getResult();
@@ -1049,9 +1094,12 @@ public class AgentCommandService {
         for (int attempt = 0; attempt < 16; attempt++) {
             Pending p = decode(raw);
             if (!"accepted".equals(p.getResult().getStatus())) { feedback(p); return p; }
-            // A competing native ACK defeats a dispatch timeout, but cannot defeat revoked authorization.
+            // Delivery and native ACK beat a competing transport observation, not revocation or a pre-routing refusal.
+            // Only native ACK exempts an execution from its command deadline (see overdue).
+            String phase = p.getResult().getPhase();
             if ("command_timeout".equals(error) && !overdue(p)
-                    || "accepted".equals(p.getResult().getPhase()) && Set.of("dispatch_unknown", "agent_offline").contains(String.valueOf(error))) return p;
+                    || ("accepted".equals(phase) || "delivered".equals(phase))
+                    && ("dispatch_unknown".equals(error) || "agent_offline".equals(error))) return p;
             outcome(p, status, catalog, text, error);
             if (save(raw, p)) { feedback(p); return p; }
             raw = requiredRaw(p.getTenant(), p.getRequest().getRequestId());
@@ -1113,19 +1161,23 @@ public class AgentCommandService {
     }
 
     private Room requireConversation(Long actor, Long tenant, Long roomId, Long target) {
+        Room room = permittedConversation(actor, tenant, roomId, target);
+        if (room == null) throw new BizException("command_forbidden");
+        return room;
+    }
+
+    private Room permittedConversation(Long actor, Long tenant, Long roomId, Long target) {
         Room room = facts.selectRoom(roomId, tenant);
-        if (room == null || Boolean.TRUE.equals(room.getIsDel()) || !Set.of(1, 2).contains(room.getType()))
-            throw new BizException("command_forbidden");
+        if (room == null || Boolean.TRUE.equals(room.getIsDel()) || !Set.of(1, 2).contains(room.getType())) return null;
         if (room.getType() == 2) {
             RoomFriend friend = facts.selectFriendMembership(actor, roomId, tenant);
             if (friend == null || Boolean.TRUE.equals(friend.getDeFriend1()) || Boolean.TRUE.equals(friend.getDeFriend2())
                     || !(Objects.equals(friend.getUid1(), actor) && Objects.equals(friend.getUid2(), target)
-                    || Objects.equals(friend.getUid2(), actor) && Objects.equals(friend.getUid1(), target)))
-                throw new BizException("command_forbidden");
+                    || Objects.equals(friend.getUid2(), actor) && Objects.equals(friend.getUid1(), target))) return null;
         } else {
-            if (facts.selectMembership(actor, roomId, tenant) == null) throw new BizException("command_forbidden");
+            if (facts.selectMembership(actor, roomId, tenant) == null) return null;
             GroupMember member = members.getMember(roomId, actor);
-            if (member == null || Boolean.TRUE.equals(member.getDeFriend())) throw new BizException("command_forbidden");
+            if (member == null || Boolean.TRUE.equals(member.getDeFriend())) return null;
         }
         return room;
     }

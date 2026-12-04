@@ -21,8 +21,11 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.test.util.ReflectionTestUtils;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -225,6 +228,17 @@ class AgentCommandServiceTest {
         assertTrue(sent.getValue().getBody().toString().contains("命令反馈 · req-1 · Agent 30 · offline"));
         service.get("req-1"); verify(chat, times(1)).sendMsg(any(), eq(11L));
     }
+    @Test void explicitPreDispatchRefusalIsNotReportedAsOfflineOrRetried() {
+        var r = request("invoke"); r.setCapabilityId("skill:fixture");
+        when(push.submitPushMsg(any(), eq(30L), eq(11L))).thenReturn(PushSubmission.refused(List.of(30L), List.of(), "internal admission detail"));
+        var result = service.submit(r);
+        assertEquals("failed", result.getStatus()); assertEquals("outcome", result.getPhase());
+        assertEquals("dispatch_rejected", result.getError());
+        assertFalse(result.getText().contains("internal admission detail"));
+        assertEquals("dispatch_rejected", service.get("req-1").getError());
+        assertEquals("dispatch_rejected", service.submit(r).getError());
+        verify(push, times(1)).submitPushMsg(any(), eq(30L), eq(11L));
+    }
     @Test void offlineReceiptWriteFailureFallsBackToUnknownWithoutResending() {
         when(push.submitPushMsg(any(), eq(30L), eq(11L))).thenReturn(PushSubmission.noTarget());
         doThrow(new IllegalStateException("temporary receipt write failure")).doAnswer(this::redisScript)
@@ -281,6 +295,149 @@ class AgentCommandServiceTest {
         String key = storage.keySet().stream().filter(k -> k.startsWith("aiclaw:command:v1:")).findFirst().orElseThrow();
         var pending = json.readValue(storage.get(key), AgentCommandService.Pending.class);
         pending.setDeadline(1); storage.put(key, json.writeValueAsString(pending));
+    }
+    private static final String DELIVERY_FIELDS = "\"aiclawUid\":\"30\",\"operation\":\"invoke\",\"status\":\"accepted\",\"phase\":\"delivered\"";
+    private AgentCommand.Callback deliveredCallback() throws Exception {
+        return nativeCallback(DELIVERY_FIELDS);
+    }
+    @Test void sameIdGetDistinguishesDeliveryNativeAckAndOutcome() throws Exception {
+        var request = request("invoke"); request.setCapabilityId("skill:fixture");
+        assertEquals("dispatch", service.submit(request).getPhase());
+        assertEquals("dispatch", service.get("req-1").getPhase(), "recovery push is not evidence of delivery");
+        var delivered = deliveredCallback();
+        assertEquals("delivered", service.complete(delivered).getPhase());
+        assertEquals("delivered", service.complete(delivered).getPhase());
+        ContextUtil.setUid(11L);
+        var result = service.get("req-1");
+        assertEquals("accepted", result.getStatus());
+        assertEquals("delivered", result.getPhase());
+        assertNull(result.getNativeRef()); assertNull(result.getGeneration()); assertNull(result.getReceiptRevision());
+        assertNull(result.getApprovalStatus()); assertNull(result.getEffect());
+        verifyNoInteractions(chat);
+
+        service.complete(nativeCallback("\"status\":\"accepted\",\"phase\":\"accepted\",\"generation\":\"g1\",\"nativeRef\":{\"sessionId\":\"s1\",\"inputId\":\"u1\"}"));
+        assertEquals("accepted", service.complete(delivered).getPhase(), "late delivery cannot regress native ACK");
+        ContextUtil.setUid(11L);
+        assertEquals("accepted", service.get("req-1").getPhase());
+        verifyNoInteractions(chat);
+
+        service.complete(nativeCallback("\"status\":\"completed\",\"generation\":\"g1\",\"nativeRef\":{\"sessionId\":\"s1\",\"inputId\":\"u1\",\"messageId\":\"a1\",\"parentId\":\"u1\"}"));
+        assertEquals("completed", service.complete(delivered).getStatus(), "late delivery cannot regress outcome");
+        ContextUtil.setUid(11L);
+        result = service.get("req-1");
+        assertEquals("completed", result.getStatus()); assertEquals("outcome", result.getPhase());
+        assertEquals(1, result.getReceiptRevision());
+        verify(chat, times(1)).sendMsg(any(), eq(11L));
+        verify(push, times(1)).submitPushMsg(argThat(ws -> !json.valueToTree(ws.getData()).path("reconcileOnly").asBoolean()), eq(30L), eq(11L));
+    }
+    @Test void successfulDispatchSchedulesOnlyTheTimeLeftAfterSubmission() throws Exception {
+        var scheduler = mock(ScheduledExecutorService.class);
+        ReflectionTestUtils.setField(service, "deadlines", scheduler);
+        var r = request("invoke"); r.setCapabilityId("skill:fixture");
+        var transportDone = new java.util.concurrent.atomic.AtomicLong();
+        when(push.submitPushMsg(any(), eq(30L), eq(11L))).thenAnswer(call -> {
+            Thread.sleep(30); // Simulate transport I/O consuming part of the original budget.
+            transportDone.set(System.currentTimeMillis());
+            return PushSubmission.resolved(PushSubmission.targetsOf("node", Map.of("device", 30L)));
+        });
+        assertEquals("dispatch", service.submit(r).getPhase());
+        long submitDone = System.currentTimeMillis();
+        long deadline = json.readTree(storage.values().iterator().next()).path("deadline").asLong();
+        verify(scheduler).schedule(any(Runnable.class), longThat(delay -> delay >= Math.max(0L, deadline - submitDone)
+                && delay <= Math.max(0L, deadline - transportDone.get())), eq(TimeUnit.MILLISECONDS));
+    }
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void deliveredSurvivesLateTransportFailureAndKeepsItsDeadline(boolean transportThrows) throws Exception {
+        var scheduler = mock(ScheduledExecutorService.class);
+        ReflectionTestUtils.setField(service, "deadlines", scheduler);
+        when(push.submitPushMsg(argThat(ws -> !json.valueToTree(ws.getData()).path("reconcileOnly").asBoolean()), eq(30L), eq(11L))).thenAnswer(call -> {
+            assertEquals("delivered", service.complete(deliveredCallback()).getPhase());
+            ContextUtil.setUid(11L);
+            if (transportThrows) throw new IllegalStateException("transport outcome unavailable");
+            return PushSubmission.noTarget();
+        });
+        var r = request("invoke"); r.setCapabilityId("skill:fixture");
+        var result = service.submit(r);
+        assertEquals("accepted", result.getStatus()); assertEquals("delivered", result.getPhase());
+        assertEquals("delivered", service.get("req-1").getPhase());
+        verifyNoInteractions(chat);
+        var expire = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(expire.capture(), longThat(delay -> delay >= 0 && delay <= 20_000), eq(TimeUnit.MILLISECONDS));
+        if (transportThrows) {
+            service.complete(nativeCallback("\"status\":\"accepted\",\"phase\":\"accepted\",\"generation\":\"g1\",\"nativeRef\":{\"sessionId\":\"s1\",\"inputId\":\"u1\"}"));
+        }
+        pastDeadline(); expire.getValue().run();
+        ContextUtil.setTenantId(1L);
+        if (transportThrows) {
+            assertEquals("completed", service.complete(nativeCallback("\"status\":\"completed\",\"generation\":\"g1\",\"nativeRef\":{\"sessionId\":\"s1\",\"inputId\":\"u1\",\"messageId\":\"a1\",\"parentId\":\"u1\"}")).getStatus());
+        } else {
+            verify(chat).sendMsg(any(), eq(11L)); // The original timer settled it without a GET.
+            ContextUtil.setUid(11L); ContextUtil.setTenantId(1L);
+            assertEquals("command_timeout", service.get("req-1").getError());
+        }
+    }
+    @ParameterizedTest
+    @ValueSource(strings = {"\"nativeRef\":{}", "\"generation\":\"1\"", "\"effect\":{}", "\"catalog\":{}", "\"error\":\"bad\"",
+            "\"reconciled\":false", "\"reconcileOnly\":true", "\"generationProbe\":true", "\"receiptRevision\":1"})
+    void deliveryRejectsNativeEvidenceAndInternalFlags(String extraField) throws Exception {
+        var r = request("invoke"); r.setCapabilityId("skill:fixture"); service.submit(r);
+        var c = nativeCallback(DELIVERY_FIELDS + "," + extraField);
+        assertEquals("invalid_command_result", assertThrows(BizException.class, () -> service.complete(c)).getMessage());
+        ContextUtil.setUid(11L);
+        assertEquals("dispatch", service.get("req-1").getPhase()); verifyNoInteractions(chat);
+    }
+    @Test void deliveryRequiresTheExactTargetRoomOperationAndOriginalAuthorization() throws Exception {
+        var r = request("invoke"); r.setCapabilityId("skill:fixture"); service.submit(r);
+        var c = deliveredCallback();
+        c.setStatus("completed"); assertThrows(BizException.class, () -> service.complete(c)); c.setStatus("accepted");
+        c.setAiclawUid("31"); assertThrows(BizException.class, () -> service.complete(c)); c.setAiclawUid("30");
+        c.setRoomId("21"); assertThrows(BizException.class, () -> service.complete(c)); c.setRoomId("20");
+        c.setOperation("discover"); assertThrows(BizException.class, () -> service.complete(c)); c.setOperation("invoke");
+        ContextUtil.setUid(31L); assertThrows(BizException.class, () -> service.complete(c)); ContextUtil.setUid(30L);
+        ContextUtil.setTenantId(2L); assertThrows(BizException.class, () -> service.complete(c)); ContextUtil.setTenantId(1L);
+        when(admission.admitGroupRun(30L,20L,1L,"epoch-1")).thenReturn(GroupRunAdmissionService.Admission.builder().outcome("DENIED").build());
+        assertEquals("command_forbidden", assertThrows(BizException.class, () -> service.complete(c)).getMessage());
+        when(admission.admitGroupRun(30L,20L,1L,"epoch-1")).thenReturn(GroupRunAdmissionService.Admission.builder().outcome("ADMITTED").build());
+        ContextUtil.setUid(11L);
+        assertEquals("dispatch", service.get("req-1").getPhase()); verifyNoInteractions(chat);
+    }
+    @ParameterizedTest @ValueSource(strings = {"invoke", "discover"})
+    void readOnlyCommandsDoNotEnterDelivered(String operation) throws Exception {
+        service.submit(request(operation));
+        var c = deliveredCallback(); c.setOperation(operation);
+        assertEquals("invalid_command_result", assertThrows(BizException.class, () -> service.complete(c)).getMessage());
+        ContextUtil.setUid(11L);
+        assertEquals("dispatch", service.get("req-1").getPhase()); verifyNoInteractions(chat);
+    }
+    @Test void deliveryCannotPromotePendingOrRejectedApproval() throws Exception {
+        approvalPending("fp-1", "session.compact");
+        var r = request("invoke"); r.setCapabilityId("session.compact");
+        assertEquals("pending", service.submit(r).getStatus());
+        var c = deliveredCallback();
+        var pending = service.complete(c);
+        assertEquals("pending", pending.getStatus()); assertEquals("pending", pending.getApprovalStatus());
+        verifyNoInteractions(chat);
+        asOwner(); var rejected = service.reject("req-1");
+        ContextUtil.setUid(30L); assertEquals(rejected, service.complete(c));
+        verify(push, never()).submitPushMsg(argThat(ws -> "invoke".equals(json.valueToTree(ws.getData()).path("operation").asText())), eq(30L), eq(11L));
+    }
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void deliveryDoesNotRenewOrSettleDispatchDeadline(boolean deliverBeforeDeadline) throws Exception {
+        var r = request("invoke"); r.setCapabilityId("skill:fixture"); service.submit(r);
+        String key = "aiclaw:command:v1:1:req-1";
+        var before = json.readValue(storage.get(key), AgentCommandService.Pending.class);
+        var expiry = ttl.get(key);
+        var c = deliveredCallback();
+        if (deliverBeforeDeadline) assertEquals("delivered", service.complete(c).getPhase());
+        assertEquals(before.getDeadline(), json.readValue(storage.get(key), AgentCommandService.Pending.class).getDeadline());
+        assertEquals(expiry, ttl.get(key));
+        pastDeadline();
+        assertEquals(deliverBeforeDeadline ? "delivered" : "dispatch", service.complete(c).getPhase());
+        verifyNoInteractions(chat);
+        ContextUtil.setUid(11L);
+        var timedOut = service.get("req-1");
+        assertEquals("unknown", timedOut.getStatus()); assertEquals("command_timeout", timedOut.getError());
+        verify(chat).sendMsg(any(), eq(11L));
     }
     @Test void nativeAckKeepsLongSkillAcceptedPastDispatchDeadlineThenCompletes() throws Exception {
         var r = request("invoke"); r.setCapabilityId("skill:fixture"); service.submit(r);
@@ -1393,6 +1550,96 @@ class AgentCommandServiceTest {
                 eq(30L), eq(11L));
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void shieldedOriginalCallerCanOnlyReadItsClosedApproval(boolean expired) {
+        var member = groupApproval();
+        var request = request("invoke"); request.setCapabilityId("skill:fixture");
+        var pending = service.submit(request);
+        assertEquals("pending", pending.getApprovalStatus());
+        var other = owner(); other.setId(12L);
+        when(facts.selectUser(12L)).thenReturn(other);
+        when(facts.selectMembership(12L, 20L, 1L)).thenReturn(1L);
+        when(members.getMember(20L, 12L)).thenReturn(new GroupMember());
+        member.setDeFriend(true);
+        ContextUtil.setUid(12L);
+        assertEquals("command_not_found", assertThrows(BizException.class, () -> service.get("req-1")).getMessage());
+        if (expired) expireApprovalKey("req-1");
+        ContextUtil.setUid(11L);
+        var expected = json.createObjectNode().put("requestId", "req-1").put("roomId", "20").put("aiclawUid", "30")
+                .put("operation", "invoke").put("status", "noop").put("phase", "approval")
+                .put("approvalStatus", expired ? "expired" : "invalidated")
+                .put("error", expired ? "approval_expired" : "authorization_changed").put("expiresAt", pending.getExpiresAt());
+        assertEquals(expected, json.valueToTree(service.get("req-1")));
+        assertEquals(expected, json.valueToTree(service.get("req-1")), "lost response can be recovered by exact ID");
+        asOwner();
+        assertEquals(expected, json.valueToTree(service.get("req-1")));
+        verify(push, never()).submitPushMsg(argThat(ws -> "invoke".equals(json.valueToTree(ws.getData()).path("operation").asText())), eq(30L), eq(11L));
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void shieldedCallerCannotReadAfterApprovalWinsConcurrently(boolean invalidatedBeforeDispatch) {
+        var member = groupApproval();
+        var request = request("invoke"); request.setCapabilityId("skill:fixture");
+        service.submit(request); probeAck("req-1", "1");
+        ContextUtil.setUid(11L);
+        when(facts.selectMembership(11L, 20L, 1L)).thenAnswer(call -> {
+            // GET has loaded pending; the owner can win approval before the membership check returns.
+            doReturn(1L).when(facts).selectMembership(11L, 20L, 1L);
+            asOwner();
+            if (invalidatedBeforeDispatch) beforeGrant = () -> member.setDeFriend(true);
+            assertEquals(invalidatedBeforeDispatch ? "invalidated" : "approved", service.approve("req-1").getApprovalStatus());
+            member.setDeFriend(true);
+            ContextUtil.setUid(11L);
+            return 1L;
+        });
+        assertEquals("command_forbidden", assertThrows(BizException.class, () -> service.get("req-1")).getMessage());
+        assertEquals("command_forbidden", assertThrows(BizException.class, () -> service.get("req-1")).getMessage());
+    }
+
+    @Test void shieldedCallerCannotReadAnOldAmbiguousInvalidation() throws Exception {
+        var member = groupApproval();
+        var request = request("invoke"); request.setCapabilityId("skill:fixture");
+        service.submit(request);
+        String key = "aiclaw:command:v1:1:req-1";
+        long originalDeadline = json.readTree(storage.get(key)).path("deadline").asLong();
+        member.setDeFriend(true);
+        asOwner();
+        assertEquals("invalidated", service.get("req-1").getApprovalStatus());
+        var legacy = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(storage.get(key));
+        legacy.put("deadline", originalDeadline); // before the pre-approval closure stamp was stored
+        storage.put(key, json.writeValueAsString(legacy));
+        ContextUtil.setUid(11L);
+        assertEquals("command_forbidden", assertThrows(BizException.class, () -> service.get("req-1")).getMessage());
+    }
+
+    @Test void staleConversationDenialDoesNotInvalidateAReusedRequestId() {
+        var member = groupApproval();
+        var request = request("invoke"); request.setCapabilityId("skill:fixture");
+        service.submit(request);
+        when(facts.selectMembership(11L, 20L, 1L)).thenAnswer(call -> {
+            doReturn(1L).when(facts).selectMembership(11L, 20L, 1L);
+            storage.remove("aiclaw:command:v1:1:req-1"); // retention ended before the original GET could CAS
+            clock += Duration.ofHours(24).toMillis();
+            assertEquals("pending", service.submit(request).getApprovalStatus());
+            member.setDeFriend(true);
+            return 1L;
+        });
+        assertEquals("command_not_found", assertThrows(BizException.class, () -> service.get("req-1")).getMessage());
+        member.setDeFriend(false);
+        assertEquals("pending", service.get("req-1").getApprovalStatus());
+    }
+
+    @Test void callerLookupFailureDoesNotCloseAnApprovalOrGrantReadAccess() {
+        var member = groupApproval();
+        var request = request("invoke"); request.setCapabilityId("skill:fixture");
+        service.submit(request);
+        var unavailable = new BizException("command_forbidden");
+        when(members.getMember(20L, 11L)).thenThrow(unavailable);
+        assertSame(unavailable, assertThrows(BizException.class, () -> service.get("req-1")));
+        doReturn(member).when(members).getMember(20L, 11L);
+        assertEquals("pending", service.get("req-1").getApprovalStatus());
+    }
+
     @Test void ownerListInvalidatesPendingWhenPolicyFingerprintChanged() {
         approvalPending("fp-1");
         assertEquals("pending", service.submit(request("invoke")).getStatus());
@@ -1627,6 +1874,20 @@ class AgentCommandServiceTest {
         owner.setState(0);
         owner.setUserType(3);
         return owner;
+    }
+
+    private GroupMember groupApproval() {
+        room.setType(1);
+        when(facts.selectMembership(11L, 20L, 1L)).thenReturn(1L);
+        var member = new GroupMember();
+        when(members.getMember(20L, 11L)).thenReturn(member);
+        var group = new RoomGroup(); group.setAccount("group-account");
+        when(groups.getByRoomIdFromDb(20L)).thenReturn(group);
+        when(ownerCache.getOwnerUid(30L)).thenReturn(99L);
+        var snapshot = approvalSnapshot("group-fingerprint");
+        when(policies.decide(30L, 20L, "skill:fixture", 11L, false)).thenReturn(snapshot.decision());
+        when(policies.snapshot(30L, 20L, "skill:fixture", 11L, false)).thenReturn(snapshot);
+        return member;
     }
 
     private void approvalPending(String fingerprint) {

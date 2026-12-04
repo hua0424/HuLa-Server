@@ -1,5 +1,7 @@
 package com.luohuo.flex.im.domain.vo.req.aiclaw;
 
+import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -27,6 +29,8 @@ public final class AgentCommand {
         private String framework;
         private String requestId;
         private String roomId;
+        private String aiclawUid;
+        private String operation;
         private String status;
         private JsonNode catalog;
         private String text;
@@ -36,7 +40,17 @@ public final class AgentCommand {
         private NativeRef nativeRef;
         private Effect effect;
         private Boolean reconciled;
-        // receiptRevision and nativeResult intentionally not accepted from the Adapter.
+        // Keep legacy native callbacks tolerant; delivery acknowledges only the original envelope.
+        @JsonIgnore
+        private boolean extraFields;
+
+        @JsonAnySetter
+        void noteExtraField(String name, Object ignored) { extraFields = true; }
+
+        public boolean hasDeliveryExtras() {
+            return extraFields || framework != null || catalog != null || text != null || error != null
+                    || generation != null || nativeRef != null || effect != null || reconciled != null;
+        }
     }
 
     @Data
