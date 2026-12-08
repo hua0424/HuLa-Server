@@ -4,9 +4,9 @@ name: compile-gate
 # 只做编译：不跑单测、不接 Nacos、不部署。
 on:
   push:
-    branches: [dev]
+    branches: [dev, master]
   pull_request:
-    branches: [dev]
+    branches: [dev, master]
 
 jobs:
   compile:
