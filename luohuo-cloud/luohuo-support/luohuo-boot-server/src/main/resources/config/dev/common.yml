@@ -58,6 +58,8 @@ luohuo:
         - /*/anyUser/**
         - /*/*/anyUser/**
         - /anyUser/**
+        # Restricted by ThinkingInternalAuth (secret + actor + tenant); gateway blocks external route.
+        - /thinking/**
     anyTenant:    # 请求中 不需要携带Tenant 且 不需要携带Token(不需要登录) 和 不需要验证uri权限
       ALL:
         - /*/anyTenant/**
@@ -289,3 +291,17 @@ p6spy:
   config:
     # comma separated list of strings to exclude
     exclude: secure_invoke_record
+
+# aiclaw 运维参数（REFACTOR-S2 B #177）—— 默认值=历史硬编码值
+aiclaw:
+  rate:
+    default-per-minute: 10
+    default-daily: 1000
+  thinking:
+    timeout-ms: 300000
+  stream:
+    timeout-ms: 30000
+  config:
+    cache-ttl-minutes: 30
+  approve:
+    notify-ttl-hours: 24

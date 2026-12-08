@@ -8,6 +8,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
+import java.util.Map;
 
 /**
  * 聊天信息点播
@@ -49,4 +50,21 @@ public class ChatMessageReq {
 	 */
 	@Schema(description ="消息原始发送时间(流式消息 stream_start;仅 skipPush=true 时生效,自动 clamp 到 [now-5min, now])")
 	private LocalDateTime sendTime;
+
+	/**
+	 * REQ-004 M2-2: aiclaw 扩展字段，用于传递 thinkingId、autoReply 等元数据。
+	 * 不持久化到 im_message 表，仅透传至 WS push。
+	 */
+	@Schema(description ="aiclaw 扩展字段（thinkingId、autoReply 等，不持久化）")
+	private Map<String, Object> extra;
+
+	@Schema(description ="可选幂等请求 ID；不同于 clientMsgId，同 tenant+发送者在保护窗口内唯一")
+	private String requestId;
+
+	@Schema(description ="客户端生成的临时消息 id（F3-1 #42：仅回显给发送者做乐观气泡精确 reconcile，不参与业务）")
+	private String clientMsgId;
+
+    /** Internal command feedback marker: never bind from an external chat request. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private String commandFeedbackRequestId;
 }

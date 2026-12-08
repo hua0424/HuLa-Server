@@ -19,6 +19,13 @@
             <groupId>com.luohuo.basic</groupId>
             <artifactId>luohuo-core</artifactId>
         </dependency>
+        <!-- sign-on-access(#146)：MinioPresigner 下沉预签名，供 im/system 共用（版本由 luohuo-parent 管理）。
+             注意：这里不 exclude okhttp——common 无其它 okhttp3 提供方，MinioClient.Builder#build() 编译期需要
+             okhttp3.HttpUrl（system-biz 能 exclude 是因为 base-biz 另行提供了 okhttp3）。 -->
+        <dependency>
+            <groupId>io.minio</groupId>
+            <artifactId>minio</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.luohuo.flex</groupId>
             <artifactId>luohuo-model</artifactId>
@@ -76,6 +83,42 @@
             <optional>true</optional>
             <scope>compile</scope>
         </dependency>
+        <!-- 单元测试：JUnit5 + Mockito + AssertJ（版本由 spring-boot-dependencies BOM 管理） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
+
+    <!--
+      父 pom (luohuo-dependencies-parent) 的 pluginManagement 把 surefire 硬编码为
+      skipTests/skip=true（打包统一跳过测试，硬编码值无法被 -DskipTests 覆盖）。
+      默认行为保持不变。仅当显式传入 -DskipTests=false 时，下面的 profile 激活并把 surefire
+      改回不跳过，用于运行本模块单元测试（OnlineServiceTest，aichatoverview#345）。
+    -->
+    <profiles>
+        <profile>
+            <id>run-common-tests</id>
+            <activation>
+                <property>
+                    <name>skipTests</name>
+                    <value>false</value>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <skipTests>false</skipTests>
+                            <skip>false</skip>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 
 </project>

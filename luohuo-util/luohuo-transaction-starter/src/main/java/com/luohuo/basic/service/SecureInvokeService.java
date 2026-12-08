@@ -15,11 +15,14 @@ import com.luohuo.basic.dao.SecureInvokeRecordDao;
 import com.luohuo.basic.domain.dto.SecureInvokeDTO;
 import com.luohuo.basic.domain.entity.SecureInvokeRecord;
 import com.luohuo.basic.jackson.JsonUtil;
+import com.luohuo.basic.utils.ShutdownDrainClock;
 
 import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 /**
@@ -36,16 +39,30 @@ public class SecureInvokeService {
 
     private final Executor executor;
 
+    /** #486 T5：执行资源拒绝次数（未执行、未计一次尝试），供 D7 容量测量读取。 */
+    private final AtomicLong admissionDeferred = new AtomicLong();
+
     @Scheduled(cron = "*/5 * * * * ?")
     public void retry() {
         List<SecureInvokeRecord> secureInvokeRecords = secureInvokeRecordDao.getWaitRetryRecords();
+        if (ShutdownDrainClock.isDraining()) {
+            // #461：排空期不再新启重放。记录保持待重试状态，下次启动继续重放；
+            // 调度器通常已在 SmartLifecycle 阶段停止，此门拦截残余竞态调用。
+            for (SecureInvokeRecord secureInvokeRecord : secureInvokeRecords) {
+                ShutdownDrainClock.replaySkipped();
+                log.warn("排空截止：跳过重放（未执行，记录保留待下次启动重放）: id={}", secureInvokeRecord.getId());
+            }
+            return;
+        }
         for (SecureInvokeRecord secureInvokeRecord : secureInvokeRecords) {
             doAsyncInvoke(secureInvokeRecord);
         }
     }
 
     public void save(SecureInvokeRecord record) {
-        secureInvokeRecordDao.save(record);
+        if (!secureInvokeRecordDao.save(record)) {
+            throw new IllegalStateException("SecureInvoke intent was not persisted");
+        }
     }
 
     private void retryRecord(SecureInvokeRecord record, String errorMsg) {
@@ -63,12 +80,15 @@ public class SecureInvokeService {
     }
 
     private LocalDateTime getNextRetryTime(Integer retryTimes) {//或者可以采用退避算法
-        double waitMinutes = Math.pow(RETRY_INTERVAL_MINUTES, retryTimes);//重试时间指数上升 2m 4m 8m 16m
-        return LocalDateTime.now().plusMinutes((int) waitMinutes);
+        // Cap at 64 minutes: an extended MQ outage must not overflow the delay and strand committed sends.
+        double waitMinutes = Math.pow(RETRY_INTERVAL_MINUTES, Math.min(retryTimes, 6));
+        return LocalDateTime.now().plusMinutes((long) waitMinutes);
     }
 
     private void removeRecord(Long id) {
-        secureInvokeRecordDao.removeById(id);
+        if (!secureInvokeRecordDao.removeById(id)) {
+            throw new IllegalStateException("SecureInvoke sent but intent removal failed: " + id);
+        }
     }
 
     public void invoke(SecureInvokeRecord record, boolean async) {
@@ -84,6 +104,12 @@ public class SecureInvokeService {
             @Override
             public void afterCommit() {
                 //事务后执行
+                if (ShutdownDrainClock.isDraining()) {
+                    // #461：排空期不再新启重放；意图记录已持久化，下次启动由 retry() 重放
+                    ShutdownDrainClock.replaySkipped();
+                    log.warn("排空截止：事务提交后跳过重放（未执行，记录保留待下次启动重放）: id={}", record.getId());
+                    return;
+                }
                 if (async) {
                     doAsyncInvoke(record);
                 } else {
@@ -94,14 +120,39 @@ public class SecureInvokeService {
     }
 
     public void doAsyncInvoke(SecureInvokeRecord record) {
-        executor.execute(() -> {
-			log.info("消息同步执行 线程：{}", Thread.currentThread().getName());
-            doInvoke(record);
-        });
+        if (ShutdownDrainClock.isDraining()) {
+            // #461：doAsyncInvoke 是 retry()/afterCommit 之外的最后入口，再查一次截止
+            ShutdownDrainClock.replaySkipped();
+            log.warn("排空截止：跳过异步重放（未执行，记录保留待下次启动重放）: id={}", record.getId());
+            return;
+        }
+        try {
+            executor.execute(() -> {
+				log.info("消息同步执行 线程：{}", Thread.currentThread().getName());
+                doInvoke(record);
+            });
+        } catch (RejectedExecutionException refused) {
+            // #486 T5：执行资源已满时的调度拒绝是一种独立结果——既不是一次网络尝试（不推进 retryTimes，
+            // 不算进重试预算），也不能正常返回让调用方以为本次已执行完（记录必须保留待下次扫描）。
+            // 记录仍是 WAIT 且 next_retry_time 未变，下一次 retry() 扫描会重新拿到它。
+            admissionDeferred.incrementAndGet();
+            log.warn("重放执行资源已满，本轮不派发（未执行，未计一次尝试，记录保留待下次扫描）: id={}, reason={}",
+                    record.getId(), refused.getMessage());
+        }
+    }
+
+    /**
+     * #486 T5：执行资源拒绝累计次数（D7 容量测量用）。与真正执行过的尝试次数分开统计，
+     * 避免把调度拒绝混进重试量。
+     */
+    public long admissionDeferredCount() {
+        return admissionDeferred.get();
     }
 
     public void doInvoke(SecureInvokeRecord record) {
         SecureInvokeDTO secureInvokeDTO = record.getSecureInvokeDTO();
+        // #461：在途重放允许跑完（不加执行门），仅计数供关停结算区分"结果不确定"
+        ShutdownDrainClock.replayStarted();
         try {
             SecureInvokeHolder.setInvoking();
             Class<?> beanClass = Class.forName(secureInvokeDTO.getClassName());
@@ -119,6 +170,7 @@ public class SecureInvokeService {
             //执行失败，等待下次执行
             retryRecord(record, e.getMessage());
         } finally {
+            ShutdownDrainClock.replayFinished();
             SecureInvokeHolder.invoked();
         }
     }

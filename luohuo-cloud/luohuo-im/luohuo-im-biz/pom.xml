@@ -26,17 +26,11 @@
             <artifactId>luohuo-router</artifactId>
             <version>${luohuo-project.version}</version>
         </dependency>
-<!--        目前是为了引入 NotThreadSafe 的依赖-->
+        <!-- 直接提供 ACTrie 的 NotThreadSafe 注解，不依赖其他库的传递引入。 -->
         <dependency>
-            <groupId>com.alibaba</groupId>
-            <artifactId>dashscope-sdk-java</artifactId>
-            <version>2.11.0</version>
-            <exclusions>
-                <exclusion>
-                    <artifactId>slf4j-simple</artifactId>
-                    <groupId>org.slf4j</groupId>
-                </exclusion>
-            </exclusions>
+            <groupId>com.google.code.findbugs</groupId>
+            <artifactId>jsr305</artifactId>
+            <version>3.0.2</version>
         </dependency>
 
         <!--   自定义缓存   -->
@@ -174,8 +168,8 @@
                     <skip>false</skip>
                     <skipTests>false</skipTests>
                     <systemPropertyVariables>
-                        <!-- Testcontainers 内嵌 docker-java 默认 API 1.32,Docker 29.x daemon 要求 >=1.40 -->
-                        <api.version>1.43</api.version>
+                        <!-- Docker 29.x daemon 要求 API >=1.44；Testcontainers 默认 1.43 会被拒绝 -->
+                        <api.version>1.44</api.version>
                     </systemPropertyVariables>
                 </configuration>
             </plugin>

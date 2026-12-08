@@ -1,56 +1,87 @@
 # CLAUDE.md
 
-## team
+本文件说明 server 构建、架构与协议。跨组件质量判据见伞仓 `../docs/agents/verification.md`；部署示例是操作参考，不代表已取得目标环境写入授权。
 
-This repo is part of the AIChat(HuLa) project collaboration network via `claude-peers`.
+## Overview
 
-**Identity:** Use `whoami` to confirm your current peer ID and role. Do NOT assume a fixed identity — different members may check out this repo.
+HuLa-Server (`com.luohuo.flex`) is the IM + AI backend for HuLa, built on Spring Cloud 2024 / Spring Boot 3 / Java 21, with Netty, MyBatis-Plus, RocketMQ, Redis, and MySQL. It is a Maven multi-module microservices system. The framework parts (modeled on lamp-cloud) are split out into a separately-versioned starter library.
 
-**Team roster (brief):**
+## Two top-level Maven projects (build order matters)
 
-| Peer ID | Role | Scope |
-|---------|------|-------|
-| manager | manager | PRD, task coordination, teamdocs maintenance |
-| frontend-dev | developer | HuLa + HuLa-Admin frontend |
-| server-dev | developer | HuLa-Server backend |
-| plugin-dev | developer | aichat-plugins bridge |
-| backend-tester | tester | API/integration testing, CI/CD, runtime env |
-| ui-tester | tester | Windows/Android client testing |
-| reviewer | reviewer | PRD review, code review (reports to manager) |
+This repo contains **two independent Maven reactors**, not one:
 
-For full details (responsibilities, workflow, contacts): `get_group_doc` or read `teamdocs/group_doc.md`.
+1. **`luohuo-util/`** — the framework/starter library (version `3.0.6`, artifacts under `com.luohuo`). Provides `luohuo-core`, `luohuo-databases`, `luohuo-uid`, `luohuo-tenant`, and the `*-starter` modules (cache, captcha, cloud, echo, log, mq, scan, swagger2, transaction, validator, xss). It is **not** part of the `luohuo-cloud` reactor — it must be `mvn install`ed to the local repo **first**, because `luohuo-cloud` depends on its published artifacts.
 
-**Scope rules:** Only modify `teamdocs/`. Code changes in frontend/plugins/server must go through the respective developer peer.
+2. **`luohuo-cloud/`** — the actual microservices application (version `3.0.6`), which consumes the `luohuo-util` artifacts.
 
-**Coordination:** Update `set_summary` daily. Use `send_message` for short comms; write to `teamdocs/` for docs/reports then send the path.
+### Build commands
 
-## teamdocs
+```bash
+# 1. Install the framework library to the local Maven repo (REQUIRED first):
+cd luohuo-util
+mvn clean install -Dmaven.javadoc.skip=true -Dgpg.skip=true -Dmaven.source.skip=true -f pom.xml
 
-`teamdocs` 是通过 `git submodule` 管理的子模块，指向 `https://github.com/hua0424/aichat-hula-docs.git`。
+# 2. Install the microservices reactor. The `install` (not just `package`) step is REQUIRED:
+#    src/main/filters/*.properties values are filtered into target/ during install — bootstrap.yml
+#    placeholders like @nacos.ip@, @profile.active@, @database.type@ are resolved at this step.
+cd ../luohuo-cloud
+mvn clean install
 
-**对该目录执行任何提交或更新操作时，必须使用 git submodule 相关命令：**
+# Bump version across a reactor:
+mvn versions:set -DnewVersion="3.0.7" -DskipTests -DgenerateBackupPoms=false
+```
 
-- 拉取更新：`git submodule update --remote --merge teamdocs`
-- 进入目录后提交：先 `cd teamdocs`，然后正常 `git add` / `git commit` / `git push`，最后回到父仓库执行 `git add teamdocs` 提交子模块指针变更
-- 初始化/克隆：`git submodule update --init --recursive`
-- 查看状态：`git submodule status`
+测试范围以当前源码、POM 和实际运行输出为准。部署配方可能跳过测试，仅证明构建，不能报告为单测通过；运行正确性需要对应版本的实际服务行为与端到端证据，构建成功不能代替。 Production deploy uses `luohuo-cloud/src/main/bin/*.sh` (Jenkins) — `run.sh <module> <dir> <profile> {start|stop|restart|status}`, plus per-service `restart-luohuo-*.sh` and `all-start.sh` / `all-stop.sh`.
 
-**切勿**直接在父仓库中对 `teamdocs` 目录内的文件做 `git add` / `git commit` — 子模块目录在父仓库中只记录为一个提交指针，而不是文件内容。
+## Required infrastructure (must be running before any service)
 
-## graphify
+Nacos (dev: `3.0.2`, web port `8080`; older `8848`), RocketMQ, MySQL, Redis. Optional: Seata, Sentinel dashboard. See `luohuo-cloud/开发必看.md` for the local bring-up steps and `docs/install/docker/` for one-click component deployment. Import schemas from `docs/sql/` (`luohuo_dev.sql`, `luohuo_im_01.sql`).
 
-This project has a graphify knowledge graph at graphify-out/.
+## Configuration lives in Nacos, not in the jars
 
-Rules:
-- Before answering architecture or codebase questions, read graphify-out/GRAPH_REPORT.md for god nodes and community structure
-- If graphify-out/wiki/index.md exists, navigate it instead of reading raw files
-- After modifying code files in this session, run `python3 -c "from graphify.watch import _rebuild_code; from pathlib import Path; _rebuild_code(Path('.'))"` to keep the graph current
+Each `*-server` ships only a thin `bootstrap.yml` (filtered placeholders) + `bootstrap-dev.yml` (switches logback config). **All real config is pulled from Nacos** via `shared-configs`: `common.yml`, `redis.yml`, the datasource config (`@database.type@`), and `rocketmq.yml`. The seed copies of every Nacos config live in `luohuo-support/luohuo-boot-server/src/main/resources/config/{dev,prod}/` (`mysql.yml`, `redis.yml`, `rocketmq.yml`, `sa-token.yml`, `oss.yml`, `gateway-server.yml`, per-service `*-server.yml`, …). **Edit config there and re-publish to Nacos** — editing a running service's classpath does nothing.
 
-## compact
+## Module anatomy
 
-When summarizing, always preserve:
-- The current design plan and architecture decisions
-- All files modified so far and their key changes
-- Unresolved TODOs and next steps
-- Any errors encountered and how they were fixed
-- Current task state (what's done, what's in progress)
+`luohuo-cloud` aggregates these reactors (see root `pom.xml`): `luohuo-dependencies-parent` (BOM / version management), `luohuo-public` (shared SDKs), `luohuo-base`, `luohuo-oauth`, `luohuo-ws`, `luohuo-im`, `luohuo-gateway`, `luohuo-support`, `luohuo-system`. (The upstream `luohuo-ai` direct-LLM module and `luohuo-generator` scaffolding tool were retired wholesale in aichatoverview#168 — AI capability lives exclusively on the aiclaw path via `plugins`, see below.)
+
+Each business service follows the same **five-layer split** (e.g. `luohuo-im/`):
+
+- `*-entity` — domain entities, DTOs, enums
+- `*-facade` — Feign client interfaces + DTOs exposed to **other** services (inter-service contract)
+- `*-biz` — business logic, mappers, services (the bulk of the code)
+- `*-controller` — REST controllers
+- `*-server` — the Spring Boot entry point (`*ServerApplication.java`) + `bootstrap.yml`; this is the deployable
+
+`luohuo-public` holds cross-service building blocks: `luohuo-common`, `luohuo-model`, `luohuo-router`, `luohuo-config-sdk`, `luohuo-file-sdk`, `luohuo-data-scope-sdk`, `luohuo-database-mode`, `luohuo-login-user-facade`, `luohuo-sa-token-ext`.
+
+## Service topology & gateway routing
+
+The gateway (`luohuo-gateway`) is the single entry. It has a virtual `context-path: /api` that `ContextPathFilter` strips, then routes by path prefix (config in `.../config/dev/gateway-server.yml`), each with `StripPrefix=1`:
+
+| Path prefix | Service | Role |
+|---|---|---|
+| `/oauth/**` | luohuo-oauth-server | login (password / SMS / email / QR-scan), token issuance |
+| `/im/**` | luohuo-im-server | messages, groups, friends, conversations (persistence + dispatch) |
+| `/ws/**` | luohuo-ws-server | WebFlux+Netty long connections, push, WebRTC P2P (SRS) |
+| `/base/**` | luohuo-base-server | multi-tenant, org/role/RBAC, application registry |
+| `/system/**` | luohuo-system-server | admin/config, stats, content audit |
+
+(`/ai/**` → luohuo-ai-server was removed in aichatoverview#168; a 404 on `/api/ai/**` is expected.)
+
+`spring.application.path` in each `bootstrap.yml` (e.g. `/im`) must match its gateway prefix — `luohuo-scan-starter` uses it to register endpoint URIs for permission scanning.
+
+## IM message dispatch (the core flow)
+
+Single/group message path: **client → gateway → luohuo-im (persist) → `PushService` → query routing table for the target user's WS node → resolve node-device-user mapping → publish to that WS node's dedicated RocketMQ topic → WS node consumes → look up local session (fingerprint) map → push to client → client ACK → mark delivered**. This "precise routing" (vs. broadcast) is what keeps push O(k) instead of O(N) across nodes — do not reintroduce all-node broadcast. RocketMQ is also used for transactional/ordered messaging in IM.
+
+## AI capability (aiclaw only — `luohuo-ai` is retired)
+
+All AI goes through the **aiclaw** path inside `luohuo-im`: client → `/im/aiclaw/*` + message dispatch → `plugins` (aichat-node) → openclaw gateway → the user's own agent. The upstream direct-LLM module `luohuo-ai` (Spring AI, 20+ providers, image/TTS/video/music) was deleted wholesale with its `ai_*` tables, gateway route, and deploy scripts in aichatoverview#168 — do not reintroduce it or route AI features through server-side LLM calls.
+
+## Conventions
+
+- Auth/permissions: **SA-Token** (`1.42.0`), config in Nacos `sa-token.yml`; gateway does JWT verification + permission checks.
+- Persistence: **MyBatis-Plus** (`3.5.11`) + `mybatis-plus-join`, **Dynamic Datasource** for multi-tenant sharding.
+- Logging path is set in `bootstrap.yml` (absolute path, intentionally — see the comment there); never move logging config out of `bootstrap.yml` or it creates `log.path_IS_UNDEFINED` dirs.
+- `gray_version` metadata in Nacos discovery is used for gray-release routing.

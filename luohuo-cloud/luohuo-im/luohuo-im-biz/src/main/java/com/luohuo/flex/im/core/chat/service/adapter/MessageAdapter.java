@@ -6,6 +6,7 @@ import com.luohuo.flex.im.common.enums.YesOrNoEnum;
 import com.luohuo.flex.im.domain.entity.Announcements;
 import com.luohuo.flex.im.domain.entity.Message;
 import com.luohuo.flex.im.domain.entity.MessageMark;
+import com.luohuo.flex.im.domain.entity.msg.MessageExtra;
 import com.luohuo.flex.im.domain.vo.response.msg.AudioCallMsgDTO;
 import com.luohuo.flex.im.domain.vo.response.msg.BodyDTO;
 import com.luohuo.flex.im.domain.vo.response.msg.VideoCallMsgDTO;
@@ -53,6 +54,13 @@ public class MessageAdapter {
 		if (request.isSkipPush() && request.getSendTime() != null) {
 			msg.setCreateTime(clampSendTime(request.getSendTime()));
 		}
+		// F3-1 #42: 把客户端临时 id 放进 extra 随消息落库,供 sync 路径回读后回显给发送者精确 reconcile。
+		// 仅在带 clientMsgId 时创建 extra;不带时 extra 维持 null,不改变原有行为。
+		// 各子类 handler 的 saveMsg 都以 Optional.ofNullable(msg.getExtra()).orElse(new) 保留既有 extra,此值得以存活。
+		if (request.getClientMsgId() != null || request.getCommandFeedbackRequestId() != null) {
+			msg.setExtra(MessageExtra.builder().clientMsgId(request.getClientMsgId())
+                    .commandFeedback(request.getCommandFeedbackRequestId()).build());
+		}
 		return msg;
     }
 
@@ -85,6 +93,50 @@ public class MessageAdapter {
                 .collect(Collectors.toList());
     }
 
+    /**
+     * REQ-004 S5: 把房间类型回填到已构建的 ChatMessageResp 上。
+     * 域实体 {@link Message} 不持有 roomType，buildMsgResp 阶段拿不到 Room，
+     * 故由持有 Room 的推送点（MsgSendConsumer）在 push 前调用本方法填充。
+     * roomType 取值见 {@code RoomTypeEnum}（GROUP=1, FRIEND=2）。
+     *
+     * @param resp     已构建的聊天消息响应（可为 null，则不做任何事）
+     * @param roomType 房间类型，来自 {@code Room#getType()}
+     */
+    public static void fillRoomType(ChatMessageResp resp, Integer roomType) {
+        if (resp != null && resp.getMessage() != null) {
+            resp.getMessage().setRoomType(roomType);
+        }
+    }
+
+    /**
+     * REQ-004 S23: 把发送者用户类型回填到已构建的 ChatMessageResp.fromUser 上。
+     * 域实体 {@link Message} 只持有 fromUid，buildMsgResp 阶段拿不到 userType，
+     * 故由持有用户缓存的 {@code ChatServiceImpl#getMsgRespBatch} 在返回前调用本方法填充。
+     * userType 取值见 {@code UserTypeEnum}（SYSTEM=1, BOT=2, NORMAL=3, AICLAW=4）。
+     * aiclaw 插件据 {@code fromUser.userType==4} 做 AI-to-AI 反环路与 respondToAi 判定。
+     *
+     * @param resp     已构建的聊天消息响应（resp 或 resp.fromUser 为 null 则不做任何事）
+     * @param userType 发送者用户类型，来自 {@code SummeryInfoDTO#getUserType()}（可为 null）
+     */
+    public static void fillFromUserType(ChatMessageResp resp, Integer userType) {
+        if (resp != null && resp.getFromUser() != null) {
+            resp.getFromUser().setUserType(userType);
+        }
+    }
+
+    /**
+     * REQ-021: 把发送者显示名回填到已构建的 ChatMessageResp.fromUser 上。
+     * 域实体 Message 只持有 fromUid，故由 ChatServiceImpl#getMsgRespBatch 解析「群昵称优先、回退用户名」后填充。
+     * aiclaw 插件据此在群语境标注发言人，避免 [unknown(uid)]。
+     * @param resp 已构建的聊天消息响应（resp 或 resp.fromUser 为 null 则不做任何事）
+     * @param name 发送者显示名（可为 null）
+     */
+    public static void fillFromUserName(ChatMessageResp resp, String name) {
+        if (resp != null && resp.getFromUser() != null) {
+            resp.getFromUser().setName(name);
+        }
+    }
+
     private static ChatMessageResp.Message buildMessage(Message message, List<MessageMark> marks, Long receiveUid) {
         ChatMessageResp.Message messageVO = new ChatMessageResp.Message();
         BeanUtil.copyProperties(message, messageVO);
@@ -95,6 +147,11 @@ public class MessageAdapter {
         }
         //消息标记
         messageVO.setMessageMarks(buildMsgMark(marks, receiveUid));
+        // F3-1 #42: 回显持久化在 extra 里的 clientMsgId(三条读路径均经此点),供发送者精确 reconcile 乐观气泡。
+        messageVO.setClientMsgId(message.getExtra() == null ? null : message.getExtra().getClientMsgId());
+        if (message.getExtra() != null && message.getExtra().getCommandFeedback() != null) {
+            messageVO.setExtra(new HashMap<>(Map.of("commandFeedback", message.getExtra().getCommandFeedback())));
+        }
         return messageVO;
     }
 

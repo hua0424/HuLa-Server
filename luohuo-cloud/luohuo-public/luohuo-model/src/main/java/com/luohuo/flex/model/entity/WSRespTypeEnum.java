@@ -67,7 +67,19 @@ public enum WSRespTypeEnum {
 	STREAM_START("streamStart", "流式消息开始", WSStreamStart.class),
 	STREAM_DELTA("streamDelta", "流式消息片段", WSStreamDelta.class),
 	STREAM_END("streamEnd", "流式消息结束", WSStreamEnd.class),
-	AICLAW_AUTH_REQUEST("aiclawAuthRequest", "AI助理授权请求", WSAiclawAuthRequest.class)
+
+	// REQ-004: thinking 事件 + 群配置变更
+	THINKING_START("thinkingStart", "thinking 开始", WSThinkingStart.class),
+	THINKING_DELTA("thinkingDelta", "thinking 增量", WSThinkingDelta.class), // S4 起废弃，不再广播、不复用
+	THINKING_END("thinkingEnd", "thinking 结束", WSThinkingEnd.class),
+	GROUP_CONFIG_CHANGE("groupConfigChange", "群配置变更", WSGroupConfigChange.class),
+	COMMAND_POLICY_CHANGE("commandPolicyChange", "aichatoverview#504 命令权限变更", WSCommandPolicyChange.class),
+	COMMAND_APPROVAL_REQUEST("commandApprovalRequest", "aichatoverview#505 主人待审批命令", WSCommandApproval.class),
+	COMMAND_APPROVAL_RESULT("commandApprovalResult", "aichatoverview#505 审批结果（解锁发起人输入框）", WSCommandApproval.class),
+
+	AICLAW_AUTH_REQUEST("aiclawAuthRequest", "AI助理授权请求", WSAiclawAuthRequest.class),
+	AICLAW_PERSONA_CHANGED("aiclawPersonaChanged", "AI助理人设变更", WSAiclawPersonaChanged.class),
+	USER_INFO_CHANGE("userInfoChange", "用户资料变更", WSUserInfoChange.class),
     ;
 
     private final String type;

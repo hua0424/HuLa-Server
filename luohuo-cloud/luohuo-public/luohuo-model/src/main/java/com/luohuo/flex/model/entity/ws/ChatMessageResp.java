@@ -29,6 +29,10 @@ public class ChatMessageResp implements Serializable {
     public static class UserInfo {
         @Schema(description ="用户id")
         private String uid;
+        @Schema(description ="用户类型 1系统 2机器人 3普通用户 4aiclaw（REQ-004 S23：供 aiclaw 反环路与 respondToAi 判定）")
+        private Integer userType;
+        @Schema(description = "发送者显示名（REQ-021：群昵称优先，回退用户名；供 aiclaw 群语境标注发言人）")
+        private String name;
     }
 
     @Data
@@ -37,6 +41,8 @@ public class ChatMessageResp implements Serializable {
         private String id;
         @Schema(description ="房间id")
         private String roomId;
+        @Schema(description ="房间类型：1=群聊,2=单聊")
+        private Integer roomType;
         @Schema(description ="消息发送时间")
         private LocalDateTime sendTime;
         @Schema(description ="消息类型 1正常文本 2.撤回消息")
@@ -47,6 +53,14 @@ public class ChatMessageResp implements Serializable {
 		private Map<Integer, MarkItem> messageMarks;
 		@Schema(description = "aiclaw 扩展信息，仅推送给 aiclaw 用户时附加")
 		private AiclawExt aiclaw;
+		/**
+		 * REQ-004 M2-2: aiclaw 扩展字段（thinkingId、autoReply 等，不持久化，仅 WS push 透传）
+		 */
+		@Schema(description = "aiclaw 扩展字段（thinkingId、autoReply 等，WS 推送透传）")
+		private Map<String, Object> extra;
+		@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+		@Schema(description="客户端临时消息 id 回显（F3-1 #42：nullable；仅发送者据此精确 reconcile 乐观气泡；WS receiveMessage + /chat/msg/list sync 两路都回带）")
+		private String clientMsgId;
     }
 
 	@Data
@@ -67,7 +81,7 @@ public class ChatMessageResp implements Serializable {
 		private String senderName;
 		@Schema(description = "是否为 aiclaw 的 owner")
 		private Boolean isOwner;
-		@Schema(description = "对外人设（系统 prompt）")
+		@Schema(description = "人设（系统 prompt）")
 		private String publicPersona;
 		@Schema(description = "关系说明")
 		private String relationDesc;

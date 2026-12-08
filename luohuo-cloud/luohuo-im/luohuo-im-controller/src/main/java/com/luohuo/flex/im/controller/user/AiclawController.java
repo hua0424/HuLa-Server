@@ -2,13 +2,18 @@ package com.luohuo.flex.im.controller.user;
 
 import com.luohuo.basic.base.R;
 import com.luohuo.basic.context.ContextUtil;
+import com.luohuo.flex.im.core.chat.service.ThinkingService;
 import com.luohuo.flex.im.core.user.service.AiclawService;
 import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawActivateReq;
 import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawAuthConfirmReq;
 import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawCreateReq;
 import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawPersonaReq;
 import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawRelationReq;
+import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawReportHostInfoReq;
+import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawReportTypeReq;
+import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawThinkingByTriggerReq;
 import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawUpdateReq;
+import com.luohuo.flex.im.domain.vo.req.aiclaw.AiclawVerifyTokenReq;
 import com.luohuo.flex.im.domain.vo.req.CursorPageBaseReq;
 import com.luohuo.flex.im.domain.vo.res.CursorPageBaseResp;
 import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawActivateResp;
@@ -16,15 +21,22 @@ import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawConversationResp;
 import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawCreateResp;
 import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawFriendResp;
 import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawListResp;
+import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawPersonaResp;
+import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawTokenInfo;
+import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawThinkingDetailResp;
+import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawThinkingListItemResp;
 import com.luohuo.flex.im.domain.vo.resp.aiclaw.AiclawTokenResp;
 import com.luohuo.flex.model.entity.ws.ChatMessageResp;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.annotation.Resource;
 import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * AI助理管理
@@ -36,6 +48,24 @@ public class AiclawController {
 
 	@Resource
 	private AiclawService aiclawService;
+
+	@Resource
+	private ThinkingService thinkingService;
+
+	@GetMapping("/thinking/{thinkingId}")
+	@Operation(summary = "回看 aiclaw thinking 全文（仅房间成员可见）")
+	public R<AiclawThinkingDetailResp> reviewThinking(@PathVariable Long thinkingId) {
+		// IDOR 防护：以当前登录用户（caller）为授权主体，校验其为该 thinking 所属房间成员
+		return R.success(thinkingService.reviewThinking(thinkingId, ContextUtil.getUid()));
+	}
+
+	@PostMapping("/thinking/by-trigger")
+	@Operation(summary = "按触发消息批量反查 thinking 元数据（仅房间成员，metadata only）")
+	public R<List<AiclawThinkingListItemResp>> listThinkingByTrigger(
+			@Valid @RequestBody AiclawThinkingByTriggerReq req) {
+		return R.success(thinkingService.listThinkingByTriggerMsgIds(
+				req.getRoomId(), ContextUtil.getUid(), req.getTriggerMsgIds()));
+	}
 
 	@PostMapping("/create")
 	@Operation(summary = "创建AI助理，返回加密激活 token")
@@ -49,10 +79,51 @@ public class AiclawController {
 		return R.success(aiclawService.activate(req));
 	}
 
+	@PostMapping("/anyTenant/verify-token")
+	@Operation(summary = "校验 aiclaw connectionToken 并回源重建缓存（gateway 缓存缺失时调用，无需登录态）")
+	public ResponseEntity<R<AiclawTokenInfo>> verifyToken(@Valid @RequestBody AiclawVerifyTokenReq req) {
+		AiclawTokenInfo info = aiclawService.verifyAndCacheToken(req.getToken());
+		if (info != null) {
+			return ResponseEntity.ok(R.success(info));
+		}
+		return ResponseEntity.status(HttpStatus.NOT_FOUND).body(R.fail("aiclaw token无效"));
+	}
+
 	@GetMapping("/list")
 	@Operation(summary = "获取AI助理列表")
 	public R<List<AiclawListResp>> list() {
 		return R.success(aiclawService.list(ContextUtil.getUid()));
+	}
+
+	@PostMapping("/report-agent-type")
+	@Operation(summary = "aiclaw 连接后上报 agent 类型（REQ-009 #83，仅可上报自身类型）")
+	public R<Void> reportAgentType(@RequestBody AiclawReportTypeReq req) {
+		// 防伪造：caller 的 uid（来自 aiclaw connectionToken）即被上报方，只能上报自己的类型
+		aiclawService.reportAgentType(ContextUtil.getUid(), req.getAgentType());
+		return R.success();
+	}
+
+	@PostMapping("/report-host-info")
+	@Operation(summary = "aiclaw 上报主机信息（aichatoverview#193：hostname/ip/workspaceBase 按字段合并入 adapter_config，仅可上报自身）")
+	public R<Void> reportHostInfo(@RequestBody AiclawReportHostInfoReq req) {
+		// 防伪造：caller 的 uid（来自 aiclaw connectionToken）即被上报方，只能上报自己的主机信息
+		aiclawService.reportHostInfo(ContextUtil.getUid(), req);
+		return R.success();
+	}
+
+	@GetMapping("/self/persona")
+	@Operation(summary = "获取本人设（aiclaw 自作用域）")
+	public R<AiclawPersonaResp> getSelfPersona() {
+		// 自作用域：uid 来自 aiclaw connectionToken 认证身份，只能拉取自己的人设
+		return R.success(aiclawService.getSelfPersona(ContextUtil.getUid()));
+	}
+
+	@GetMapping("/self/prompts")
+	@Operation(summary = "获取 AI 助理 system prompt 模板（aiclaw 自作用域，REQ-018 #217）")
+	public R<Map<String, String>> getSelfPrompts() {
+		// 自作用域：uid 来自 aiclaw connectionToken 认证身份；模板为全局配置（base_config type='agent_prompt'），
+		// 无需 owner 校验。占位符原样下发，渲染由 plugins 侧完成。
+		return R.success(aiclawService.getSelfPrompts(ContextUtil.getUid()));
 	}
 
 	@GetMapping("/{uid}/activation-token")
@@ -89,7 +160,7 @@ public class AiclawController {
 	}
 
 	@PutMapping("/{uid}/persona")
-	@Operation(summary = "设置AI助理对外人设")
+	@Operation(summary = "设置AI助理人设")
 	public R<Void> setPersona(@PathVariable Long uid, @Valid @RequestBody AiclawPersonaReq req) {
 		aiclawService.setPersona(uid, req.getPublicPersona(), ContextUtil.getUid());
 		return R.success();

@@ -111,4 +111,64 @@ public class WsAdapter {
 		wsBaseResp.setData(StrUtil.format("你已{}屏蔽来自{}的消息", state? "":"解除",name));
 		return wsBaseResp;
 	}
+
+	/**
+	 * REQ-004 M3: 群配置变更 WS 推送
+	 */
+	public static WsBaseResp<WSGroupConfigChange> buildGroupConfigChange(WSGroupConfigChange change) {
+		WsBaseResp<WSGroupConfigChange> wsBaseResp = new WsBaseResp<>();
+		wsBaseResp.setType(WSRespTypeEnum.GROUP_CONFIG_CHANGE.getType());
+		wsBaseResp.setData(change);
+		return wsBaseResp;
+	}
+
+	/**
+	 * aichatoverview#504: 命令权限变更 WS 推送（失效通知；收到后重拉权限视图/目录）
+	 */
+	public static WsBaseResp<WSCommandPolicyChange> buildCommandPolicyChange(WSCommandPolicyChange change) {
+		WsBaseResp<WSCommandPolicyChange> wsBaseResp = new WsBaseResp<>();
+		wsBaseResp.setType(WSRespTypeEnum.COMMAND_POLICY_CHANGE.getType());
+		wsBaseResp.setData(change);
+		return wsBaseResp;
+	}
+
+	/**
+	 * aichatoverview#505: 新待审批命令推给主人。
+	 */
+	public static WsBaseResp<WSCommandApproval> buildCommandApprovalRequest(WSCommandApproval approval) {
+		WsBaseResp<WSCommandApproval> wsBaseResp = new WsBaseResp<>();
+		wsBaseResp.setType(WSRespTypeEnum.COMMAND_APPROVAL_REQUEST.getType());
+		wsBaseResp.setData(approval);
+		return wsBaseResp;
+	}
+
+	/**
+	 * aichatoverview#505: 审批终态推给发起人，仅用于立即解除当前房间输入框等待。
+	 */
+	public static WsBaseResp<WSCommandApproval> buildCommandApprovalResult(WSCommandApproval approval) {
+		WsBaseResp<WSCommandApproval> wsBaseResp = new WsBaseResp<>();
+		wsBaseResp.setType(WSRespTypeEnum.COMMAND_APPROVAL_RESULT.getType());
+		wsBaseResp.setData(approval);
+		return wsBaseResp;
+	}
+
+	/**
+	 * #188 F2: aiclaw 人设变更 WS 推送（失效通知；plugins 收到后应重拉 self/persona）
+	 */
+	public static WsBaseResp<WSAiclawPersonaChanged> buildAiclawPersonaChanged(WSAiclawPersonaChanged change) {
+		WsBaseResp<WSAiclawPersonaChanged> wsBaseResp = new WsBaseResp<>();
+		wsBaseResp.setType(WSRespTypeEnum.AICLAW_PERSONA_CHANGED.getType());
+		wsBaseResp.setData(change);
+		return wsBaseResp;
+	}
+
+	/**
+	 * #192: 用户资料变更 WS 推送（失效通知；前端收到后刷新该用户的显示资料）
+	 */
+	public static WsBaseResp<WSUserInfoChange> buildUserInfoChange(WSUserInfoChange change) {
+		WsBaseResp<WSUserInfoChange> wsBaseResp = new WsBaseResp<>();
+		wsBaseResp.setType(WSRespTypeEnum.USER_INFO_CHANGE.getType());
+		wsBaseResp.setData(change);
+		return wsBaseResp;
+	}
 }
