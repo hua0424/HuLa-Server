@@ -12,6 +12,8 @@ x-v2-replica: &v2-replica
     SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/aichat_v2?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true
     SPRING_DATASOURCE_USERNAME: aichat_v2
     SPRING_DATASOURCE_PASSWORD: ${V2_DB_PASSWORD:?set V2_DB_PASSWORD}
+    SPRING_FLYWAY_CONNECT_RETRIES: 6
+    SPRING_FLYWAY_CONNECT_RETRIES_INTERVAL: 5s
     AICHAT_STORAGE_ENDPOINT: http://minio:9000
     AICHAT_STORAGE_ACCESS_KEY: ${V2_STORAGE_ACCESS_KEY:-aichat-v2-app}
     AICHAT_STORAGE_SECRET_KEY: ${V2_STORAGE_SECRET_KEY:?set V2_STORAGE_SECRET_KEY}
@@ -59,6 +61,11 @@ services:
       - ${V2_H5_DIR:-./h5-dist}:/usr/share/nginx/html:ro
     ports:
       - "${V2_BIND_ADDRESS:-127.0.0.1}:${V2_EDGE_PORT:-28086}:8088"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8088/health/live"]
+      interval: 3s
+      timeout: 4s
+      retries: 12
 
   mysql:
     image: mysql:5.7.41
@@ -80,24 +87,39 @@ services:
     image: redis:7-alpine
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   namesrv:
     image: apache/rocketmq:4.9.4
     command: ["sh", "mqnamesrv"]
     environment:
       JAVA_OPT_EXT: "-Xms128m -Xmx128m -Xmn64m"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9876"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   broker:
     image: apache/rocketmq:4.9.4
     command: ["sh", "mqbroker", "-n", "namesrv:9876"]
     environment:
       JAVA_OPT_EXT: "-Xms256m -Xmx256m -Xmn128m -XX:MaxDirectMemorySize=256m"
-    depends_on: [namesrv]
-    volumes:
-      - rocketmq-data:/home/rocketmq/store
+    depends_on:
+      namesrv:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10911"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   minio:
-    image: &minio-image ${V2_MINIO_IMAGE:-ghcr.io/coollabsio/minio:RELEASE.2025-10-15T17-29-55Z}
+    image: &minio-image ${V2_MINIO_IMAGE:-ghcr.io/coollabsio/minio@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9}
     command: ["server", "/data"]
     environment: &minio-env
       MINIO_ROOT_USER: ${V2_MINIO_ROOT_USER:-v2-dev-admin}
@@ -122,5 +144,4 @@ services:
 volumes:
   mysql-data:
   redis-data:
-  rocketmq-data:
   minio-data:

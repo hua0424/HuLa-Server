@@ -9,11 +9,13 @@ map $http_x_request_id $v2_request_id {
 }
 
 upstream v2_http {
+    zone v2_http 64k;
     server replica-a:${V2_HTTP_PORT};
     server replica-b:${V2_HTTP_PORT};
 }
 
 upstream v2_ws {
+    zone v2_ws 64k;
     server replica-a:${V2_WS_PORT};
     server replica-b:${V2_WS_PORT};
 }

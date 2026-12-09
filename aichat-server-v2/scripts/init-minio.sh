@@ -44,10 +44,10 @@ if ! (
 fi
 if ! mc admin policy attach v2 aichat-v2-objects --user "$AICHAT_STORAGE_ACCESS_KEY" >/dev/null 2>&1; then
     # An existing attachment is expected when bringing the same dev volume up again.
-    if ! mc admin policy entities v2 --user "$AICHAT_STORAGE_ACCESS_KEY" --json |
-        grep -Fq '"aichat-v2-objects"'; then
-        echo "MinIO policy attachment failed" >&2
-        exit 1
-    fi
+    attached=$(mc admin policy entities v2 --user "$AICHAT_STORAGE_ACCESS_KEY" --json 2>/dev/null || true)
+    case "$attached" in
+        *'"aichat-v2-objects"'*) ;;
+        *) echo "MinIO policy attachment failed" >&2; exit 1 ;;
+    esac
 fi
 echo "MinIO private bucket and application policy ready"

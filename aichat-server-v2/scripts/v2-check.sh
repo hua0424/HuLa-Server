@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname -- "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-edge="http://127.0.0.1:$(docker compose -f docker-compose.dev.yml port nginx 8088 | awk -F: '{print $NF}')"
+binding=$(docker compose -f docker-compose.dev.yml port nginx 8088)
+edge="http://${binding/#0.0.0.0:/127.0.0.1:}"
 origin=${V2_ORIGIN:-$edge}
 
 header() {
@@ -38,7 +39,7 @@ done
 # An unknown API path proves routing and the HTTP error contract independently of business endpoints.
 for path in /api/v2 /api/v2/foundation-route-check; do
     id=smoke-api-route
-    status=$(request -H "X-Request-Id: $id" -H "Origin: $origin" "$edge$path")
+    status=$(request -H "X-Request-Id: $id" -H "Host: ${origin#*://}" -H "Origin: $origin" "$edge$path")
     [[ "$status" == 404 && "$(header x-request-id)" == "$id" && "$(header x-aichat-instance)" =~ ^[ab]$ ]]
     python3 -c 'import json, sys; v=json.load(sys.stdin); assert v == {"requestId": sys.argv[1], "error": {"code": "NOT_FOUND", "message": "Not Found"}}' "$id" <"$tmp/body"
     printf '%s 404 requestId=%s instance=%s error=NOT_FOUND\n' "$path" "$id" "$(header x-aichat-instance)"
