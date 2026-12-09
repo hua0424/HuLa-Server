@@ -43,11 +43,11 @@ SQL
 
 MinIO 冒烟复用同一个存储适配器。将 `AICHAT_STORAGE_ENDPOINT` 指向本机 MinIO 冒烟端口，通过环境注入该桶的应用访问密钥及桶名，然后运行 `mvn -B -ntp -Dtest=ObjectStorageTest test`。测试在两个前缀下以同一对象 ID 分别上传并读取不同内容，再清理对象。运行 `scripts/v2-minio-policy-check.sh` 验证应用账号无法写入前缀外路径，并验证匿名请求无法读取私有对象。
 
-实测记录见 [后端 Compose 验收](evidence/compose-verification.md)。
+实测记录见 [后端 Compose 验收](evidence/compose-verification.md)。aihost 采用[单次迁移操作](evidence/flyway-aihost.md)，应用副本启动时关闭 Flyway。
 
 ## H5 同源模板
 
-前端构建使用相对 base `./` 和 Hash 路由。将外部前端构建目录通过 `V2_H5_DIR` 挂载。浏览器使用同源根路径 `/api/v2`、`/ws/chat`、`/ws/plugin`，Nginx 保留客户端 Origin。运行检查脚本时可用 `V2_ORIGIN` 指定实际入口 Origin。模板日志在 [evidence](evidence/) 中单列，来自运维交接时的模拟上游。真实镜像验收覆盖后端路由和探针。
+前端构建使用相对 base `./` 和 Hash 路由。将外部前端构建目录通过 `V2_H5_DIR` 挂载。目录使用各自的 `index.html`，缺失静态路径返回 404。浏览器使用同源根路径 `/api/v2`、`/ws/chat`、`/ws/plugin`，Nginx 保留客户端 Origin。运行检查脚本时可用 `V2_ORIGIN` 指定实际入口 Origin。模板日志在 [evidence](evidence/) 中单列，来自运维交接时的模拟上游。真实镜像验收覆盖后端路由和探针。
 
 ## 停止
 

@@ -14,7 +14,7 @@
 | 端口 | 每副本 HTTP 8080、Netty WS 8081，入口 28086，HTTP 直连 28180 / 28181，MinIO 冒烟 29000，宿主机默认回环 |
 | 隔离依赖 | MySQL 5.7.41、Redis 7、RocketMQ 4.9.4 NameServer/Broker、MinIO 独立部署 |
 
-镜像用于本机 Compose，构建标签与摘要来自 Docker BuildKit。最终 PR 中追加了 Compose 探针、Nginx 分流和验收文档，应用 Dockerfile、编译输入与构建提交相同。候选测试机的镜像分发、空库及专用账号和 MinIO endpoint 由联调环境确认。
+镜像用于本机 Compose，构建标签与摘要来自 Docker BuildKit。最终 PR 中追加了 Compose 探针、Nginx 分流和验收文档，应用 Dockerfile、编译输入与构建提交相同。候选测试机的应用镜像分发和完整双副本联调等待接入。aihost 的 MinIO 隔离依赖结果在下文记录。
 
 ## 空库和迁移
 
@@ -76,17 +76,28 @@ Successful /health/live responses: replica-a=6 replica-b=6
 1. 峰哥在 aihost 用 `docker buildx imagetools inspect` 核实 `RELEASE.2025-10-15T17-29-55Z` 指向审批摘要。按 aihost 实际平台拉取 `ghcr.io/coollabsio/minio@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9`，用 `docker image inspect` 记录 RepoDigest、OS/架构和镜像 ID，再将联调 Compose 固定到该摘要。本机验证平台为 `linux/amd64`。
 2. GHCR 受阻时，使用现有同平台镜像 tar 交接。接收端先核对 tar 的 SHA-256，再 `docker load` 并核对交接方记录的镜像 ID 和平台。应用 Compose 引用刚核对过的本地镜像。Bitnami Legacy 仅为隔离备选，已有的容器报告版本为 `DEVELOPMENT.2025-05-24T17-08-30Z`，启用前单独核验其标签、摘要和平台。
 3. MinIO `/minio/health/live` HTTP 200 记录为服务启动。另使用 V2 应用凭据和专用测试桶，在 `attachments/` 与 `avatars/` 分别创建对象、读取比对、清理自建对象，并验证无权限主体被拒绝。保留脱敏返回状态及镜像摘要。
-4. 联调专用 MySQL 5.7.41 空库、账号与执行窗口确认后，再在 12/11–12/12 候选窗口执行一次 Flyway，验收 15 表和单条成功记录。联调库记录与上述本地隔离库记录各自留存。双副本联调取证随镜像分发、专用库和 MinIO 实际接入核定，候选交接时间为 12/15 12:00（北京时间）。
+4. 联调 Flyway 候选时段为 12/11 14:00–14:30（北京时间）。[单次迁移操作](flyway-aihost.md) 包含隔离网络内的命令、最小 grants、迁移前后取证，以及关闭双副本启动迁移的配置。双副本联调取证随镜像分发、专用库和 MinIO 实际接入核定，候选交接时间为 12/15 12:00（北京时间）。
 
 本方案用于隔离开发联调。生产依赖另行确认。
 
+## aihost 首选 MinIO 隔离实测
+
+峰哥报告在 aihost 实测了 `ghcr.io/coollabsio/minio@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9`，平台为 `linux/amd64`。专用桶 `aichat-v2` 的应用账号在 `checks/a/` 与 `checks/b/` 写入、读取、列举及删除自建对象均通过，清理后为空，访问其他桶返回 `AccessDenied`。这是 aihost 的独立 MinIO 依赖验证，应用镜像接入后另验 `attachments/`、`avatars/` 两个业务前缀。专用库迁移和完整双副本另行取证。
+
+## aihost 隔离 MinIO 备选实测
+
+峰哥报告在 aihost 核验了 `bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c`，平台为 `linux/amd64`，容器报告版本为 `DEVELOPMENT.2025-05-24T17-08-30Z`。测试 S3 端口为 19000，业务桶为 `aichat-v2`。应用账号写入、读取、列举及删除自建对象通过，访问第二测试桶被拒绝。该实测记录用于备选选型。Coollabs 仍为联调首选。
+
 ## H5 模板证据
 
-运维交接的模拟上游日志保存在 [探针](template-check.log)、[静态资源](template-h5.log)、[分流](template-split.log) 和 [Origin](template-origin.log)。用最终 Nginx 配置另挂静态 fixture，验证根路径和子路径的相对资源请求。
+运维交接的模拟上游日志保存在 [探针](template-check.log)、[静态资源](template-h5.log)、[分流](template-split.log) 和 [Origin](template-origin.log)。用最终 Nginx 配置另挂静态 fixture，验证根路径及子路径的相对资源和缺失资源的 404。峰哥也在模拟模板验证了目录、资源命中及缺失路径 404。
 
 ```text
 /#/rooms/check document 200, relative asset /assets/app.js 200
 /sub/#/rooms/check document 200, relative asset /sub/assets/app.js 200
+/assets/missing.js HTTP 404
+/sub/assets/missing.js HTTP 404
+/login HTTP 404
 ```
 
 Hash 片段保留在客户端，HTTP 静态文件验证不运行前端路由代码。真实 H5 客户端及测试机跨组件联调另行取证。
