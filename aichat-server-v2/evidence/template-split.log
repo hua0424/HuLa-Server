@@ -1,0 +1,5 @@
+# Operations handoff | mock upstream | prior template revision
+命中统计（10 次）:
+  <DOCKER_IP>:8080 -> 5
+  <DOCKER_IP>:8080 -> 5
+PASS: 两个副本都有流量

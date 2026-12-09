@@ -1,0 +1,5 @@
+# Operations handoff | mock upstream | prior template revision
+# #538 Origin 透传（模板级 mock）
+时间: 2026-12-09T16:55:57Z
+Origin through nginx: origin=http://<TEST_HOST>:8088 xfh=<DOCKER_IP>
+Origin direct A     : origin=http://<TEST_HOST>:8088 xfh=
