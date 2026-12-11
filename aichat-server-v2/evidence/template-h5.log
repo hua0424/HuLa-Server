@@ -1,0 +1,11 @@
+# Operations handoff | mock upstream | prior template revision
+# 模板级 H5 同源检查（mock 上游，非真实镜像）
+时间: 2026-12-09T16:55:02Z
+/                      200 text/html
+/assets/app.js         200 application/javascript
+/login                 200 text/html
+/some/deep/path        200 text/html
+/sub/                  200 text/html
+/sub/assets/app.js     200 application/javascript
+
+# Hash 路由说明：curl 不发送 # 片段；浏览器 /、/login、/some/deep/path 都返回 index（200），hash 路由刷新由前端处理

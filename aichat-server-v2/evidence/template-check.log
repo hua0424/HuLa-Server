@@ -1,0 +1,21 @@
+# Operations handoff | mock upstream | prior template revision
+== 模板/上游连通
+PASS  nginx 首页                               200
+PASS  A /health/live                             200 UP
+PASS  A /health/ready                            200 UP
+PASS  B /health/live                             200 UP
+PASS  B /health/ready                            200 UP
+PASS  nginx /health/live                         200 UP
+PASS  nginx /health/ready                        200 UP
+INFO  nginx WS /ws/chat                          200 已到达上游但未升级（按契约单列，不算通过）
+INFO  nginx WS /ws/plugin                        200 已到达上游但未升级（按契约单列，不算通过）
+
+== 业务验收（预期状态来自契约；未配置 EXPECT_* 时只记 INFO）
+INFO  GET  /api/v2/auth/session                  200 未设预期状态（契约确认后用 EXPECT_* 断言）{"mock":true}
+INFO  POST /api/v2/auth/login                    200 未设预期状态（契约确认后用 EXPECT_* 断言）{"mock":true}
+INFO  POST /api/v2/realtime/tickets              200 未设预期状态（契约确认后用 EXPECT_* 断言）{"mock":true}
+INFO  POST /api/v2/plugin/session                200 未设预期状态（契约确认后用 EXPECT_* 断言）{"mock":true}
+INFO  GET  /api/v2/plugin/profile                200 未设预期状态（契约确认后用 EXPECT_* 断言）{"mock":true}
+
+分流最近命中: <DOCKER_IP>:8080
+结果: PASS=7 FAIL=0 INFO=7
