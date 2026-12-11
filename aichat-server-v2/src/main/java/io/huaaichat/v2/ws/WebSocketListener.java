@@ -88,12 +88,11 @@ public class WebSocketListener implements SmartLifecycle {
         }
         routes.drain();
         connections.forEach(loop -> loop.submit(() -> {}).syncUninterruptibly());
-        var authenticationStopped = authWorkers.shutdownGracefully(0, 3, TimeUnit.SECONDS);
         var acceptingStopped = acceptors.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         var connectionsStopped = connections.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         acceptingStopped.syncUninterruptibly();
         connectionsStopped.syncUninterruptibly();
-        authenticationStopped.syncUninterruptibly();
+        authWorkers.shutdownGracefully(0, 3, TimeUnit.SECONDS).syncUninterruptibly();
     }
 
     @Override
@@ -138,7 +137,7 @@ public class WebSocketListener implements SmartLifecycle {
         }
     }
 
-    private class Authentication extends SimpleChannelInboundHandler<WebSocketFrame> {
+    final class Authentication extends SimpleChannelInboundHandler<WebSocketFrame> {
         private final String path;
         private final String origin;
         private ChatRoutes.Connection connection;

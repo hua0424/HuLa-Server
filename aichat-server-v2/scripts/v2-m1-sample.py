@@ -158,6 +158,29 @@ def ready(endpoint):
         return False
 
 
+def verify_redis_route(sock, meta, pod):
+    actor, epoch = meta["actorId"], meta["connectionEpoch"]
+    connection_key = f"aichat:v2:conn:{actor}:{epoch}"
+
+    def redis(*options):
+        return compose("exec", "-T", "redis", "redis-cli", "--raw", *options).strip()
+
+    route = json.loads(redis("GET", connection_key))
+    route.pop("sessionId", None)
+    assert route["podUid"] == pod
+    assert redis("SISMEMBER", f"aichat:v2:uconns:{actor}", epoch) == "1"
+    time.sleep(1.3)
+    ttl_before = int(redis("TTL", connection_key))
+    sock.send(json.dumps({"v": 2, "type": "ws.ping", "payload": {}}))
+    reply = json.loads(sock.recv())
+    ttl_after = int(redis("TTL", connection_key))
+    assert reply["type"] == "ws.pong" and ttl_after > ttl_before
+    log(direction="ws.in", frameType="ws.pong", podUid=pod, actorId=actor,
+        connectionEpoch=epoch, clientType=route["clientType"], redisPrefix="aichat:v2:",
+        setContains=True, ttlBefore=ttl_before, ttlAfter=ttl_after,
+        podTtl=int(redis("TTL", f"aichat:v2:pod:{pod}")))
+
+
 def outbox_row(message, client_id, event_id):
     message_id = message["messageId"]
     assert str(uuid.UUID(client_id)) == client_id and message_id.startswith("m_") and "'" not in message_id
@@ -273,6 +296,9 @@ assert http("GET", "/contacts", account=a2)[0]["items"][0]["remark"] is None
 ticket_a = ticket(a1)
 ws_a, meta_a = connect(ticket_a, args.ws_a)
 ws_b, meta_b = connect(ticket(a2), args.ws_b)
+if args.compose_project:
+    verify_redis_route(ws_a, meta_a, "a")
+    verify_redis_route(ws_b, meta_b, "b")
 connect(ticket_a, args.ws_b, expected=False)
 connect(ticket(a1), args.ws_a, expected=False, first="ws.ping")
 connect("", args.ws_a, expected=False, first=None)
@@ -314,12 +340,14 @@ h5_body = {**credentials["b1"], "clientType": "H5"}
 for origin in ({}, {"Origin": "null"}, {"Origin": "https://untrusted.invalid"}):
     assert http("POST", "/auth/login", 403, h5_body, root=args.edge, headers=origin)[0]["error"]["code"] == "ORIGIN_FORBIDDEN"
 origin = {"Origin": args.edge}
-h5a, login_meta = http("POST", "/auth/login", body={**credentials["a1"], "clientType": "H5"}, root=args.edge, headers=origin)
+h5a, _ = http("POST", "/auth/login", body={**credentials["a1"], "clientType": "H5"}, root=args.edge, headers=origin)
 h5b, b_meta = http("POST", "/auth/login", body=h5_body, root=args.edge, headers=origin)
 attributes = b_meta["Set-Cookie"].lower().split("; ")
 assert "httponly" in attributes and "samesite=lax" in attributes and "path=/api/v2" in attributes
 assert ("secure" in attributes) != args.development_http and not any(x.startswith("domain=") for x in attributes)
 assert "accessToken" not in h5b
+log(podUid=b_meta.get("X-Aichat-Instance"), clientType="H5", cookieHttpOnly=True, cookieSameSite="Lax",
+    cookiePath="/api/v2", cookieSecure="secure" in attributes, cookieDomainPresent=False)
 cookie = {"Cookie": b_meta["Set-Cookie"].split(";")[0], "X-Sample-Client-Type": "H5"}
 assert http("GET", "/auth/session", root=args.edge, headers=cookie)[0]["account"]["id"] == b1["account"]["id"]
 assert http("GET", "/auth/session", root=args.edge, headers=cookie)[0]["csrfToken"] == h5b["csrfToken"]
