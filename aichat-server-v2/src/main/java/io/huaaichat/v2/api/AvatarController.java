@@ -1,5 +1,6 @@
 package io.huaaichat.v2.api;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.huaaichat.v2.attachment.ObjectStoragePort;
 import io.huaaichat.v2.attachment.ObjectStoragePort.Area;
 import jakarta.servlet.http.HttpServletRequest;
@@ -41,9 +42,28 @@ class AvatarController {
         }
     }
 
+    String avatarUrl(JsonNode input) {
+        if (!input.hasNonNull("avatarUrl")) return null;
+        String url = text(input, "avatarUrl", 512, true);
+        String prefix = "/api/v2/assets/avatars/";
+        if (!url.startsWith(prefix) || !validKey(url.substring(prefix.length()))) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        try {
+            storage.statObject(Area.AVATARS, url.substring(prefix.length()));
+            return url;
+        } catch (IOException failure) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+    }
+
+    private static boolean validKey(String key) {
+        return key.matches("av_[a-f0-9-]{36}_(png|jpeg|gif|webp)");
+    }
+
     @GetMapping("/{key}")
     ResponseEntity<StreamingResponseBody> fetch(@PathVariable String key) {
-        if (!key.matches("av_[a-f0-9-]{36}_(png|jpeg|gif|webp)")) throw problem(404, "AVATAR_NOT_FOUND");
+        if (!validKey(key)) throw problem(404, "AVATAR_NOT_FOUND");
         try {
             var input = storage.getObject(Area.AVATARS, key);
             StreamingResponseBody body = output -> {

@@ -28,6 +28,12 @@ cat > "$MC_CONFIG_DIR/policy.json" <<POLICY
     },
     {
       "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::$bucket"],
+      "Condition": {"StringEquals": {"s3:prefix": "attachments/"}}
+    },
+    {
+      "Effect": "Allow",
       "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
       "Resource": ["arn:aws:s3:::$bucket/attachments/*", "arn:aws:s3:::$bucket/avatars/*"]
     }

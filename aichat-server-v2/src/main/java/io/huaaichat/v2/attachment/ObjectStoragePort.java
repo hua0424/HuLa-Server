@@ -2,6 +2,8 @@ package io.huaaichat.v2.attachment;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Instant;
+import java.util.List;
 
 public interface ObjectStoragePort {
     enum Area {
@@ -25,6 +27,14 @@ public interface ObjectStoragePort {
 
     /** The caller closes the returned stream. */
     InputStream getObject(Area area, String id) throws IOException;
+
+    InputStream getRange(Area area, String id, long offset, long length) throws IOException;
+
+    void statObject(Area area, String id) throws IOException;
+
+    record StoredObject(String id, Instant modifiedAt) {}
+
+    List<StoredObject> listAttachments(String after, int limit) throws IOException;
 
     void deleteObject(Area area, String id) throws IOException;
 }

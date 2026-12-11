@@ -17,11 +17,13 @@ class ContactsController {
     private final JdbcTemplate db;
     private final HumanSession sessions;
     private final Outbox outbox;
+    private final GroupChanges changes;
 
-    ContactsController(JdbcTemplate db, HumanSession sessions, Outbox outbox) {
+    ContactsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, GroupChanges changes) {
         this.db = db;
         this.sessions = sessions;
         this.outbox = outbox;
+        this.changes = changes;
     }
 
     record Pair(String low, String high) {
@@ -62,6 +64,18 @@ class ContactsController {
         String actor = sessions.require(request).userId();
         String target = identifier(input, "targetUserId");
         Pair pair = Pair.of(actor, target);
+        if (GroupChanges.lockAiclaw(db, target)) {
+            GroupChanges.lockHuman(db, actor);
+            text(input, "greeting", 256, false);
+            if (blocked(db, pair)) throw problem(403, "USER_BLOCKED");
+            db.update("""
+                    INSERT INTO friendship(pair_low_id,pair_high_id,created_by,created_at,updated_at)
+                    VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    ON DUPLICATE KEY UPDATE pair_low_id=pair_low_id
+                    """, pair.low, pair.high, actor);
+            var user = db.queryForMap("SELECT id,username,display_name,avatar_url,account_type FROM account WHERE id=?", target);
+            return ResponseEntity.ok(fields("autoAccepted", true, "contact", fields("user", AccountController.publicUser(user))));
+        }
         lockPair(pair);
         if (blocked(db, pair)) throw problem(403, "USER_BLOCKED");
         if (isFriend(db, pair)) throw problem(409, "ALREADY_CONTACTS");
@@ -147,38 +161,6 @@ class ContactsController {
                 "frame", fields("notificationId", notice, "kind", "CONTACT_REQUEST", "status", status, "version", version)));
     }
 
-    @GetMapping("/notifications")
-    Map<String, Object> notifications(@RequestParam(defaultValue = "") String cursor,
-                                      @RequestParam(defaultValue = "30") int limit, HttpServletRequest request) {
-        String actor = sessions.require(request).userId();
-        limit(limit, 100);
-        var rows = db.queryForList("""
-                SELECT * FROM notification WHERE recipient_id=? AND id>?
-                ORDER BY id LIMIT ?
-                """, actor, cursor.isEmpty() ? "" : identifier(cursor), limit + 1);
-        var page = rows.subList(0, Math.min(rows.size(), limit));
-        return fields("items", page.stream().map(row -> fields("notificationId", row.get("id"), "kind", row.get("kind"),
-                "subjectId", row.get("subject_id"), "actorId", row.get("actor_id"), "status", row.get("status"),
-                "version", row.get("version").toString(), "createdAt", DirectRoomsController.time(row.get("created_at")),
-                "seenAt", row.get("seen_at") == null ? null : DirectRoomsController.time(row.get("seen_at")))).toList(),
-                "nextCursor", rows.size() > limit ? page.getLast().get("id") : null);
-    }
-
-    @PutMapping("/notifications/{notice}/seen")
-    @Transactional
-    Map<String, Object> seen(@PathVariable String notice, HttpServletRequest request) {
-        String actor = sessions.require(request).userId();
-        identifier(notice);
-        db.update("""
-                UPDATE notification SET seen_at=UTC_TIMESTAMP(3),version=version+1,updated_at=UTC_TIMESTAMP(3)
-                WHERE recipient_id=? AND id=? AND seen_at IS NULL
-                """, actor, notice);
-        var row = db.queryForList("SELECT seen_at,version FROM notification WHERE recipient_id=? AND id=?", actor, notice)
-                .stream().findFirst().orElseThrow(() -> problem(404, "NOTIFICATION_NOT_FOUND"));
-        return fields("notificationId", notice, "seenAt", DirectRoomsController.time(row.get("seen_at")),
-                "version", row.get("version").toString());
-    }
-
     @GetMapping("/blocks")
     Map<String, Object> blocks(HttpServletRequest request) {
         String actor = sessions.require(request).userId();
@@ -194,20 +176,33 @@ class ContactsController {
         Pair pair = Pair.of(actor, identifier(peer));
         if (!input.path("blocked").isBoolean()) throw problem(400, "INVALID_ARGUMENT");
         boolean blocked = input.path("blocked").booleanValue();
-        // Use the same room row as sends before changing visibility.
-        var rooms = db.queryForList("SELECT id,membership_version FROM room WHERE direct_pair_key=? FOR UPDATE", pair.key());
-        lockPair(pair);
+        boolean aiclaw = GroupChanges.lockAiclaw(db, peer, false);
+        var matchingRooms = db.queryForList("""
+                SELECT r.id FROM room r
+                WHERE r.direct_pair_key=? OR (r.room_type='GROUP' AND EXISTS (
+                  SELECT 1 FROM room_member a JOIN room_member b ON b.room_id=a.room_id AND b.active=1
+                  WHERE a.room_id=r.id AND a.active=1 AND a.user_id=? AND b.user_id=?))
+                ORDER BY r.id
+                """, String.class, pair.key(), actor, peer);
+        var rooms = new java.util.ArrayList<Map<String, Object>>();
+        for (String room : matchingRooms) {
+            rooms.add(db.queryForMap("SELECT id,membership_version FROM room WHERE id=? FOR UPDATE", room));
+        }
+        if (aiclaw) GroupChanges.lockHuman(db, actor);
+        else lockPair(pair);
         if (blocked) {
             db.update("""
                     INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,UTC_TIMESTAMP(3))
                     ON DUPLICATE KEY UPDATE blocker_id=blocker_id
                     """, actor, peer);
+            changes.expireInvites("(inviter_id=? AND invitee_id=?) OR (inviter_id=? AND invitee_id=?)",
+                    actor, peer, peer, actor);
         } else {
             db.update("DELETE FROM user_block WHERE blocker_id=? AND blocked_id=?", actor, peer);
         }
         for (var room : rooms) {
             String roomId = room.get("id").toString();
-            for (String target : java.util.List.of(actor, peer)) {
+            for (String target : aiclaw ? java.util.List.of(actor) : java.util.List.of(actor, peer)) {
                 outbox.append("rooms.changed", roomId, fields("actorId", target,
                         "frame", fields("roomId", roomId, "reason", blocked ? "USER_BLOCKED" : "USER_UNBLOCKED",
                                 "membershipVersion", room.get("membership_version").toString())));
@@ -217,6 +212,10 @@ class ContactsController {
     }
 
     private void lockPair(Pair pair) {
+        lockHumanPair(db, pair);
+    }
+
+    static void lockHumanPair(JdbcTemplate db, Pair pair) {
         var ids = db.queryForList("""
                 SELECT id FROM account WHERE id IN (?,?) AND account_type='HUMAN' AND status='ACTIVE'
                 ORDER BY id FOR UPDATE

@@ -28,17 +28,19 @@ import static io.huaaichat.v2.api.ChatApi.*;
 public class AccountController {
     private final JdbcTemplate db;
     private final HumanSession sessions;
+    private final AvatarController avatars;
     private final ApplicationEventPublisher events;
     private final boolean registrationEnabled;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
     private final String unusedPasswordHash = passwords.encode(id(""));
     private static final String PUBLIC_FIELDS = "id,username,display_name,avatar_url,account_type";
 
-    AccountController(JdbcTemplate db, HumanSession sessions, ApplicationEventPublisher events,
+    AccountController(JdbcTemplate db, HumanSession sessions, ApplicationEventPublisher events, AvatarController avatars,
                       @Value("${aichat.registration-enabled:true}") boolean registrationEnabled) {
         this.db = db;
         this.sessions = sessions;
         this.events = events;
+        this.avatars = avatars;
         this.registrationEnabled = registrationEnabled;
     }
 
@@ -139,14 +141,14 @@ public class AccountController {
     Map<String, ?> profile(@RequestBody JsonNode body, HttpServletRequest request) {
         var session = sessions.require(request);
         String name = text(body, "displayName", 100, false);
-        String avatar = text(body, "avatarUrl", 512, false);
-        if ((name == null && avatar == null) || (name != null && name.isBlank())) {
+        String avatar = avatars.avatarUrl(body);
+        if ((name == null && !body.has("avatarUrl")) || (name != null && name.isBlank())) {
             throw problem(400, "INVALID_ARGUMENT");
         }
         db.update("""
-                UPDATE account SET display_name=COALESCE(?,display_name),avatar_url=COALESCE(?,avatar_url),
+                UPDATE account SET display_name=COALESCE(?,display_name),avatar_url=IF(?,?,avatar_url),
                   updated_at=UTC_TIMESTAMP(3) WHERE id=?
-                """, name, avatar, session.userId());
+                """, name, body.has("avatarUrl"), avatar, session.userId());
         return Map.of("account", account(session.userId()));
     }
 
