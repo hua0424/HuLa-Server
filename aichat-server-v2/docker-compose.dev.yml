@@ -14,6 +14,7 @@ x-v2-replica: &v2-replica
     AICHAT_MQ_GROUP: ${V2_MQ_GROUP:-aichat_v2_ws}
     AICHAT_H5_ORIGINS: ${V2_H5_ORIGINS:-http://127.0.0.1:28086}
     AICHAT_H5_COOKIE_SECURE: ${V2_H5_COOKIE_SECURE:-true}
+    AICHAT_PROXY_SECRET: ${V2_PROXY_SECRET:?set V2_PROXY_SECRET}
     AICHAT_INTERNAL_SECRET: ${V2_INTERNAL_SECRET:?set V2_INTERNAL_SECRET}
     AICHAT_WS_PORT: ${V2_WS_PORT:-8081}
     SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/aichat_v2?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true
@@ -70,6 +71,7 @@ services:
       replica-b:
         condition: service_healthy
     environment:
+      V2_PROXY_SECRET: ${V2_PROXY_SECRET:?set V2_PROXY_SECRET}
       V2_HTTP_PORT: ${V2_HTTP_PORT:-8080}
       V2_WS_PORT: ${V2_WS_PORT:-8081}
     volumes:

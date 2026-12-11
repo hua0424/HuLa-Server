@@ -33,15 +33,18 @@ public class HumanSession {
     private final StringRedisTemplate redis;
     private final Set<String> origins;
     private final boolean secure;
+    private final String proxySecret;
 
     HumanSession(JdbcTemplate db, StringRedisTemplate redis,
                  @Value("${aichat.h5.origins:}") String allowedOrigins,
-                 @Value("${aichat.h5.cookie-secure:true}") boolean secure) {
+                 @Value("${aichat.h5.cookie-secure:true}") boolean secure,
+                 @Value("${aichat.proxy.secret:}") String proxySecret) {
         this.db = db;
         this.redis = redis;
         this.origins = Set.copyOf(Arrays.stream(allowedOrigins.split(",")).map(String::trim)
                 .filter(origin -> origin.startsWith("https://") || origin.startsWith("http://")).toList());
         this.secure = secure;
+        this.proxySecret = proxySecret;
     }
 
     public record Session(String id, String userId, String clientType, Instant expiresAt, Map<String, Object> account) {}
@@ -84,6 +87,21 @@ public class HumanSession {
     void rate(String scope, String key, int max) {
         Long count = redis.execute(RATE_LIMIT, List.of("aichat:v2:rl:" + scope + ":" + hash(key)));
         if (count == null || count > max) throw problem(429, "RATE_LIMITED");
+    }
+
+    void rateSend(String actor) {
+        try {
+            rate("send", actor, 240);
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            // MySQL remains the authority for writes while the Redis rate limiter is unavailable.
+        }
+    }
+
+    String clientAddress(HttpServletRequest request) {
+        String forwarded = request.getHeader("X-Aichat-Client-IP");
+        if (!proxySecret.isBlank() && equal(proxySecret, request.getHeader("X-Aichat-Proxy-Secret"))
+                && forwarded != null && forwarded.matches("[0-9a-fA-F:.]{2,45}")) return forwarded;
+        return request.getRemoteAddr();
     }
 
     static String cookieToken(HttpServletRequest request) {

@@ -64,8 +64,12 @@ public class ChatRoutes {
         if (draining) throw problem(503, "ROUTE_UNCERTAIN");
         String ticket = id("") + id("");
         Instant expires = Instant.now().plusSeconds(30);
-        redis.opsForValue().set(PREFIX + "wsticket:" + ticket, outbox.encode(fields("actorId", session.userId(),
-                "actorType", "HUMAN", "sessionId", session.id(), "channel", "chat")), Duration.ofSeconds(30));
+        try {
+            redis.opsForValue().set(PREFIX + "wsticket:" + ticket, outbox.encode(fields("actorId", session.userId(),
+                    "actorType", "HUMAN", "sessionId", session.id(), "channel", "chat")), Duration.ofSeconds(30));
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            throw problem(503, "ROUTE_UNCERTAIN");
+        }
         return fields("ticket", ticket, "expiresAt", HumanSession.time(expires));
     }
 
@@ -79,7 +83,7 @@ public class ChatRoutes {
         if (!data.path("channel").asText().equals("chat") || !data.path("actorType").asText().equals("HUMAN")) return null;
         var session = sessions.byId(data.path("sessionId").asText());
         if (session == null || !session.userId().equals(data.path("actorId").asText())) return null;
-        if (session.clientType().equals("H5") || origin != null) {
+        if (session.clientType().equals("H5")) {
             try {
                 sessions.checkOrigin(origin);
             } catch (ChatApi.Problem failure) {
@@ -128,7 +132,7 @@ public class ChatRoutes {
         }
     }
 
-    void publishPod() {
+    synchronized void publishPod() {
         if (!draining) redis.opsForValue().set(PREFIX + "pod:" + pod, outbox.encode(fields("endpoint", endpoint)),
                 Duration.ofSeconds(30));
     }
@@ -137,8 +141,18 @@ public class ChatRoutes {
         draining = false;
     }
 
-    public void drain() {
+    public boolean isDraining() {
+        return draining;
+    }
+
+    public synchronized void drain() {
+        if (draining) return;
         draining = true;
+        try {
+            redis.delete(PREFIX + "pod:" + pod);
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            LOG.warn("Pod route expired by TTL, podUid={}", pod);
+        }
         local.values().forEach(conn -> reconnect(conn, "SERVER_DRAINING"));
     }
 
@@ -219,7 +233,7 @@ public class ChatRoutes {
             } else if (!conn.actor().equals(actor) || !item.path("targetChannel").asText().equals("chat")) {
                 result = "EPOCH_MISMATCH";
             } else {
-                result = writeEvent(conn, frame);
+                result = writeEvent(conn, frame, eventId);
             }
             LOG.info("ws.delivery caller={} podUid={} eventId={} actorId={} connectionEpoch={} result={}",
                     caller, pod, eventId, actor, epoch, result);
@@ -228,7 +242,7 @@ public class ChatRoutes {
         return fields("items", results);
     }
 
-    private String writeEvent(Connection conn, JsonNode frame) {
+    private String writeEvent(Connection conn, JsonNode frame, String eventId) {
         Channel channel = conn.channel();
         var outcome = channel.eventLoop().submit(() -> {
             if (!channel.isActive() || !Boolean.TRUE.equals(channel.attr(READY).get())) return "CONN_NOT_FOUND";
@@ -238,8 +252,8 @@ public class ChatRoutes {
             }
             channel.writeAndFlush(new TextWebSocketFrame(outbox.encode(frame))).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
             JsonNode payload = frame.path("payload");
-            LOG.info("ws.out podUid={} frameType={} actorId={} clientType={} connectionEpoch={} roomId={} messageId={} seq={}",
-                    pod, frame.path("type").asText(), conn.actor(), conn.clientType(), conn.epoch(),
+            LOG.info("ws.out podUid={} eventId={} frameType={} actorId={} clientType={} connectionEpoch={} roomId={} messageId={} seq={}",
+                    pod, eventId, frame.path("type").asText(), conn.actor(), conn.clientType(), conn.epoch(),
                     payload.path("roomId").textValue(), payload.path("message").path("messageId").textValue(),
                     payload.path("message").path("seq").textValue());
             return "DELIVERED";

@@ -33,7 +33,7 @@ class HealthController {
     @GetMapping("/health/ready")
     ResponseEntity<Health> ready() {
         return health(availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC
-                && webSocket.isRunning() && databaseAvailable());
+                && webSocket.acceptsConnections() && databaseAvailable());
     }
 
     private boolean databaseAvailable() {

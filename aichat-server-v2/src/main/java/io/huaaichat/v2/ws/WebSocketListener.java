@@ -32,6 +32,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.SmartLifecycle;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.ReadinessState;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import java.util.concurrent.TimeUnit;
@@ -79,6 +84,13 @@ public class WebSocketListener implements SmartLifecycle {
         }
     }
 
+    @EventListener
+    @Order(0)
+    public void stopAdmission(ContextClosedEvent event) {
+        AvailabilityChangeEvent.publish(event.getApplicationContext(), ReadinessState.REFUSING_TRAFFIC);
+        routes.drain();
+    }
+
     @Override
     public void stop() {
         Channel channel = listener;
@@ -101,9 +113,17 @@ public class WebSocketListener implements SmartLifecycle {
         return channel != null && channel.isActive();
     }
 
+    public boolean acceptsConnections() {
+        return isRunning() && !routes.isDraining();
+    }
+
     private class UpgradeRoute extends SimpleChannelInboundHandler<FullHttpRequest> {
         @Override
         protected void channelRead0(ChannelHandlerContext context, FullHttpRequest request) {
+            if (routes.isDraining()) {
+                reject(context, HttpResponseStatus.SERVICE_UNAVAILABLE);
+                return;
+            }
             String path = request.uri();
             if (!path.equals("/ws/chat") && !path.equals("/ws/plugin")) {
                 reject(context, HttpResponseStatus.NOT_FOUND);
@@ -153,34 +173,50 @@ public class WebSocketListener implements SmartLifecycle {
         @Override
         protected void channelRead0(ChannelHandlerContext context, WebSocketFrame frame) {
             if (failed) return;
-            if (!(frame instanceof TextWebSocketFrame text)) {
-                fail(context);
+            if (authenticated) {
+                onAuthenticatedFrame(context, frame);
                 return;
             }
             try {
-                var envelope = json.readTree(text.text());
-                if (!envelope.path("v").isIntegralNumber() || envelope.path("v").asInt() != 2) {
+                var envelope = decode(frame);
+                if (!path.equals("/ws/chat") || !"ws.auth".equals(envelope.path("type").textValue())
+                        || System.nanoTime() >= deadline) {
                     fail(context);
                     return;
                 }
-                String type = envelope.path("type").asText();
-                if (connection == null) {
-                    if (!path.equals("/ws/chat") || !type.equals("ws.auth") || System.nanoTime() >= deadline) {
-                        fail(context);
-                        return;
-                    }
-                    connection = routes.authenticate(envelope.path("payload").path("ticket").textValue(),
-                            origin, context.channel());
-                    if (connection == null || failed || System.nanoTime() >= deadline) {
-                        fail(context);
-                        return;
-                    }
-                    ready();
-                } else if (type.equals("ws.ping") && routes.heartbeat(connection)) {
-                    routes.write(context.channel(), "ws.pong", Map.of());
+                connection = routes.authenticate(envelope.path("payload").path("ticket").textValue(),
+                        origin, context.channel());
+                if (connection == null || failed || System.nanoTime() >= deadline) {
+                    fail(context);
+                    return;
                 }
+                ready();
             } catch (Exception failure) {
                 fail(context);
+            }
+        }
+
+        private com.fasterxml.jackson.databind.JsonNode decode(WebSocketFrame frame) throws java.io.IOException {
+            if (!(frame instanceof TextWebSocketFrame text)) throw new IllegalArgumentException();
+            var envelope = json.readTree(text.text());
+            if (envelope == null || !envelope.path("v").isIntegralNumber() || envelope.path("v").asInt() != 2) {
+                throw new IllegalArgumentException();
+            }
+            return envelope;
+        }
+
+        private void onAuthenticatedFrame(ChannelHandlerContext context, WebSocketFrame frame) {
+            try {
+                var envelope = decode(frame);
+                if (!"ws.ping".equals(envelope.path("type").textValue()) || !envelope.path("payload").isObject()) {
+                    closeFrame(context, "INVALID_ARGUMENT", 1008);
+                    return;
+                }
+                if (routes.heartbeat(connection)) routes.write(context.channel(), "ws.pong", Map.of());
+            } catch (IllegalArgumentException | java.io.IOException invalid) {
+                closeFrame(context, "INVALID_ARGUMENT", 1008);
+            } catch (RuntimeException unavailable) {
+                closeFrame(context, "ROUTE_UNCERTAIN", 1011);
             }
         }
 
@@ -210,12 +246,15 @@ public class WebSocketListener implements SmartLifecycle {
 
         private synchronized void fail(ChannelHandlerContext context) {
             if (failed) return;
+            closeFrame(context, "WS_AUTH_FAILED", 1008);
+        }
+
+        private void closeFrame(ChannelHandlerContext context, String code, int closeCode) {
             failed = true;
             if (context.channel().isWritable()) {
-                routes.write(context.channel(), "ws.error", Map.of("code", "WS_AUTH_FAILED",
-                        "message", "WebSocket authentication failed", "fatal", true));
+                routes.write(context.channel(), "ws.error", Map.of("code", code, "message", code, "fatal", true));
             }
-            context.writeAndFlush(new CloseWebSocketFrame(1008, "WS_AUTH_FAILED")).addListener(ChannelFutureListener.CLOSE);
+            context.writeAndFlush(new CloseWebSocketFrame(closeCode, code)).addListener(ChannelFutureListener.CLOSE);
         }
 
         @Override

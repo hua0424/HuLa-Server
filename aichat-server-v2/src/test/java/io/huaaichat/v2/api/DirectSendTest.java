@@ -2,7 +2,9 @@ package io.huaaichat.v2.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -22,8 +24,9 @@ class DirectSendTest {
     private final HumanSession sessions = mock(HumanSession.class);
     private final ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
     private final ObjectMapper json = new ObjectMapper();
+    private final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
     private final DirectRoomsController rooms = new DirectRoomsController(db, sessions,
-            new Outbox(db, json, events, "events"));
+            new Outbox(db, json, events, "events"), transactions);
     private final MockHttpServletRequest request = new MockHttpServletRequest();
     private static final String CLIENT_ID = "caf60d38-af77-4799-b16a-198c594c51bb";
 
@@ -43,24 +46,30 @@ class DirectSendTest {
         });
         var committed = Timestamp.from(Instant.parse("2026-12-11T07:00:00Z"));
         when(db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class)).thenReturn(committed);
+        when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
+        var receipt = new AtomicReference<Map<String, Object>>();
+        doAnswer(call -> {
+            receipt.compareAndSet(null, Map.of("message_id", call.<String>getArgument(5),
+                    "request_digest", call.<String>getArgument(7), "seq", "1", "committed_at", committed));
+            return 1;
+        }).when(db).update(contains("INSERT INTO client_send_receipt"), eq("u_1"), eq(CLIENT_ID), eq("r_1"),
+                any(), anyString(), any(), anyString(), eq(committed), eq(committed));
+        when(db.queryForMap(contains("FROM client_send_receipt"), eq("u_1"), eq(CLIENT_ID)))
+                .thenAnswer(call -> receipt.get());
         var body = json.createObjectNode().put("clientMessageId", CLIENT_ID).put("memberEpoch", "1").put("kind", "TEXT");
         body.putObject("body").put("text", "hello");
         var first = rooms.send("r_1", body, request);
         assertThat(first.getStatusCode().value()).isEqualTo(201);
-        var ordered = inOrder(db);
+        var ordered = inOrder(db, sessions, transactions);
+        ordered.verify(sessions).rateSend("u_1");
+        ordered.verify(transactions).getTransaction(any());
         ordered.verify(db).queryForList(contains("FROM room WHERE"), eq("r_1"));
         ordered.verify(db).query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"));
-        ordered.verify(db).queryForObject(contains("FROM account"), eq(String.class), eq("u_1"));
-        ordered.verify(db).queryForList(contains("FROM client_send_receipt"), eq("u_1"), eq(CLIENT_ID));
-        var digest = ArgumentCaptor.forClass(String.class);
-        var id = ArgumentCaptor.forClass(String.class);
         ordered.verify(db).update(contains("INSERT INTO client_send_receipt"), eq("u_1"), eq(CLIENT_ID),
-                eq("r_1"), any(), id.capture(), any(), digest.capture(), eq(committed), eq(committed));
+                eq("r_1"), any(), any(), any(), any(), eq(committed), eq(committed));
         ordered.verify(db).update(contains("INSERT INTO outbox_event"), any(), eq("events"), eq("chat.message.committed"),
                 eq("r_1"), any());
-        when(db.queryForList(contains("FROM client_send_receipt"), eq("u_1"), eq(CLIENT_ID)))
-                .thenReturn(List.of(Map.of("request_digest", digest.getValue(), "message_id", id.getValue(),
-                        "seq", "1", "committed_at", committed)));
+        verify(db, never()).queryForObject(contains("FROM account"), eq(String.class), eq("u_1"));
         var retry = rooms.send("r_1", body, request);
         assertThat(retry.getStatusCode().value()).isEqualTo(200);
         assertThat(((Map<?, ?>) retry.getBody()).get("message")).isNull();

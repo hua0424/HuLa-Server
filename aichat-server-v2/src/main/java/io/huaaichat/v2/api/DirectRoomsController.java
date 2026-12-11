@@ -5,6 +5,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
@@ -32,11 +34,14 @@ class DirectRoomsController {
     private final JdbcTemplate db;
     private final HumanSession sessions;
     private final Outbox outbox;
+    private final TransactionTemplate sends;
 
-    DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox) {
+    DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions) {
         this.db = db;
         this.sessions = sessions;
         this.outbox = outbox;
+        sends = new TransactionTemplate(transactions);
+        sends.setIsolationLevel(Isolation.READ_COMMITTED.value());
     }
 
     @PostMapping("/direct")
@@ -96,7 +101,8 @@ class DirectRoomsController {
                   IF(f.pair_low_id=me.user_id,f.low_remark,f.high_remark) AS remark
                 FROM room r JOIN room_member me ON me.room_id=r.id AND me.user_id=? AND me.active=1
                 JOIN room_member peer ON peer.room_id=r.id AND peer.user_id<>me.user_id AND peer.active=1
-                LEFT JOIN friendship f ON r.direct_pair_key=CONCAT(f.pair_low_id,':',f.pair_high_id)
+                LEFT JOIN friendship f ON f.pair_low_id=LEAST(me.user_id,peer.user_id)
+                  AND f.pair_high_id=GREATEST(me.user_id,peer.user_id)
                 WHERE r.room_type='DIRECT' AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
                   (b.blocker_id=me.user_id AND b.blocked_id=peer.user_id) OR
                   (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id))
@@ -187,11 +193,10 @@ class DirectRoomsController {
     }
 
     @PostMapping("/{room}/messages")
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     ResponseEntity<?> send(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
         identifier(room);
-        sessions.rate("send", actor, 240);
+        sessions.rateSend(actor);
         String suppliedId = identifier(input, "clientMessageId");
         try {
             if (!UUID.fromString(suppliedId).toString().equalsIgnoreCase(suppliedId)) throw problem(400, "INVALID_ARGUMENT");
@@ -213,40 +218,47 @@ class DirectRoomsController {
         String digest = hash(outbox.encode(fields("roomId", room, "memberEpoch", epoch.toString(), "kind", kind,
                 "body", fields("text", content), "inReplyTo", reply)));
 
-        Access access = access(room, actor, true);
-        // The account row serializes this actor's send keys even when two rooms are involved.
-        db.queryForObject("SELECT id FROM account WHERE id=? FOR UPDATE", String.class, actor);
-        var old = db.queryForList("""
-                SELECT * FROM client_send_receipt WHERE actor_id=? AND client_message_id=? AND expires_at>UTC_TIMESTAMP(3)
-                """, actor, clientId).stream().findFirst().orElse(null);
-        if (old != null) {
+        return sends.execute(status -> commitSend(room, actor, clientId, epoch, kind, content, reply, digest));
+    }
+
+    private ResponseEntity<?> commitSend(String room, String actor, String clientId, BigInteger epoch,
+                                         String kind, String content, String reply, String digest) {
+        Access access = access(room, actor, true, true);
+        if (!access.epoch.equals(epoch)) throw problem(409, "MEMBER_EPOCH_STALE");
+
+        BigInteger seq = access.last.add(BigInteger.ONE);
+        String messageId = id("m_");
+        Timestamp committed = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
+        // The receipt primary key arbitrates concurrent keys across rooms within the room-first lock order.
+        db.update("""
+                DELETE FROM client_send_receipt WHERE actor_id=? AND client_message_id=? AND expires_at<=UTC_TIMESTAMP(3)
+                """, actor, clientId);
+        db.update("""
+                INSERT INTO client_send_receipt
+                  (actor_id,client_message_id,room_id,member_epoch,message_id,seq,request_digest,committed_at,expires_at)
+                VALUES (?,?,?,?,?,?,?,?,?+INTERVAL 24 HOUR)
+                ON DUPLICATE KEY UPDATE message_id=message_id
+                """, actor, clientId, room, epoch, messageId, seq, digest, committed, committed);
+        var old = db.queryForMap("""
+                SELECT * FROM client_send_receipt WHERE actor_id=? AND client_message_id=?
+                """, actor, clientId);
+        if (!messageId.equals(old.get("message_id"))) {
             if (!digest.equals(old.get("request_digest"))) throw problem(409, "SEND_KEY_CONFLICT");
-            requireEpoch(input, access);
             var existing = db.query("SELECT m.* FROM chat_message m WHERE id=?", (rs, row) -> message(rs, clientId),
                     old.get("message_id")).stream().findFirst().orElse(null);
             return ResponseEntity.ok(result(old.get("message_id").toString(), old.get("seq").toString(),
                     clientId, time(old.get("committed_at")), existing));
         }
-        requireEpoch(input, access);
         if (reply != null && db.queryForObject("SELECT COUNT(*) FROM chat_message m WHERE room_id=? AND id=? AND seq>? "
                 + VISIBLE, Integer.class, room, reply, access.joinAfter, actor, actor) == 0) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        db.update("DELETE FROM client_send_receipt WHERE actor_id=? AND client_message_id=?", actor, clientId);
-        BigInteger seq = access.last.add(BigInteger.ONE);
-        String messageId = id("m_");
-        Timestamp committed = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
         db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, committed, room);
         db.update("""
                 INSERT INTO chat_message
                     (id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,in_reply_to,committed_at)
                 VALUES (?,?,?,?,'HUMAN',?,?,'[]',?,?)
                 """, messageId, room, seq, actor, kind, outbox.encode(fields("text", content)), reply, committed);
-        db.update("""
-                INSERT INTO client_send_receipt
-                  (actor_id,client_message_id,room_id,member_epoch,message_id,seq,request_digest,committed_at,expires_at)
-                VALUES (?,?,?,?,?,?,?,?,?+INTERVAL 24 HOUR)
-                """, actor, clientId, room, epoch, messageId, seq, digest, committed, committed);
         var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
                 "kind", kind, "body", fields("text", content), "mentions", List.of(), "inReplyTo", reply,
                 "committedAt", time(committed), "clientMessageId", clientId);
@@ -281,19 +293,27 @@ class DirectRoomsController {
     }
 
     private Access access(String room, String actor, boolean lock) {
+        return access(room, actor, lock, false);
+    }
+
+    private Access access(String room, String actor, boolean lock, boolean sending) {
         if (lock && db.queryForList("SELECT id FROM room WHERE id=? AND room_type='DIRECT' FOR UPDATE", room).isEmpty()) {
             throw problem(404, "ROOM_FORBIDDEN");
         }
         return db.query("""
-                SELECT r.last_seq,r.membership_version,m.member_epoch,m.join_after_seq,m.read_seq
+                SELECT r.last_seq,r.membership_version,m.member_epoch,m.join_after_seq,m.read_seq,
+                  EXISTS (SELECT 1 FROM user_block b WHERE
+                   (b.blocker_id=m.user_id AND b.blocked_id=peer.user_id) OR
+                   (b.blocked_id=m.user_id AND b.blocker_id=peer.user_id)) AS blocked
                 FROM room r JOIN room_member m ON m.room_id=r.id AND m.user_id=? AND m.active=1
                 JOIN room_member peer ON peer.room_id=r.id AND peer.user_id<>m.user_id AND peer.active=1
-                WHERE r.id=? AND r.room_type='DIRECT' AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
-                  (b.blocker_id=m.user_id AND b.blocked_id=peer.user_id) OR
-                  (b.blocked_id=m.user_id AND b.blocker_id=peer.user_id))
-                """, (rs, index) -> new Access(new BigInteger(rs.getString("member_epoch")),
-                new BigInteger(rs.getString("join_after_seq")), new BigInteger(rs.getString("read_seq")),
-                new BigInteger(rs.getString("last_seq")), rs.getString("membership_version")), actor, room)
+                WHERE r.id=? AND r.room_type='DIRECT'
+                """, (rs, index) -> {
+            if (rs.getBoolean("blocked")) throw sending ? problem(403, "USER_BLOCKED") : problem(404, "ROOM_FORBIDDEN");
+            return new Access(new BigInteger(rs.getString("member_epoch")),
+                    new BigInteger(rs.getString("join_after_seq")), new BigInteger(rs.getString("read_seq")),
+                    new BigInteger(rs.getString("last_seq")), rs.getString("membership_version"));
+        }, actor, room)
                 .stream().findFirst().orElseThrow(() -> problem(404, "ROOM_FORBIDDEN"));
     }
 

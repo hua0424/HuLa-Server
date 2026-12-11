@@ -44,12 +44,19 @@ public class AccountController {
 
     @PostMapping("/auth/register")
     ResponseEntity<?> register(@RequestBody JsonNode body, HttpServletRequest request) {
-        if (request.getHeader("Origin") != null || "H5".equals(body.path("clientType").asText())
-                || request.getHeader("Sec-Fetch-Site") != null) {
-            sessions.checkOrigin(request.getHeader("Origin"));
+        String clientType = text(body, "clientType", 16, false);
+        if (clientType != null && !List.of("H5", "ANDROID", "WINDOWS").contains(clientType)) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        String origin = request.getHeader("Origin");
+        boolean nativeOrigin = "tauri://localhost".equals(origin)
+                || "http://tauri.localhost".equals(origin) || "https://tauri.localhost".equals(origin);
+        if ("H5".equals(clientType) || (!nativeOrigin
+                && (origin != null || request.getHeader("Sec-Fetch-Site") != null))) {
+            sessions.checkOrigin(origin);
         }
         if (!registrationEnabled) throw problem(403, "REGISTRATION_DISABLED");
-        sessions.rate("register", request.getRemoteAddr(), 20);
+        sessions.rate("register", sessions.clientAddress(request), 20);
         String username = username(body);
         String displayName = text(body, "displayName", 100, true);
         if (displayName.isBlank()) throw problem(400, "INVALID_ARGUMENT");
@@ -72,7 +79,7 @@ public class AccountController {
         boolean h5 = clientType.equals("H5");
         if (h5) sessions.checkOrigin(request.getHeader("Origin"));
         String username = username(body);
-        sessions.rate("login", request.getRemoteAddr(), 40);
+        sessions.rate("login", sessions.clientAddress(request), 40);
         sessions.rate("login-account", username, 15);
         String password = password(body, "password");
         var credentials = db.query("""
