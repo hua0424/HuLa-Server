@@ -33,7 +33,8 @@ class WebSocketAuthenticationTest {
         }).when(routes).write(any(), anyString(), any());
         var server = new WebSocketListener(0, routes, json);
         server.start();
-        try (var http = HttpClient.newHttpClient()) {
+        var http = HttpClient.newHttpClient();
+        try {
             Channel channel = (Channel) ReflectionTestUtils.getField(server, "listener");
             int port = ((InetSocketAddress) channel.localAddress()).getPort();
             var text = new CompletableFuture<String>();
@@ -61,7 +62,9 @@ class WebSocketAuthenticationTest {
             assertThat(closeCode.get(5, TimeUnit.SECONDS)).isEqualTo(1008);
             verify(routes, never()).authenticate(any(), any(), any());
             verify(routes, never()).ready(any());
+            ws.abort();
         } finally {
+            http.shutdownNow();
             server.stop();
         }
     }
