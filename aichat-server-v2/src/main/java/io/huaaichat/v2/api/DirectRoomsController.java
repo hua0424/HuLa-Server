@@ -96,16 +96,16 @@ class DirectRoomsController {
         }
         pageArgs.add(limit + 1);
         var rows = db.queryForList("""
-                SELECT r.id,r.updated_at,r.room_type,r.membership_version,r.last_seq,me.member_epoch,me.read_seq,
+                SELECT r.id,r.updated_at,r.room_type,r.name,r.avatar_url,r.owner_id,r.membership_version,r.last_seq,me.member_epoch,me.read_seq,
                   me.join_after_seq,me.pinned,me.muted,peer.user_id AS peer_id,
                   IF(f.pair_low_id=me.user_id,f.low_remark,f.high_remark) AS remark
                 FROM room r JOIN room_member me ON me.room_id=r.id AND me.user_id=? AND me.active=1
-                JOIN room_member peer ON peer.room_id=r.id AND peer.user_id<>me.user_id AND peer.active=1
+                LEFT JOIN room_member peer ON r.room_type='DIRECT' AND peer.room_id=r.id AND peer.user_id<>me.user_id AND peer.active=1
                 LEFT JOIN friendship f ON f.pair_low_id=LEAST(me.user_id,peer.user_id)
                   AND f.pair_high_id=GREATEST(me.user_id,peer.user_id)
-                WHERE r.room_type='DIRECT' AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                WHERE (r.room_type='GROUP' OR (peer.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
                   (b.blocker_id=me.user_id AND b.blocked_id=peer.user_id) OR
-                  (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id))
+                  (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id))))
                 """ + filter + " ORDER BY me.pinned DESC,r.updated_at DESC,r.id ASC LIMIT ?",
                 pageArgs.toArray());
         var page = rows.subList(0, Math.min(limit, rows.size()));
@@ -114,12 +114,18 @@ class DirectRoomsController {
             var preview = page(room, actor, row.get("join_after_seq"), null, 1);
             var unread = db.queryForObject("SELECT COUNT(*) FROM chat_message m WHERE room_id=? AND seq>? "
                             + "AND sender_id<>? " + VISIBLE, Long.class, room, row.get("read_seq"), actor, actor, actor);
-            return fields("roomId", room, "roomType", row.get("room_type"), "peerUserId", row.get("peer_id"),
+            var item = fields("roomId", room, "roomType", row.get("room_type"), "peerUserId", row.get("peer_id"),
                     "updatedAt", time(row.get("updated_at")), "memberEpoch", row.get("member_epoch").toString(),
                     "membershipVersion", row.get("membership_version").toString(),
                     "roomLastSeq", row.get("last_seq").toString(), "readSeq", row.get("read_seq").toString(),
                     "pinned", bool(row.get("pinned")), "muted", bool(row.get("muted")), "remark", row.get("remark"),
                     "previewMessage", preview.isEmpty() ? null : preview.getFirst(), "visibleUnreadCount", unread);
+            if ("GROUP".equals(row.get("room_type"))) {
+                item.put("name", row.get("name"));
+                item.put("avatarUrl", row.get("avatar_url"));
+                item.put("ownerId", row.get("owner_id"));
+            }
+            return item;
         }).toList();
         String next = null;
         if (rows.size() > limit) {
@@ -206,23 +212,45 @@ class DirectRoomsController {
         String clientId = suppliedId.toLowerCase(java.util.Locale.ROOT);
         BigInteger epoch = sequence(text(input, "memberEpoch", 20, true));
         String kind = text(input, "kind", 8, true);
-        if (!kind.equals("TEXT") || !input.path("body").isObject() || input.path("body").size() != 1) {
+        if (!java.util.Set.of("TEXT", "IMAGE", "FILE").contains(kind)
+                || !input.path("body").isObject() || input.path("body").size() != 1) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        String content = text(input.path("body"), "text", 32768, true);
-        if (content.isBlank()) throw problem(400, "INVALID_ARGUMENT");
+        String attachment = null;
+        Map<String, Object> payload;
+        if ("TEXT".equals(kind)) {
+            String content = text(input.path("body"), "text", 32768, true);
+            if (content.isBlank()) throw problem(400, "INVALID_ARGUMENT");
+            payload = fields("text", content);
+        } else {
+            attachment = identifier(input.path("body"), "attachmentId");
+            payload = fields("attachmentId", attachment);
+        }
         JsonNode mentions = input.path("mentions");
-        if (!mentions.isMissingNode() && (!mentions.isArray() || !mentions.isEmpty())) throw problem(400, "INVALID_ARGUMENT");
+        var mentioned = new java.util.LinkedHashSet<String>();
+        if (!mentions.isMissingNode()) {
+            if (!mentions.isArray()) throw problem(400, "INVALID_ARGUMENT");
+            for (JsonNode target : mentions) mentioned.add(identifier(target.textValue()));
+        }
         String reply = text(input, "inReplyTo", 64, false);
         if (reply != null) identifier(reply);
-        String digest = hash(outbox.encode(fields("roomId", room, "memberEpoch", epoch.toString(), "kind", kind,
-                "body", fields("text", content), "inReplyTo", reply)));
-
-        return sends.execute(status -> commitSend(room, actor, clientId, epoch, kind, content, reply, digest));
+        var canonical = fields("roomId", room, "memberEpoch", epoch.toString(), "kind", kind,
+                "body", payload, "inReplyTo", reply);
+        // Keep legacy TEXT receipts with no mentions byte-compatible.
+        if (!mentioned.isEmpty()) canonical.put("mentions", mentioned);
+        var pending = new PendingMessage(kind, payload, attachment, List.copyOf(mentioned), reply,
+                hash(outbox.encode(canonical)));
+        return sends.execute(status -> commitSend(room, actor, clientId, epoch, pending));
     }
 
+    private record PendingMessage(String kind, Map<String, Object> payload, String attachment,
+                                  List<String> mentions, String reply, String digest) {}
+
     private ResponseEntity<?> commitSend(String room, String actor, String clientId, BigInteger epoch,
-                                         String kind, String content, String reply, String digest) {
+                                         PendingMessage pending) {
+        for (String mentioned : pending.mentions.stream().sorted().toList()) {
+            GroupChanges.lockAiclaw(db, mentioned, false);
+        }
         Access access = access(room, actor, true, true);
         if (!access.epoch.equals(epoch)) throw problem(409, "MEMBER_EPOCH_STALE");
 
@@ -238,29 +266,48 @@ class DirectRoomsController {
                   (actor_id,client_message_id,room_id,member_epoch,message_id,seq,request_digest,committed_at,expires_at)
                 VALUES (?,?,?,?,?,?,?,?,?+INTERVAL 24 HOUR)
                 ON DUPLICATE KEY UPDATE message_id=message_id
-                """, actor, clientId, room, epoch, messageId, seq, digest, committed, committed);
+                """, actor, clientId, room, epoch, messageId, seq, pending.digest, committed, committed);
         var old = db.queryForMap("""
                 SELECT * FROM client_send_receipt WHERE actor_id=? AND client_message_id=?
                 """, actor, clientId);
         if (!messageId.equals(old.get("message_id"))) {
-            if (!digest.equals(old.get("request_digest"))) throw problem(409, "SEND_KEY_CONFLICT");
+            if (!pending.digest.equals(old.get("request_digest"))) throw problem(409, "SEND_KEY_CONFLICT");
             var existing = db.query("SELECT m.* FROM chat_message m WHERE id=?", (rs, row) -> message(rs, clientId),
                     old.get("message_id")).stream().findFirst().orElse(null);
             return ResponseEntity.ok(result(old.get("message_id").toString(), old.get("seq").toString(),
                     clientId, time(old.get("committed_at")), existing));
         }
-        if (reply != null && db.queryForObject("SELECT COUNT(*) FROM chat_message m WHERE room_id=? AND id=? AND seq>? "
-                + VISIBLE, Integer.class, room, reply, access.joinAfter, actor, actor) == 0) {
+        var payload = pending.attachment == null ? pending.payload
+                : AttachmentsController.bind(db, pending.attachment, room, actor, epoch, pending.kind, messageId, seq, committed);
+        if (pending.reply != null && db.queryForObject("""
+                SELECT COUNT(*) FROM chat_message m WHERE room_id=? AND id=? AND seq>?
+                """ + VISIBLE, Integer.class, room, pending.reply, access.joinAfter, actor, actor) == 0) {
             throw problem(400, "INVALID_ARGUMENT");
+        }
+        for (String mentioned : pending.mentions) {
+            if (!Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM room_member m
+                    JOIN room r ON r.id=m.room_id AND r.room_type='GROUP'
+                    JOIN account a ON a.id=m.user_id AND a.status='ACTIVE'
+                    LEFT JOIN aiclaw_instance i ON i.aiclaw_id=a.id AND i.enabled=1 AND i.deleted_at IS NULL
+                    WHERE m.room_id=? AND m.user_id=? AND m.active=1
+                    AND (a.account_type='HUMAN' OR i.aiclaw_id IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM user_block b
+                        WHERE (b.blocker_id=? AND b.blocked_id=m.user_id)
+                           OR (b.blocked_id=? AND b.blocker_id=m.user_id)))
+                    """, Boolean.class, room, mentioned, actor, actor))) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
         }
         db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, committed, room);
         db.update("""
                 INSERT INTO chat_message
                     (id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,in_reply_to,committed_at)
-                VALUES (?,?,?,?,'HUMAN',?,?,'[]',?,?)
-                """, messageId, room, seq, actor, kind, outbox.encode(fields("text", content)), reply, committed);
+                VALUES (?,?,?,?,'HUMAN',?,?,?,?,?)
+                """, messageId, room, seq, actor, pending.kind, outbox.encode(payload), outbox.encode(pending.mentions),
+                pending.reply, committed);
         var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
-                "kind", kind, "body", fields("text", content), "mentions", List.of(), "inReplyTo", reply,
+                "kind", pending.kind, "body", payload, "mentions", pending.mentions, "inReplyTo", pending.reply,
                 "committedAt", time(committed), "clientMessageId", clientId);
         outbox.append("chat.message.committed", room, fields("roomId", room, "message", message));
         return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message));
@@ -297,7 +344,11 @@ class DirectRoomsController {
     }
 
     private Access access(String room, String actor, boolean lock, boolean sending) {
-        if (lock && db.queryForList("SELECT id FROM room WHERE id=? AND room_type='DIRECT' FOR UPDATE", room).isEmpty()) {
+        return access(db, room, actor, lock, sending);
+    }
+
+    static Access access(JdbcTemplate db, String room, String actor, boolean lock, boolean sending) {
+        if (lock && db.queryForList("SELECT id FROM room WHERE id=? FOR UPDATE", room).isEmpty()) {
             throw problem(404, "ROOM_FORBIDDEN");
         }
         return db.query("""
@@ -306,8 +357,8 @@ class DirectRoomsController {
                    (b.blocker_id=m.user_id AND b.blocked_id=peer.user_id) OR
                    (b.blocked_id=m.user_id AND b.blocker_id=peer.user_id)) AS blocked
                 FROM room r JOIN room_member m ON m.room_id=r.id AND m.user_id=? AND m.active=1
-                JOIN room_member peer ON peer.room_id=r.id AND peer.user_id<>m.user_id AND peer.active=1
-                WHERE r.id=? AND r.room_type='DIRECT'
+                LEFT JOIN room_member peer ON r.room_type='DIRECT' AND peer.room_id=r.id AND peer.user_id<>m.user_id AND peer.active=1
+                WHERE r.id=? AND (r.room_type='GROUP' OR peer.user_id IS NOT NULL)
                 """, (rs, index) -> {
             if (rs.getBoolean("blocked")) throw sending ? problem(403, "USER_BLOCKED") : problem(404, "ROOM_FORBIDDEN");
             return new Access(new BigInteger(rs.getString("member_epoch")),
@@ -317,7 +368,7 @@ class DirectRoomsController {
                 .stream().findFirst().orElseThrow(() -> problem(404, "ROOM_FORBIDDEN"));
     }
 
-    private static void requireEpoch(JsonNode input, Access access) {
+    static void requireEpoch(JsonNode input, Access access) {
         if (!access.epoch.equals(sequence(text(input, "memberEpoch", 20, true)))) throw problem(409, "MEMBER_EPOCH_STALE");
     }
 
@@ -326,9 +377,9 @@ class DirectRoomsController {
         return HumanSession.time(((Timestamp) value).toInstant());
     }
 
-    private static boolean bool(Object value) {
+    static boolean bool(Object value) {
         return Boolean.TRUE.equals(value) || value instanceof Number number && number.intValue() != 0;
     }
 
-    private record Access(BigInteger epoch, BigInteger joinAfter, BigInteger read, BigInteger last, String version) {}
+    record Access(BigInteger epoch, BigInteger joinAfter, BigInteger read, BigInteger last, String version) {}
 }

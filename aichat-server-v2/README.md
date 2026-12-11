@@ -66,3 +66,11 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 ## 停止
 
 `scripts/v2-down.sh` 按当前 Compose 项目停止服务并保留卷。
+
+## M2 隔离验收
+
+在一次性 Compose 项目启动两个 all 副本，使用独立端口、网络、数据库、MQ topic/group 和对象桶。默认保留通知裸 ID 输出。仅在 A/B 均能读取两种游标后，将两个副本的 `V2_NOTIFICATIONS_V2_ENABLED` 设为 `true`，再运行 `scripts/v2-m2-sample.py`。该脚本只接受带端口的环回地址，创建新账号并测试群事件、会员代次、游标兼容、附件绑定、Range 和两层 413。传入 `--enabled-aiclaw`、`--disabled-aiclaw` 可验证预先放入一次性数据库的实例样本。脚本使用与 M1 样本相同的 Python `websocket-client`。
+
+`M2MaintenanceDatabaseTest` 仅在提供 `V2_M2_DISPOSABLE_JDBC_URL`、`V2_M2_DISPOSABLE_JDBC_USER` 和 `V2_M2_DISPOSABLE_JDBC_PASSWORD` 的一次性已迁移 MySQL 5.7 上启用。该测试写入和清除专用记录，要求单独的样本身份。它用同一批固定 DB UTC 时间验证精确边界和清理重试。
+
+对象存储应用身份只在 `attachments/` 下列举。要求存储端回收进程退出后留下的未完成 multipart。完整对象由应用按同一前缀分批回收，上传和登记的限时短于孤儿宽限。

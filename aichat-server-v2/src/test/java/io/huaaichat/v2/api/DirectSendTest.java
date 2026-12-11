@@ -77,7 +77,7 @@ class DirectSendTest {
         assertThatThrownBy(() -> rooms.send("r_1", body, request))
                 .isInstanceOf(ChatApi.Problem.class).hasMessage("SEND_KEY_CONFLICT");
         verify(db, times(1)).update(contains("INSERT INTO chat_message"), any(), any(), any(), any(),
-                any(), any(), isNull(), eq(committed));
+                any(), any(), eq("[]"), isNull(), eq(committed));
         verify(events, times(1)).publishEvent(any(Outbox.Committed.class));
     }
 }

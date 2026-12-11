@@ -80,10 +80,16 @@ final class ChatApi {
 
     static final class Problem extends RuntimeException {
         final int status;
+        final String contentRange;
 
         Problem(int status, String code) {
+            this(status, code, null);
+        }
+
+        Problem(int status, String code, String contentRange) {
             super(code);
             this.status = status;
+            this.contentRange = contentRange;
         }
     }
 }
@@ -103,7 +109,13 @@ class ChatErrors {
 
     @ExceptionHandler(ChatApi.Problem.class)
     ResponseEntity<ApiErrorController.ErrorBody> chatError(ChatApi.Problem failure, HttpServletRequest request) {
-        return ResponseEntity.status(failure.status).body(new ApiErrorController.ErrorBody(
+        var response = ResponseEntity.status(failure.status);
+        if (Boolean.TRUE.equals(request.getAttribute("attachmentContent"))) {
+            response.header("Cache-Control", "private, no-store");
+        }
+        if (failure.contentRange != null) response.header("Content-Range", failure.contentRange);
+        if ("HEAD".equals(request.getMethod())) return response.build();
+        return response.body(new ApiErrorController.ErrorBody(
                 (String) request.getAttribute(RequestIdFilter.ATTRIBUTE),
                 new ApiErrorController.ErrorDetail(failure.getMessage(), failure.getMessage())));
     }
