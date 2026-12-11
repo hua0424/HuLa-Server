@@ -100,18 +100,18 @@ class ChatMaintenance {
                 DELETE FROM outbox_event WHERE status IN ('PUBLISHED','DEAD')
                   AND finished_at<UTC_TIMESTAMP(3)-INTERVAL 24 HOUR LIMIT 5000
                 """);
-        cleanDecisions("contact_request", "CONTACT_REQUEST", now);
-        cleanDecisions("room_invite", "ROOM_INVITE", now);
+        cleanDecisions("contact_request", "target_id", "CONTACT_REQUEST", now);
+        cleanDecisions("room_invite", "invitee_id", "ROOM_INVITE", now);
     }
 
-    private void cleanDecisions(String table, String kind, Timestamp now) {
+    private void cleanDecisions(String table, String recipientColumn, String kind, Timestamp now) {
         // Delete the subject and its notification in one statement, backed by the subject's terminal time.
         var ids = db.queryForList("SELECT id FROM " + table
                 + " WHERE decided_at<=?-INTERVAL 30 DAY AND status<>'PENDING' ORDER BY decided_at,id LIMIT 200",
                 String.class, now);
         for (String id : ids) {
             db.update("DELETE s,n FROM " + table + " s LEFT JOIN notification n"
-                    + " ON n.kind=? AND n.subject_id=s.id WHERE s.id=?"
+                    + " ON n.recipient_id=s." + recipientColumn + " AND n.kind=? AND n.subject_id=s.id WHERE s.id=?"
                     + " AND s.status<>'PENDING' AND s.decided_at<=?-INTERVAL 30 DAY", kind, id, now);
         }
     }

@@ -36,6 +36,10 @@ class M2MaintenanceDatabaseTest {
         String notice = "n_" + batch;
         String pending = "ri_p_" + batch;
         String pendingNotice = "n_p_" + batch;
+        String contact = "cr_" + batch;
+        String contactNotice = "n_c_" + batch;
+        String unrelatedInviteNotice = "n_ui_" + batch;
+        String unrelatedContactNotice = "n_uc_" + batch;
         Timestamp now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
         Timestamp trimAt = Timestamp.from(now.toInstant().minus(30, ChronoUnit.MINUTES));
         Timestamp terminalAt = Timestamp.from(now.toInstant().minus(30, ChronoUnit.DAYS));
@@ -72,6 +76,20 @@ class M2MaintenanceDatabaseTest {
                     """, notice, "u_target", terminal, actor, room, now, terminalAt, now,
                     pendingNotice, "u_target", pending, actor, room, now, terminalAt, now);
 
+            db.update("""
+                    INSERT INTO contact_request(id,requester_id,target_id,pair_low_id,pair_high_id,
+                      status,decided_at,created_at,updated_at)
+                    VALUES (?,?,?,?,?,'DECLINED',?,?,?)
+                    """, contact, actor, "u_target", actor, "u_target", terminalAt, terminalAt, now);
+            db.update("""
+                    INSERT INTO notification(id,recipient_id,kind,subject_id,actor_id,status,seen_at,created_at,updated_at)
+                    VALUES (?,?,'CONTACT_REQUEST',?,?,'DECLINED',?,?,?),
+                           (?,?,'CONTACT_REQUEST',?,?,'DECLINED',?,?,?),
+                           (?,?,'ROOM_INVITE',?,?,'DECLINED',?,?,?)
+                    """, contactNotice, "u_target", contact, actor, now, terminalAt, now,
+                    unrelatedContactNotice, "u_other", contact, actor, now, terminalAt, now,
+                    unrelatedInviteNotice, "u_other", terminal, actor, now, terminalAt, now);
+
             maintenance.trim(now);
             assertThat(db.queryForList("SELECT seq FROM chat_message WHERE room_id=? ORDER BY seq", Integer.class, room))
                     .containsExactlyElementsOf(seqs.subList(200, 211));
@@ -94,14 +112,23 @@ class M2MaintenanceDatabaseTest {
 
             maintenance.clean(Timestamp.from(now.toInstant().minusMillis(1)));
             assertThat(db.queryForList("SELECT id FROM notification WHERE id=?", notice)).hasSize(1);
+            assertThat(db.queryForList("SELECT id FROM contact_request WHERE id=?", contact)).hasSize(1);
+            assertThat(db.queryForList("SELECT id FROM notification WHERE id=?", contactNotice)).hasSize(1);
             maintenance.clean(now);
             maintenance.clean(now);
+            assertThat(db.queryForList("SELECT id FROM contact_request WHERE id=?", contact)).isEmpty();
+            assertThat(db.queryForList("SELECT id FROM notification WHERE id=?", contactNotice)).isEmpty();
+            assertThat(db.queryForList("SELECT id FROM notification WHERE recipient_id=? AND id IN (?,?) ORDER BY id",
+                    String.class, "u_other", unrelatedContactNotice, unrelatedInviteNotice))
+                    .containsExactly(unrelatedContactNotice, unrelatedInviteNotice);
             assertThat(db.queryForList("SELECT id FROM notification WHERE id=?", notice)).isEmpty();
             assertThat(db.queryForList("SELECT id FROM room_invite WHERE id=?", terminal)).isEmpty();
             assertThat(db.queryForList("SELECT id FROM notification WHERE id=?", pendingNotice)).hasSize(1);
             assertThat(db.queryForList("SELECT id FROM room_invite WHERE id=?", pending)).hasSize(1);
         } finally {
-            db.update("DELETE FROM notification WHERE id IN (?,?)", notice, pendingNotice);
+            db.update("DELETE FROM notification WHERE id IN (?,?,?,?,?)",
+                    notice, pendingNotice, contactNotice, unrelatedContactNotice, unrelatedInviteNotice);
+            db.update("DELETE FROM contact_request WHERE id=?", contact);
             db.update("DELETE FROM room_invite WHERE id IN (?,?)", terminal, pending);
             db.update("DELETE FROM attachment WHERE id=?", old);
             db.update("DELETE FROM chat_message WHERE room_id=?", room);
