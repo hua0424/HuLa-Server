@@ -1,0 +1,75 @@
+package io.huaaichat.v2.api;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.netty.channel.embedded.EmbeddedChannel;
+import org.apache.rocketmq.client.producer.DefaultMQProducer;
+import org.apache.rocketmq.client.producer.SendResult;
+import org.apache.rocketmq.client.producer.SendStatus;
+import org.apache.rocketmq.common.message.Message;
+import org.apache.rocketmq.common.message.MessageQueue;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.redis.core.SetOperations;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class RealtimeDeliveryTest {
+    private final JdbcTemplate db = mock(JdbcTemplate.class);
+    private final ObjectMapper json = new ObjectMapper();
+    private final Outbox outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void routesOnlyTheFirstRedemptionOfATicket() {
+        var redis = mock(StringRedisTemplate.class);
+        var values = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        when(redis.opsForSet()).thenReturn(mock(SetOperations.class));
+        var auth = mock(HumanSession.class);
+        when(auth.byId("s_1")).thenReturn(new HumanSession.Session("s_1", "u_1", "WINDOWS", Instant.MAX, Map.of()));
+        String ticket = "opaque-test-value";
+        when(values.getAndDelete("aichat:v2:wsticket:" + ticket)).thenReturn("""
+                {"actorId":"u_1","actorType":"HUMAN","sessionId":"s_1","channel":"chat"}
+                """, (String) null);
+        var routes = new ChatRoutes(redis, auth, outbox, json, "a", "http://replica-a:8080", "shared");
+        var channel = new EmbeddedChannel();
+        var connected = routes.authenticate(ticket, null, channel);
+        assertThat(connected).isNotNull();
+        assertThat(routes.authenticate(ticket, null, channel)).isNull();
+        verify(values).set(eq("aichat:v2:conn:u_1:" + connected.epoch()), anyString(), eq(Duration.ofSeconds(90)));
+        routes.remove(connected);
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void expiredLeaseIsClaimedWithoutHoldingTransactionDuringBrokerAck() throws Exception {
+        var relay = new OutboxRelayJob(db, mock(ChatRoutes.class), outbox, "namesrv:9876", "events", "group", "b");
+        var producer = mock(DefaultMQProducer.class);
+        ReflectionTestUtils.setField(relay, "producer", producer);
+        when(db.queryForList(contains("lease_until<=UTC_TIMESTAMP(3)"), eq(Long.class))).thenReturn(List.of(42L));
+        when(db.update(contains("status='CLAIMED',claim_token=?"), anyString(), eq(42L))).thenReturn(1);
+        when(db.queryForMap(contains("payload_json"), eq(42L))).thenReturn(Map.of("event_id", "ev_1",
+                "topic", "events", "tag", "chat.message.committed", "payload_json", "{}", "retry_count", 0));
+        var ack = new SendResult(SendStatus.SEND_OK, "mq-1", "offset-1", new MessageQueue("events", "test", 0), 0);
+        when(producer.send(any(Message.class), eq(3000L))).thenReturn(ack);
+
+        assertThat(relay.relay()).isTrue();
+
+        var ordered = inOrder(db, producer);
+        var claim = org.mockito.ArgumentCaptor.forClass(String.class);
+        ordered.verify(db).update(contains("lease_until<=UTC_TIMESTAMP(3)"), claim.capture(), eq(42L));
+        ordered.verify(producer).send(argThat((Message message) -> message.getKeys().equals("ev_1")), eq(3000L));
+        ordered.verify(db).update(contains("status='PUBLISHED',payload_json=NULL"), eq(42L), eq(claim.getValue()));
+    }
+}

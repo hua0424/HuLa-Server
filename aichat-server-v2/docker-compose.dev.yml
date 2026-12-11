@@ -8,6 +8,14 @@ x-v2-replica: &v2-replica
       VCS_REF: ${V2_BUILD_SHA:-unknown}
   environment: &app-env
     SERVER_PORT: ${V2_HTTP_PORT:-8080}
+    SPRING_DATA_REDIS_HOST: redis
+    AICHAT_MQ_NAMESERVER: namesrv:9876
+    AICHAT_MQ_TOPIC: ${V2_MQ_TOPIC:-aichat_v2_events}
+    AICHAT_MQ_GROUP: ${V2_MQ_GROUP:-aichat_v2_ws}
+    AICHAT_H5_ORIGINS: ${V2_H5_ORIGINS:-http://127.0.0.1:28086}
+    AICHAT_H5_COOKIE_SECURE: ${V2_H5_COOKIE_SECURE:-true}
+    AICHAT_PROXY_SECRET: ${V2_PROXY_SECRET:?set V2_PROXY_SECRET}
+    AICHAT_INTERNAL_SECRET: ${V2_INTERNAL_SECRET:?set V2_INTERNAL_SECRET}
     AICHAT_WS_PORT: ${V2_WS_PORT:-8081}
     SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/aichat_v2?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true
     SPRING_DATASOURCE_USERNAME: aichat_v2
@@ -22,6 +30,10 @@ x-v2-replica: &v2-replica
   depends_on:
     mysql:
       condition: service_healthy
+    redis:
+      condition: service_healthy
+    mq-init:
+      condition: service_completed_successfully
     minio-init:
       condition: service_completed_successfully
   healthcheck:
@@ -36,16 +48,20 @@ services:
     environment:
       <<: *app-env
       AICHAT_INSTANCE_ID: a
+      AICHAT_INTERNAL_ENDPOINT: http://replica-a:${V2_HTTP_PORT:-8080}
     ports:
       - "127.0.0.1:${V2_REPLICA_A_PORT:-28180}:${V2_HTTP_PORT:-8080}"
+      - "127.0.0.1:${V2_REPLICA_A_WS_PORT:-29182}:${V2_WS_PORT:-8081}"
 
   replica-b:
     <<: *v2-replica
     environment:
       <<: *app-env
       AICHAT_INSTANCE_ID: b
+      AICHAT_INTERNAL_ENDPOINT: http://replica-b:${V2_HTTP_PORT:-8080}
     ports:
       - "127.0.0.1:${V2_REPLICA_B_PORT:-28181}:${V2_HTTP_PORT:-8080}"
+      - "127.0.0.1:${V2_REPLICA_B_WS_PORT:-29183}:${V2_WS_PORT:-8081}"
 
   nginx:
     image: nginx:1.27-alpine
@@ -55,6 +71,7 @@ services:
       replica-b:
         condition: service_healthy
     environment:
+      V2_PROXY_SECRET: ${V2_PROXY_SECRET:?set V2_PROXY_SECRET}
       V2_HTTP_PORT: ${V2_HTTP_PORT:-8080}
       V2_WS_PORT: ${V2_WS_PORT:-8081}
     volumes:
@@ -118,6 +135,16 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+
+  mq-init:
+    image: apache/rocketmq:4.9.4
+    command: ["sh", "mqadmin", "updateTopic", "-n", "namesrv:9876", "-c", "DefaultCluster",
+              "-t", "${V2_MQ_TOPIC:-aichat_v2_events}"]
+    environment:
+      JAVA_OPT_EXT: "-Xms64m -Xmx128m"
+    depends_on:
+      broker:
+        condition: service_healthy
 
   minio:
     image: &minio-image ${V2_MINIO_IMAGE:-ghcr.io/coollabsio/minio@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9}
