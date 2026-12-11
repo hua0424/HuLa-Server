@@ -1,0 +1,284 @@
+package io.huaaichat.v2.api;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+
+import java.math.BigInteger;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static io.huaaichat.v2.api.ChatApi.*;
+
+@RestController
+@RequestMapping("/api/v2/rooms")
+class DirectRoomsController {
+    private static final String VISIBLE = """
+            AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+             (b.blocker_id=? AND b.blocked_id=m.sender_id) OR
+             (b.blocked_id=? AND b.blocker_id=m.sender_id))
+            """;
+    private final JdbcTemplate db;
+    private final HumanSession sessions;
+    private final Outbox outbox;
+
+    DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox) {
+        this.db = db;
+        this.sessions = sessions;
+        this.outbox = outbox;
+    }
+
+    @PostMapping("/direct")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    ResponseEntity<?> direct(@RequestBody JsonNode body, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        String peer = identifier(body, "peerUserId");
+        var pair = ContactsController.Pair.of(actor, peer);
+        String created = id("r_");
+        db.update("""
+                INSERT INTO room (id,room_type,direct_pair_key,created_at,updated_at)
+                VALUES (?,'DIRECT',?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                ON DUPLICATE KEY UPDATE id=id
+                """, created, pair.key());
+        String room = db.queryForObject("SELECT id FROM room WHERE direct_pair_key=? FOR UPDATE", String.class, pair.key());
+        if (ContactsController.blocked(db, pair)) throw problem(403, "USER_BLOCKED");
+        boolean newRoom = created.equals(room);
+        if (newRoom) {
+            if (!ContactsController.isFriend(db, pair)) throw problem(404, "ROOM_FORBIDDEN");
+            for (String member : List.of(pair.low(), pair.high())) {
+                db.update("""
+                        INSERT INTO room_member(room_id,user_id,role,joined_at,updated_at)
+                        VALUES (?,?,'MEMBER',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                        """, room, member);
+            }
+        }
+        Access access = access(room, actor, false);
+        return ResponseEntity.status(newRoom ? 201 : 200).body(fields("roomId", room, "roomType", "DIRECT",
+                "memberEpoch", access.epoch.toString(), "membershipVersion", access.version));
+    }
+
+    @GetMapping
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Map<String, ?> rooms(@RequestParam(defaultValue = "50") int limit,
+                         @RequestParam(defaultValue = "") String cursor, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        limit(limit, 100);
+        var pageArgs = new java.util.ArrayList<Object>(List.of(actor));
+        String filter = "";
+        if (!cursor.isEmpty()) {
+            String[] parts = cursor.split(",", -1);
+            if (parts.length != 3 || !parts[0].matches("[01]")) throw problem(400, "INVALID_ARGUMENT");
+            Timestamp updated;
+            try {
+                updated = Timestamp.from(java.time.Instant.parse(parts[1]));
+            } catch (java.time.format.DateTimeParseException failure) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            int pinned = Integer.parseInt(parts[0]);
+            filter = " AND (me.pinned < ? OR (me.pinned=? AND (r.updated_at < ? OR (r.updated_at=? AND r.id>?))))";
+            pageArgs.addAll(List.of(pinned, pinned, updated, updated, identifier(parts[2])));
+        }
+        pageArgs.add(limit + 1);
+        var rows = db.queryForList("""
+                SELECT r.id,r.updated_at,r.room_type,r.membership_version,r.last_seq,me.member_epoch,me.read_seq,
+                  me.join_after_seq,me.pinned,me.muted,peer.user_id AS peer_id,
+                  IF(f.pair_low_id=me.user_id,f.low_remark,f.high_remark) AS remark
+                FROM room r JOIN room_member me ON me.room_id=r.id AND me.user_id=? AND me.active=1
+                JOIN room_member peer ON peer.room_id=r.id AND peer.user_id<>me.user_id AND peer.active=1
+                LEFT JOIN friendship f ON r.direct_pair_key=CONCAT(f.pair_low_id,':',f.pair_high_id)
+                WHERE r.room_type='DIRECT' AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                  (b.blocker_id=me.user_id AND b.blocked_id=peer.user_id) OR
+                  (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id))
+                """ + filter + " ORDER BY me.pinned DESC,r.updated_at DESC,r.id ASC LIMIT ?",
+                pageArgs.toArray());
+        var page = rows.subList(0, Math.min(limit, rows.size()));
+        var items = page.stream().map(row -> {
+            var room = (String) row.get("id");
+            var preview = page(room, actor, row.get("join_after_seq"), null, 1);
+            var unread = db.queryForObject("SELECT COUNT(*) FROM chat_message m WHERE room_id=? AND seq>? "
+                            + "AND sender_id<>? " + VISIBLE, Long.class, room, row.get("read_seq"), actor, actor, actor);
+            return fields("roomId", room, "roomType", row.get("room_type"), "peerUserId", row.get("peer_id"),
+                    "updatedAt", time(row.get("updated_at")), "memberEpoch", row.get("member_epoch").toString(),
+                    "membershipVersion", row.get("membership_version").toString(),
+                    "roomLastSeq", row.get("last_seq").toString(), "readSeq", row.get("read_seq").toString(),
+                    "pinned", bool(row.get("pinned")), "muted", bool(row.get("muted")), "remark", row.get("remark"),
+                    "previewMessage", preview.isEmpty() ? null : preview.getFirst(), "visibleUnreadCount", unread);
+        }).toList();
+        String next = null;
+        if (rows.size() > limit) {
+            var last = page.getLast();
+            next = (bool(last.get("pinned")) ? "1" : "0") + "," + time(last.get("updated_at")) + "," + last.get("id");
+        }
+        return fields("items", items, "nextCursor", next);
+    }
+
+    @GetMapping("/{room}/messages")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Map<String, ?> messages(@PathVariable String room, @RequestParam(required = false) String beforeSeq,
+                            @RequestParam(defaultValue = "50") int limit, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        limit(limit, 50);
+        Access access = access(identifier(room), actor, false);
+        var rows = page(room, actor, access.joinAfter, beforeSeq == null || beforeSeq.isEmpty() ? null : sequence(beforeSeq),
+                limit + 1);
+        var page = rows.subList(0, Math.min(limit, rows.size()));
+        Collections.reverse(page);
+        return fields("roomId", room, "memberEpoch", access.epoch.toString(), "membershipVersion", access.version,
+                "roomLastSeq", access.last.toString(), "readSeq", access.read.toString(), "messages", page,
+                "activeRuns", List.of(), "hasMore", rows.size() > limit);
+    }
+
+    @PutMapping("/{room}/read-position")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Map<String, ?> read(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        Access access = access(identifier(room), actor, true);
+        requireEpoch(input, access);
+        BigInteger read = sequence(text(input, "throughSeq", 20, true)).min(access.last)
+                .max(access.joinAfter).max(access.read);
+        if (read.compareTo(access.read) > 0) {
+            db.update("UPDATE room_member SET read_seq=?,updated_at=UTC_TIMESTAMP(3) WHERE room_id=? AND user_id=?",
+                    read, room, actor);
+            outbox.append("chat.read.updated", room, fields("actorId", actor, "sessionId", sessions.require(request).id(),
+                    "frame", fields("roomId", room, "memberEpoch", access.epoch.toString(), "readSeq", read.toString())));
+        }
+        return fields("roomId", room, "readSeq", read.toString());
+    }
+
+    @PostMapping("/{room}/messages")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    ResponseEntity<?> send(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        identifier(room);
+        sessions.rate("send", actor, 240);
+        String suppliedId = identifier(input, "clientMessageId");
+        try {
+            if (!UUID.fromString(suppliedId).toString().equalsIgnoreCase(suppliedId)) throw problem(400, "INVALID_ARGUMENT");
+        } catch (IllegalArgumentException failure) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        String clientId = suppliedId.toLowerCase(java.util.Locale.ROOT);
+        BigInteger epoch = sequence(text(input, "memberEpoch", 20, true));
+        String kind = text(input, "kind", 8, true);
+        if (!kind.equals("TEXT") || !input.path("body").isObject() || input.path("body").size() != 1) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        String content = text(input.path("body"), "text", 32768, true);
+        if (content.isBlank()) throw problem(400, "INVALID_ARGUMENT");
+        JsonNode mentions = input.path("mentions");
+        if (!mentions.isMissingNode() && (!mentions.isArray() || !mentions.isEmpty())) throw problem(400, "INVALID_ARGUMENT");
+        String reply = text(input, "inReplyTo", 64, false);
+        if (reply != null) identifier(reply);
+        String digest = hash(outbox.encode(fields("roomId", room, "memberEpoch", epoch.toString(), "kind", kind,
+                "body", fields("text", content), "inReplyTo", reply)));
+
+        Access access = access(room, actor, true);
+        // The account row serializes this actor's send keys even when two rooms are involved.
+        db.queryForObject("SELECT id FROM account WHERE id=? FOR UPDATE", String.class, actor);
+        var old = db.queryForList("""
+                SELECT * FROM client_send_receipt WHERE actor_id=? AND client_message_id=? AND expires_at>UTC_TIMESTAMP(3)
+                """, actor, clientId).stream().findFirst().orElse(null);
+        if (old != null) {
+            if (!digest.equals(old.get("request_digest"))) throw problem(409, "SEND_KEY_CONFLICT");
+            requireEpoch(input, access);
+            var existing = db.query("SELECT m.* FROM chat_message m WHERE id=?", (rs, row) -> message(rs, clientId),
+                    old.get("message_id")).stream().findFirst().orElse(null);
+            return ResponseEntity.ok(result(old.get("message_id").toString(), old.get("seq").toString(),
+                    clientId, time(old.get("committed_at")), existing));
+        }
+        requireEpoch(input, access);
+        if (reply != null && db.queryForObject("SELECT COUNT(*) FROM chat_message m WHERE room_id=? AND id=? AND seq>? "
+                + VISIBLE, Integer.class, room, reply, access.joinAfter, actor, actor) == 0) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        db.update("DELETE FROM client_send_receipt WHERE actor_id=? AND client_message_id=?", actor, clientId);
+        BigInteger seq = access.last.add(BigInteger.ONE);
+        String messageId = id("m_");
+        Timestamp committed = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
+        db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, committed, room);
+        db.update("""
+                INSERT INTO chat_message
+                    (id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,in_reply_to,committed_at)
+                VALUES (?,?,?,?,'HUMAN',?,?,'[]',?,?)
+                """, messageId, room, seq, actor, kind, outbox.encode(fields("text", content)), reply, committed);
+        db.update("""
+                INSERT INTO client_send_receipt
+                  (actor_id,client_message_id,room_id,member_epoch,message_id,seq,request_digest,committed_at,expires_at)
+                VALUES (?,?,?,?,?,?,?,?,?+INTERVAL 24 HOUR)
+                """, actor, clientId, room, epoch, messageId, seq, digest, committed, committed);
+        var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
+                "kind", kind, "body", fields("text", content), "mentions", List.of(), "inReplyTo", reply,
+                "committedAt", time(committed), "clientMessageId", clientId);
+        outbox.append("chat.message.committed", room, fields("roomId", room, "message", message));
+        return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message));
+    }
+
+    private static Map<String, Object> result(String messageId, String seq, String clientId, String committed,
+                                               Map<String, Object> message) {
+        return fields("receipt", fields("messageId", messageId, "seq", seq, "clientMessageId", clientId,
+                "committedAt", committed), "message", message, "deliveries", List.of());
+    }
+
+    private List<Map<String, Object>> page(String room, String actor, Object joinAfter, BigInteger before, int count) {
+        return db.query("""
+                SELECT m.*,r.client_message_id FROM chat_message m LEFT JOIN client_send_receipt r
+                  ON r.actor_id=? AND r.message_id=m.id AND r.expires_at>UTC_TIMESTAMP(3)
+                WHERE m.room_id=? AND m.seq>? AND (? IS NULL OR m.seq<?)
+                """ + VISIBLE + " ORDER BY m.seq DESC LIMIT ?",
+                (rs, row) -> message(rs, rs.getString("client_message_id")),
+                actor, room, joinAfter, before, before, actor, actor, count);
+    }
+
+    private Map<String, Object> message(ResultSet rs, String clientId) throws SQLException {
+        String mentions = rs.getString("mentions_json");
+        var view = fields("messageId", rs.getString("id"), "seq", rs.getString("seq"), "senderId", rs.getString("sender_id"),
+                "senderType", rs.getString("sender_type"), "kind", rs.getString("kind"),
+                "body", outbox.parse(rs.getString("body_json")), "mentions", mentions == null ? List.of() : outbox.parse(mentions),
+                "inReplyTo", rs.getString("in_reply_to"), "committedAt", time(rs.getTimestamp("committed_at")));
+        if (clientId != null) view.put("clientMessageId", clientId);
+        return view;
+    }
+
+    private Access access(String room, String actor, boolean lock) {
+        if (lock && db.queryForList("SELECT id FROM room WHERE id=? AND room_type='DIRECT' FOR UPDATE", room).isEmpty()) {
+            throw problem(404, "ROOM_FORBIDDEN");
+        }
+        return db.query("""
+                SELECT r.last_seq,r.membership_version,m.member_epoch,m.join_after_seq,m.read_seq
+                FROM room r JOIN room_member m ON m.room_id=r.id AND m.user_id=? AND m.active=1
+                JOIN room_member peer ON peer.room_id=r.id AND peer.user_id<>m.user_id AND peer.active=1
+                WHERE r.id=? AND r.room_type='DIRECT' AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                  (b.blocker_id=m.user_id AND b.blocked_id=peer.user_id) OR
+                  (b.blocked_id=m.user_id AND b.blocker_id=peer.user_id))
+                """, (rs, index) -> new Access(new BigInteger(rs.getString("member_epoch")),
+                new BigInteger(rs.getString("join_after_seq")), new BigInteger(rs.getString("read_seq")),
+                new BigInteger(rs.getString("last_seq")), rs.getString("membership_version")), actor, room)
+                .stream().findFirst().orElseThrow(() -> problem(404, "ROOM_FORBIDDEN"));
+    }
+
+    private static void requireEpoch(JsonNode input, Access access) {
+        if (!access.epoch.equals(sequence(text(input, "memberEpoch", 20, true)))) throw problem(409, "MEMBER_EPOCH_STALE");
+    }
+
+    static String time(Object value) {
+        if (value instanceof LocalDateTime local) return HumanSession.time(local.toInstant(ZoneOffset.UTC));
+        return HumanSession.time(((Timestamp) value).toInstant());
+    }
+
+    private static boolean bool(Object value) {
+        return Boolean.TRUE.equals(value) || value instanceof Number number && number.intValue() != 0;
+    }
+
+    private record Access(BigInteger epoch, BigInteger joinAfter, BigInteger read, BigInteger last, String version) {}
+}
