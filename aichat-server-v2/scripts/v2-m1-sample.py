@@ -268,8 +268,9 @@ def fault_case(after_ack, path, actor, peer):
                    "clientMessageId": str(uuid.uuid4())}
         stored = http("POST", path + "/messages", 201, payload, actor)[0]["message"]
         event_id = until(lambda: committed_event("replica-a", stored["messageId"]), seconds=10)
-        row = until(lambda: sql(f"SELECT event_id,status FROM outbox_event "
-                                f"WHERE event_id='{event_id}' AND status='CLAIMED';"), seconds=10).split("\t")
+        row = until(lambda: sql("SELECT event_id,status,sharding_key,retry_count,created_at,finished_at,error_code "
+                                f"FROM outbox_event WHERE event_id='{event_id}' AND status='CLAIMED';"),
+                    seconds=10).split("\t")
         if after_ack:
             until(lambda: any("outbox.broker_ack" in line and event_id in line
                               for line in compose("logs", "--no-color", "replica-a").splitlines()), seconds=20)
@@ -278,7 +279,8 @@ def fault_case(after_ack, path, actor, peer):
                            for line in compose("logs", "--no-color", "replica-a").splitlines())
         log(scenario=scenario, boundary="victim", podUid="a", outboxEventId=event_id,
             clientMessageId=payload["clientMessageId"], messageId=stored["messageId"], seq=stored["seq"],
-            victimOutboxStatus=row[1], brokerConfirmed=after_ack)
+            victimOutboxStatus=row[1], brokerConfirmed=after_ack, shardingKey=row[2], retryCount=int(row[3]),
+            createdAtUtc=row[4], finishedAtUtc=row[5], outboxErrorCode=row[6])
         compose("kill", "-s", "SIGKILL", "replica-a")
     finally:
         try:
@@ -572,6 +574,8 @@ if args.compose_project:
         start_service("redis")
     until(lambda: compose("exec", "-T", "redis", "redis-cli", "PING").strip() == "PONG")
     until(lambda: compose("exec", "-T", "redis", "redis-cli", "EXISTS", "aichat:v2:pod:a").strip() == "1")
+    outage_event = until(lambda: committed_event("replica-a", down["messageId"]))
+    log(scenario="redis_outage", outboxEventId=outage_event, messageId=down["messageId"], seq=down["seq"])
     fault_case(False, path_b, b1, b2)
     fault_case(True, path_b, b1, b2)
     sock, meta = connect(ticket(a2), args.ws_a, client_type="ANDROID")
