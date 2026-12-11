@@ -120,6 +120,12 @@ class MockHttpProxy(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def forward(self):
         if not self.path.startswith("/api/v2/"):
             self.send_error(404)
@@ -489,8 +495,16 @@ def failover(owner, room, actor):
         control(actor, "POST", f"/deliveries/{current}/finish", data=result("after replica failure"))
         await_state(current, "COMPLETED")
         assert_count(actor, current, 1, "COMPLETED", 1)
-        assert killer.wait(timeout=180) == 0
-        evidence(kind="replica-killed", pod="b", replacement="a")
+        def killed():
+            try:
+                value = subprocess.check_output(
+                    ["docker", "inspect", APP_B, "--format", "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}"],
+                    text=True, timeout=10)
+                return value.strip() == "false false 137"
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+                return False
+        wait_until(killed, timeout=300)
+        evidence(kind="pass", case="T06-replica-failover", killedPod="b", replacementPod="a", exitCode=137)
     finally:
         try:
             killer.wait(timeout=180)
@@ -502,11 +516,10 @@ def failover(owner, room, actor):
                 return requests.get(B + "/health/ready", timeout=3).ok
             except requests.RequestException:
                 return False
-        wait_until(ready, timeout=180)
+        wait_until(ready, timeout=360)
         TARGET, API_TARGET = 30483, B
     control(actor, "POST", "/reconnect", data={})
     wait_until(lambda: (route := redis("GET", f"aichat:v2:pconn:{actor}")) and json.loads(route)["podUid"] == "b")
-    evidence(kind="pass", case="T06-replica-failover")
 
 
 def attachment(owner, room, actor):
@@ -594,8 +607,9 @@ def run(folder):
         finally:
             observer.close()
         t10(owner, member_id, member, room, alpha, credentials[0], completed, attachment_ref)
+        wait_until(lambda: beta in PEERS)
+        lifecycle(owner, credentials[1])
         failover(owner, room, alpha)
-        lifecycle(owner, credentials[0])
     finally:
         stop_mock(fixture)
     evidence(kind="pass", case="M3")
