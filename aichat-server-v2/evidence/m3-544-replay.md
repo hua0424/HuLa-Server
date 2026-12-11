@@ -33,3 +33,5 @@ M1/M2 回归使用仓库的 `scripts/v2-m1-sample.py`、`scripts/v2-m2-sample.py
 | `account`、`login_session`、`room`、`chat_message`、`outbox_event` | 沿用已有表级操作权限。 |
 
 V1/V2 迁移保持原样。附件复用现有桶权限。T10 的热点压测、生产部署和回退验收属于后续范围。
+
+R1 定向重放使用同一入口并追加 `--direct-only`。先验证启用的在线和离线 aiclaw 私聊、发送回执和终态幂等、屏蔽后的任务权限，再分别核对停用和软删后的新键与旧键。拒发前后比较房间序号、消息、回执、任务与 Outbox 行数，并重新读取原历史。普通真人 DIRECT 和群内显式 @ 一并回归。R1 复用既有表级操作权限，V1/V2 保持原样。

@@ -37,6 +37,7 @@ class DirectSendTest {
         when(db.queryForList(contains("FROM room WHERE"), eq("r_1"))).thenReturn(List.of(Map.of("id", "r_1")));
         when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"))).thenAnswer(call -> {
             var result = mock(java.sql.ResultSet.class);
+            when(result.getString("direct_peer")).thenReturn("u_2");
             when(result.getString("last_seq")).thenReturn("0");
             when(result.getString("membership_version")).thenReturn("1");
             when(result.getString("member_epoch")).thenReturn("1");
@@ -63,6 +64,7 @@ class DirectSendTest {
         var ordered = inOrder(db, sessions, transactions);
         ordered.verify(sessions).rateSend("u_1");
         ordered.verify(transactions).getTransaction(any());
+        ordered.verify(db).query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"));
         ordered.verify(db).queryForList(contains("FROM room WHERE"), eq("r_1"));
         ordered.verify(db).query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"));
         ordered.verify(db).update(contains("INSERT INTO client_send_receipt"), eq("u_1"), eq(CLIENT_ID),
@@ -80,4 +82,48 @@ class DirectSendTest {
                 any(), any(), eq("[]"), isNull(), eq(committed));
         verify(events, times(1)).publishEvent(any(Outbox.Committed.class));
     }
+    @SuppressWarnings("unchecked")
+    @Test
+    void locksInstanceBeforeRoomAndRejectsUnavailableOrChangedPeerBeforeReceipt() throws Exception {
+        when(sessions.require(request)).thenReturn(new HumanSession.Session("s_1", "u_1", "WINDOWS", Instant.MAX, Map.of()));
+        when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
+        when(db.queryForList(contains("FROM room WHERE"), eq("r_1"))).thenReturn(List.of(Map.of("id", "r_1")));
+        when(db.queryForList(contains("FROM aiclaw_instance"), eq("ac_1"))).thenReturn(List.of(Map.of("aiclaw_id", "ac_1")));
+
+        var peer = new AtomicReference<>("ac_1");
+        var blocked = new java.util.concurrent.atomic.AtomicBoolean();
+        var queries = new java.util.concurrent.atomic.AtomicInteger();
+        when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"))).thenAnswer(call -> {
+            boolean recheck = queries.incrementAndGet() % 2 == 0;
+            var result = mock(java.sql.ResultSet.class);
+            when(result.getString("direct_peer")).thenReturn(recheck ? peer.get() : "ac_1");
+            when(result.getBoolean("aiclaw_peer")).thenReturn(true);
+            when(result.getBoolean("blocked")).thenReturn(recheck && blocked.get());
+            when(result.getString("last_seq")).thenReturn("0");
+            when(result.getString("membership_version")).thenReturn("1");
+            when(result.getString("member_epoch")).thenReturn("1");
+            when(result.getString("join_after_seq")).thenReturn("0");
+            when(result.getString("read_seq")).thenReturn("0");
+            return List.of(call.<RowMapper<?>>getArgument(1).mapRow(result, 0));
+        });
+        var body = json.createObjectNode().put("clientMessageId", CLIENT_ID).put("memberEpoch", "1").put("kind", "TEXT");
+        body.putObject("body").put("text", "hello");
+        assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("USER_NOT_FOUND");
+        var ordered = inOrder(db);
+        ordered.verify(db).query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"));
+        ordered.verify(db).queryForList(contains("FROM aiclaw_instance"), eq("ac_1"));
+        ordered.verify(db).queryForList(contains("FROM room WHERE"), eq("r_1"));
+        ordered.verify(db).query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"));
+
+        peer.set("ac_2");
+        assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("ROUTE_UNCERTAIN");
+        verify(db, never()).queryForList(contains("FROM aiclaw_instance"), eq("ac_2"));
+        peer.set("ac_1");
+        body.put("memberEpoch", "2");
+        assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("MEMBER_EPOCH_STALE");
+        blocked.set(true);
+        assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("USER_BLOCKED");
+        verify(db, never()).update(anyString(), any(Object[].class));
+    }
+
 }

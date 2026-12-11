@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Replay M3 against the disposable v2-m3-544 Compose project and frozen plugins-mock."""
+import argparse
 import asyncio
 import concurrent.futures
 import datetime
@@ -582,7 +583,104 @@ def lifecycle(owner, credential):
     evidence(kind="pass", case="instance-lifecycle")
 
 
-def run(folder):
+def direct_cases(owner, alpha, group):
+    def direct(peer):
+        return api("POST", "/rooms/direct", 201, token=owner, data={"peerUserId": peer})["roomId"]
+
+    def contact(peer):
+        api("POST", "/contact-requests", token=owner, data={"targetUserId": peer})
+
+    def payload(label):
+        return {"clientMessageId": str(uuid.uuid4()), "memberEpoch": "1", "kind": "TEXT",
+                "body": {"text": label}}
+
+    def post(room, data, expected, root=A):
+        return api("POST", f"/rooms/{room}/messages", expected, token=owner, root=root, data=data)
+
+    def counts(room):
+        return sql(f"""SELECT last_seq,
+            (SELECT COUNT(*) FROM chat_message WHERE room_id=r.id),
+            (SELECT COUNT(*) FROM client_send_receipt WHERE room_id=r.id),
+            (SELECT COUNT(*) FROM aiclaw_task WHERE room_id=r.id),
+            (SELECT COUNT(*) FROM outbox_event WHERE sharding_key=r.id)
+            FROM room r WHERE r.id='{room}'""")
+
+    contact(alpha)
+    room = direct(alpha)
+    online_message = payload("direct-online")
+    FAULTS["direct-online"] = {"outcome": result("direct-reply")}
+    first = post(room, online_message, 201)
+    assert first["message"]["mentions"] == []
+    assert json.loads(sql(f"SELECT mentions_json FROM chat_message WHERE id='{first['message']['messageId']}'")) == []
+    assert len(first["deliveries"]) == 1
+    delivery_id = first["deliveries"][0]["deliveryId"]
+    await_state(delivery_id, "COMPLETED")
+    before = counts(room)
+    retry = post(room, online_message, 200, root=B)
+    assert retry["receipt"] == first["receipt"]
+    assert [task["deliveryId"] for task in retry["deliveries"]] == [delivery_id]
+    assert counts(room) == before
+    assert_count(alpha, delivery_id, 1, "COMPLETED", 1)
+    assert post(room, {**online_message, "mentions": [alpha]}, 409)["error"]["code"] == "SEND_KEY_CONFLICT"
+    assert post(room, {**payload("direct-mention"), "mentions": [alpha]}, 400)["error"]["code"] == "INVALID_ARGUMENT"
+    assert counts(room) == before
+
+    control(alpha, "POST", "/disconnect", data={})
+    wait_until(lambda: not redis("GET", f"aichat:v2:pconn:{alpha}"))
+    offline = post(room, payload("direct-offline"), 201)["deliveries"][0]
+    assert offline["state"] == "OFFLINE"
+    control(alpha, "POST", "/reconnect", data={})
+    wait_until(lambda: online(alpha)["connected"] and alpha in PEERS)
+    FAULTS["direct-revoked"] = {"hold": True}
+    pending = post(room, payload("direct-revoked"), 201)["deliveries"][0]["deliveryId"]
+    run = await_state(pending, "QUEUED")
+    wait_until(lambda: control(alpha, "GET", "/metrics").get(pending, {}).get("frameworkStartCount") == 1)
+    assert_count(alpha, offline["deliveryId"], 0, "OFFLINE", 0)
+    api("PUT", f"/blocks/{alpha}", token=owner, data={"blocked": True})
+    assert post(room, payload("blocked-direct"), 403)["error"]["code"] == "USER_BLOCKED"
+    assert api("POST", f"/rooms/{room}/runs/{run}/refresh", 404, token=owner, data={})["error"]["code"] == "RUN_NOT_FOUND"
+    control(alpha, "POST", f"/deliveries/{pending}/finish", data=result("revoked"))
+    await_state(pending, "REJECTED_PERMISSION")
+    assert_count(alpha, pending, 1, "REJECTED_PERMISSION", 0)
+    api("PUT", f"/blocks/{alpha}", token=owner, data={"blocked": False})
+
+    for action in ("disable", "delete"):
+        peer = instance(owner, "direct-" + action)["aiclawId"]
+        contact(peer)
+        prior_room = direct(peer)
+        prior = payload(action + "-original")
+        saved = post(prior_room, prior, 201)
+        assert saved["deliveries"][0]["state"] == "OFFLINE"
+        path = f"/aiclaw/instances/{peer}"
+        if action == "disable":
+            api("PATCH", path, token=owner, data={"enabled": False})
+        else:
+            api("DELETE", path, 204, token=owner)
+        before = counts(prior_room)
+        for key, attempted in (("new", payload(action + "-new")), ("replay", prior)):
+            denied = post(prior_room, attempted, 404, root=B)
+            assert denied["error"]["code"] == "USER_NOT_FOUND" and denied["requestId"]
+            assert counts(prior_room) == before
+            evidence(kind="direct-rejected", action=action, key=key, counts=before.split("\t"))
+        history = api("GET", f"/rooms/{prior_room}/messages", token=owner)["messages"]
+        assert any(message["messageId"] == saved["message"]["messageId"] for message in history)
+
+    human_id, human = account("direct-human")
+    invite = api("POST", "/contact-requests", 201, token=owner, data={"targetUserId": human_id})["contactRequest"]
+    api("PUT", f"/contact-requests/{invite['requestId']}/decision", token=human, data={"decision": "accept"})
+    human_room = direct(human_id)
+    assert post(human_room, payload("human-direct"), 201)["deliveries"] == []
+    assert post(human_room, {**payload("human-mention"), "mentions": [human_id]}, 400)["error"]["code"] == "INVALID_ARGUMENT"
+
+    assert post(group, payload("group-without-mention"), 201)["deliveries"] == []
+    group_delivery = delivery(owner, group, alpha, "group-with-mention")
+    await_state(group_delivery, "NO_REPLY")
+    assert_count(alpha, group_delivery, 1, "NO_REPLY", 0)
+    evidence(kind="pass", case="DIRECT-and-group-trigger")
+
+
+
+def run(folder, direct_only):
     _, owner = account("owner")
     member_id, member = account("member")
     room = api("POST", "/rooms/groups", 201, token=owner, data={"name": "M3 isolation"})["roomId"]
@@ -597,6 +695,9 @@ def run(folder):
     try:
         wait_until(lambda: all(actor in PEERS and online(actor)["connected"] for actor in (alpha, beta, gamma)),
                    timeout=75)
+        direct_cases(owner, alpha, room)
+        if direct_only:
+            return
         t05(owner, room, alpha, beta, gamma)
         t06(owner, room, alpha, credentials[0])
         fixture = restart_case(owner, room, alpha, config, folder, fixture)
@@ -615,7 +716,7 @@ def run(folder):
     evidence(kind="pass", case="M3")
 
 
-async def main():
+async def main(direct_only):
     global LOOP
     LOOP = asyncio.get_running_loop()
     with ThreadingHTTPServer(("127.0.0.1", 30484), MockHttpProxy) as gateway:
@@ -624,11 +725,13 @@ async def main():
         try:
             with tempfile.TemporaryDirectory(prefix="v2-m3-fixture-") as folder:
                 async with serve(proxy, "127.0.0.1", 30485, max_size=3_000_000):
-                    await asyncio.to_thread(run, Path(folder))
+                    await asyncio.to_thread(run, Path(folder), direct_only)
         finally:
             gateway.shutdown()
             thread.join()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--direct-only", action="store_true")
+    asyncio.run(main(parser.parse_args().direct_only))

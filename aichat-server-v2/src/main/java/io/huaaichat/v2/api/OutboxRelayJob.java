@@ -226,7 +226,9 @@ class OutboxRelayJob implements SmartLifecycle {
                         outbox.parse(outbox.encode(fields("roomId", room, "memberEpoch", row.get("member_epoch").toString(),
                                 "message", view))), batches);
             }
-            if (tasks != null && data.path("mentions").size() > 0) tasks.triggers(eventId, data, batches);
+            if (tasks != null && (event.path("hasTasks").asBoolean() || data.path("mentions").size() > 0)) {
+                tasks.triggers(eventId, data, batches);
+            }
         } else if (tag.equals("aiclaw.config.updated")) {
             routes.deliverPlugin(eventId, event.path("aiclawId").asText(), null, tag,
                     fields("aiclawId", event.path("aiclawId").asText(), "configVersion", event.path("configVersion").asText()), batches);
