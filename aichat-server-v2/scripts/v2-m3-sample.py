@@ -36,11 +36,13 @@ CONTROL = {}
 LOOP = None
 PEERS = {}
 FRAMES = []
+EVIDENCE_LOCK = threading.Lock()
 
 
 def evidence(**event):
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
-    print(json.dumps({"utc": now, "batch": BATCH, **event}, ensure_ascii=False), flush=True)
+    with EVIDENCE_LOCK:
+        print(json.dumps({"utc": now, "batch": BATCH, **event}, ensure_ascii=False), flush=True)
 
 
 def request(method, path, expected=200, *, root=A, token=None, data=None, **kwargs):
@@ -477,11 +479,9 @@ def failover(owner, room, actor):
     wait_until(lambda: control(actor, "GET", "/metrics").get(current, {}).get("frameworkStartCount") == 1)
     before = PEERS[actor][1]
     TARGET, API_TARGET = 30482, A
-    killed = False
+    killer = subprocess.Popen(["docker", "kill", APP_B], stdout=subprocess.DEVNULL)
     try:
-        subprocess.run(["docker", "kill", APP_B], check=True, capture_output=True, timeout=90)
-        killed = True
-        wait_until(lambda: actor not in PEERS or PEERS[actor][1] != before)
+        wait_until(lambda: actor not in PEERS or PEERS[actor][1] != before, timeout=180)
         if not online(actor)["connected"]:
             control(actor, "POST", "/reconnect", data={})
         wait_until(lambda: actor in PEERS and PEERS[actor][1] != before, timeout=60)
@@ -489,15 +489,20 @@ def failover(owner, room, actor):
         control(actor, "POST", f"/deliveries/{current}/finish", data=result("after replica failure"))
         await_state(current, "COMPLETED")
         assert_count(actor, current, 1, "COMPLETED", 1)
+        assert killer.wait(timeout=180) == 0
+        evidence(kind="replica-killed", pod="b", replacement="a")
     finally:
-        if killed:
-            subprocess.run(["docker", "start", APP_B], check=True, capture_output=True, timeout=90)
-            def ready():
-                try:
-                    return requests.get(B + "/health/ready", timeout=3).ok
-                except requests.RequestException:
-                    return False
-            wait_until(ready, timeout=180)
+        try:
+            killer.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            killer.terminate()
+        subprocess.run(["docker", "start", APP_B], check=True, capture_output=True, timeout=240)
+        def ready():
+            try:
+                return requests.get(B + "/health/ready", timeout=3).ok
+            except requests.RequestException:
+                return False
+        wait_until(ready, timeout=180)
         TARGET, API_TARGET = 30483, B
     control(actor, "POST", "/reconnect", data={})
     wait_until(lambda: (route := redis("GET", f"aichat:v2:pconn:{actor}")) and json.loads(route)["podUid"] == "b")
