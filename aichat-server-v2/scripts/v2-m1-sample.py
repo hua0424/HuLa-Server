@@ -159,12 +159,19 @@ def until(probe, seconds=60):
     raise AssertionError("timed out waiting for fault-test gate")
 
 
-def ready(endpoint):
+def readiness_status(endpoint):
     try:
         with urllib.request.urlopen(endpoint + "/health/ready", timeout=2) as response:
-            return response.status == 200
-    except (OSError, urllib.error.URLError):
-        return False
+            return response.status
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code
+    except OSError:
+        return None
+
+
+def ready(endpoint):
+    return readiness_status(endpoint) == 200
 
 
 def verify_redis_route(sock, meta, pod):
@@ -536,8 +543,14 @@ if args.compose_project:
     fault_case(False, path_b, b1, b2)
     fault_case(True, path_b, b1, b2)
     sock, meta = connect(ticket(a2), args.ws_a)
-    compose("stop", "replica-a")
+    # Hold Redis writes briefly so readiness can be observed while the pod route is being withdrawn.
+    compose("exec", "-T", "redis", "redis-cli", "CLIENT", "PAUSE", "1800", "WRITE")
     try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            stopped = pool.submit(compose, "stop", "replica-a")
+            until(lambda: readiness_status(args.http_a) == 503, seconds=5)
+            log(podUid="a", method="GET", path="/health/ready", status=503, event="drain-started")
+            stopped.result(timeout=15)
         reconnect = json.loads(sock.recv())
         assert reconnect["type"] == "ws.reconnect" and reconnect["payload"]["reason"] == "SERVER_DRAINING"
         close = sock.recv_frame()
