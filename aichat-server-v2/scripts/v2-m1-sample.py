@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Create fresh M1 sample accounts and verify V2 HTTP and directed chat WS."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import datetime as dt
 import json
 import subprocess
@@ -61,18 +63,25 @@ def http(method, path, status=200, body=None, account=None, root=None, headers=N
     message = data.get("message") or {}
     log(direction="http", method=method, path=path.split("?")[0], status=response.code, requestId=request_id,
         podUid=meta.get("X-Aichat-Instance"), accountId=(account or data).get("account", {}).get("id"),
-        clientType=all_headers.get("X-Sample-Client-Type") or ("WINDOWS" if account else (body or {}).get("clientType")),
+        clientType=all_headers.get("X-Sample-Client-Type") or (account.get("sampleClientType", "WINDOWS") if account else (body or {}).get("clientType")),
         errorCode=data.get("error", {}).get("code"), roomId=room_id,
         clientMessageId=(body or {}).get("clientMessageId"), messageId=message.get("messageId"), seq=message.get("seq"))
-    assert response.code == status, (method, path, status, response.code, data.get("error"))
+    allowed = (status,) if isinstance(status, int) else status
+    assert response.code in allowed, (method, path, status, response.code, data.get("error"))
     assert meta["X-Request-Id"] == request_id
+    meta.sample_status = response.code
     return data, meta
 
 
-def make_account(label):
+def make_account(label, client_type="WINDOWS", origin=None):
     credentials = {"username": "m1-" + run + "-" + label, "password": secrets.token_urlsafe(24)}
-    registered, _ = http("POST", "/auth/register", 201, {**credentials, "displayName": "M1 " + label})
-    login, _ = http("POST", "/auth/login", body={**credentials, "clientType": "WINDOWS"})
+    data = {**credentials, "displayName": "M1 " + label}
+    headers = {} if origin is None else {"Origin": origin, "Sec-Fetch-Site": "same-site"}
+    if origin is not None:
+        data["clientType"] = client_type
+    registered, _ = http("POST", "/auth/register", 201, data, headers=headers)
+    login, _ = http("POST", "/auth/login", body={**credentials, "clientType": client_type}, headers=headers)
+    login["sampleClientType"] = client_type
     assert registered["account"]["id"] == login["account"]["id"]
     return credentials, login
 
@@ -277,8 +286,9 @@ def fault_case(after_ack, path, actor, peer):
 
 credentials = {}
 accounts = {}
-for label in ("a1", "a2", "b1", "b2"):
-    credentials[label], accounts[label] = make_account(label)
+for label, client_type, origin in (("a1", "WINDOWS", "https://tauri.localhost"),
+        ("a2", "ANDROID", "tauri://localhost"), ("b1", "WINDOWS", None), ("b2", "WINDOWS", None)):
+    credentials[label], accounts[label] = make_account(label, client_type, origin)
 if args.fixtures:
     import os
     fd = os.open(args.fixtures, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -290,7 +300,13 @@ log(sampleVersion=run, h5Origin=args.edge, replicas=["a", "b"])
 def friend(left, right):
     peer = right["account"]["id"]
     request = http("POST", "/contact-requests", 201, {"targetUserId": peer}, left)[0]["contactRequest"]
+    notice = http("GET", "/notifications", account=right)[0]["items"][0]
+    assert notice["subjectId"] == request["requestId"] and notice["status"] == "PENDING"
     http("PUT", "/contact-requests/" + request["requestId"] + "/decision", body={"decision": "accept"}, account=right)
+    accepted = http("GET", "/notifications", account=right)[0]["items"][0]
+    assert accepted["notificationId"] == notice["notificationId"] and accepted["status"] == "ACCEPTED"
+    seen = http("PUT", "/notifications/" + notice["notificationId"] + "/seen", body={}, account=right)[0]
+    assert seen["seenAt"] and int(seen["version"]) > int(accepted["version"])
     return http("POST", "/rooms/direct", 201, {"peerUserId": peer}, left)[0]
 
 
@@ -307,8 +323,8 @@ assert http("GET", "/contacts", account=a1)[0]["items"][0]["remark"] == "A1 priv
 assert http("GET", "/contacts", account=a2)[0]["items"][0]["remark"] is None
 
 ticket_a = ticket(a1)
-ws_a, meta_a = connect(ticket_a, args.ws_a)
-ws_b, meta_b = connect(ticket(a2), args.ws_b)
+ws_a, meta_a = connect(ticket_a, args.ws_a, origin="https://tauri.localhost")
+ws_b, meta_b = connect(ticket(a2), args.ws_b, origin="tauri://localhost")
 if args.compose_project:
     verify_redis_route(ws_a, meta_a, "a")
     verify_redis_route(ws_b, meta_b, "b")
@@ -319,7 +335,15 @@ expiry_ticket = ticket(a1)
 expiry_started = time.monotonic()
 payload = {"clientMessageId": str(uuid.uuid4()), "kind": "TEXT", "memberEpoch": room["memberEpoch"],
            "body": {"text": "M1 sequence 01"}}
-first = http("POST", path + "/messages", 201, payload, a1)[0]
+with ThreadPoolExecutor(max_workers=2) as pool:
+    results = list(pool.map(lambda root: http("POST", path + "/messages", (200, 201), payload, a1, root=root),
+                            (args.http_a, args.http_b)))
+first = results[0][0]
+assert first == results[1][0]
+# The dedicated 201 response is the transaction that also signalled the Outbox.
+assert sorted(meta.sample_status for _, meta in results) == [200, 201]
+first_replica = next(meta["X-Aichat-Instance"] for _, meta in results if meta.sample_status == 201)
+
 replay = http("POST", path + "/messages", body=payload, account=a1, root=args.http_b)[0]
 assert first == replay
 assert http("POST", path + "/messages", 409, {**payload, "body": {"text": "conflict"}},
@@ -349,6 +373,40 @@ for path_cross, intruder in [(path, b1), (path_b, a1)]:
     http("POST", path_cross + "/messages", 404, payload, intruder)
     http("PUT", path_cross + "/read-position", 404, {"memberEpoch": "1", "throughSeq": "1"}, intruder)
 
+def find_room(account, room_id):
+    return next((item for item in http("GET", "/rooms", account=account)[0]["items"]
+                 if item["roomId"] == room_id), None)
+
+
+assert find_room(a1, room["roomId"])["remark"] == "A1 private"
+assert find_room(a2, room["roomId"])["remark"] is None
+http("PATCH", path + "/preferences", body={"memberEpoch": "1", "pinned": True, "muted": True}, account=a1)
+assert find_room(a1, room["roomId"])["pinned"] and find_room(a1, room["roomId"])["muted"]
+assert not find_room(a2, room["roomId"])["pinned"]
+assert http("PUT", path + "/read-position", 409, {"memberEpoch": "2", "throughSeq": "1"}, a2)[0]["error"]["code"] == "MEMBER_EPOCH_STALE"
+assert http("POST", path + "/messages", 409, {**payload, "memberEpoch": "2"}, a1)[0]["error"]["code"] == "MEMBER_EPOCH_STALE"
+block_path = "/blocks/" + a2["account"]["id"]
+http("PUT", block_path, body={"blocked": True}, account=a1)
+assert http("GET", "/blocks", account=a1)[0]["items"] == [{"userId": a2["account"]["id"], "blocked": True}]
+assert find_room(a2, room["roomId"]) is None
+assert http("POST", path + "/messages", 403, payload, a2)[0]["error"]["code"] == "USER_BLOCKED"
+http("GET", path + "/messages", 404, account=a2)
+http("PUT", block_path, body={"blocked": False}, account=a1)
+http("DELETE", "/contacts/" + a2["account"]["id"], 204, account=a1)
+assert http("GET", "/contacts", account=a1)[0]["items"] == []
+assert http("GET", "/contacts", account=a2)[0]["items"] == []
+assert find_room(a1, room["roomId"])["remark"] is None
+
+h5_registration = {"username": "m1-" + run + "-h5", "password": secrets.token_urlsafe(24),
+                   "displayName": "H5 register", "clientType": "H5"}
+for blocked_origin in ({}, {"Origin": "null"}, {"Origin": "https://untrusted.invalid"},
+                       {"Origin": "tauri://localhost"}):
+    assert http("POST", "/auth/register", 403, h5_registration, root=args.edge,
+                headers=blocked_origin)[0]["error"]["code"] == "ORIGIN_FORBIDDEN"
+http("POST", "/auth/register", 201, h5_registration, root=args.edge, headers={"Origin": args.edge})
+http("POST", "/auth/register", 403, {key: value for key, value in h5_registration.items() if key != "clientType"},
+     root=args.edge, headers={"Origin": "https://untrusted.invalid", "Sec-Fetch-Site": "cross-site"})
+
 h5_body = {**credentials["b1"], "clientType": "H5"}
 for origin in ({}, {"Origin": "null"}, {"Origin": "https://untrusted.invalid"}):
     assert http("POST", "/auth/login", 403, h5_body, root=args.edge, headers=origin)[0]["error"]["code"] == "ORIGIN_FORBIDDEN"
@@ -373,6 +431,12 @@ assert http("GET", "/auth/session", root=args.edge, headers=cookie)[0]["account"
 h5_headers = {**cookie, **origin, "X-CSRF-Token": h5b["csrfToken"]}
 http("PATCH", "/me/profile", body={"displayName": "M1 b1 updated"}, root=args.edge, headers=h5_headers)
 h5_ticket = http("POST", "/realtime/tickets", body={"channel": "chat"}, root=args.http_a, headers=h5_headers)[0]["ticket"]
+for unauthorized_origin in (None, "null", "https://untrusted.invalid"):
+    bad_ticket = http("POST", "/realtime/tickets", body={"channel": "chat"}, root=args.http_a,
+                      headers=h5_headers)[0]["ticket"]
+    connect(bad_ticket, args.ws_b, expected=False, origin=unauthorized_origin)
+http("GET", "/auth/session", 401, headers={"Cookie": "aichat_v2_session=" + a1["accessToken"]})
+http("GET", "/auth/session", 401, headers={"Authorization": "Bearer " + cookie["Cookie"].split("=", 1)[1]})
 h5_sock, h5_ws_meta = connect(h5_ticket, args.ws_b, origin=args.edge)
 http("POST", "/auth/logout", 204, root=args.http_a, headers=h5_headers)
 revoked = json.loads(h5_sock.recv())
@@ -383,6 +447,15 @@ log(direction="ws.in", frameType="ws.reconnect", actorId=h5_ws_meta["actorId"], 
     connectionEpoch=h5_ws_meta["connectionEpoch"], closeCode=1008, **revoked["payload"])
 h5_sock.close()
 http("GET", "/auth/session", 401, root=args.edge, headers=cookie)
+
+bad_sock, bad_meta = connect(ticket(a1), args.ws_a, origin="https://tauri.localhost")
+bad_sock.send("not json")
+bad_frame = json.loads(bad_sock.recv())
+assert bad_frame["type"] == "ws.error" and bad_frame["payload"]["code"] == "INVALID_ARGUMENT"
+assert struct.unpack("!H", bad_sock.recv_frame().data[:2])[0] == 1008
+bad_sock.close()
+log(frameType="ws.error", errorCode="INVALID_ARGUMENT", closeCode=1008,
+    connectionEpoch=bad_meta["connectionEpoch"], actorId=bad_meta["actorId"])
 
 original_password = credentials["b2"]["password"]
 temporary_password = secrets.token_urlsafe(24)
@@ -396,12 +469,70 @@ if remaining > 0:
     time.sleep(remaining)
 connect(expiry_ticket, args.ws_a, expected=False)
 if args.compose_project:
-    event = until(lambda: committed_event("replica-a", first["message"]["messageId"]))
+    event = until(lambda: committed_event("replica-" + first_replica, first["message"]["messageId"]))
     first_row = outbox_row(first["message"], payload["clientMessageId"], event)
     assert first_row == [event, "PUBLISHED", "1", "86400", "1", "1", "1"]
     log(outboxEventId=event, messageId=first["message"]["messageId"], sqlReceipt=first_row)
     # Dedicated B room keeps A's pagination window at exactly 55.
     b2 = http("POST", "/auth/login", body={**credentials["b2"], "clientType": "WINDOWS"})[0]
+    _, racer = make_account("race-sender")
+    _, peer_a = make_account("race-peer-a")
+    _, peer_b = make_account("race-peer-b")
+    race_rooms = [friend(racer, peer_a)["roomId"], friend(racer, peer_b)["roomId"]]
+    race_key = str(uuid.uuid4())
+    race_payload = {**payload, "clientMessageId": race_key, "body": {"text": "Cross-room key race"}}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        race = list(pool.map(lambda target: http("POST", "/rooms/" + target[0] + "/messages",
+                                                 (201, 409), race_payload, racer, root=target[1]),
+                             zip(race_rooms, (args.http_a, args.http_b))))
+    assert sorted(meta.sample_status for _, meta in race) == [201, 409]
+    assert next(result["error"]["code"] for result, meta in race if meta.sample_status == 409) == "SEND_KEY_CONFLICT"
+    winning = next(result["message"] for result, meta in race if meta.sample_status == 201)
+    winning_replica = next(meta["X-Aichat-Instance"] for _, meta in race if meta.sample_status == 201)
+    event = until(lambda: committed_event("replica-" + winning_replica, winning["messageId"]))
+    row = until(lambda: outbox_row(winning, race_key, event))
+    assert row[3:] == ["86400", "1", "1", "1"]
+    assert sum(len(http("GET", "/rooms/" + room_id + "/messages", account=racer)[0]["messages"])
+               for room_id in race_rooms) == 1
+    log(scenario="cross_room_send_race", outboxEventId=event, messageId=winning["messageId"], sqlReceipt=row)
+    for root in (args.http_a, args.edge):
+        fake_ip = "198.51.100.73"
+        http("POST", "/auth/login", body={**credentials["b1"], "clientType": "WINDOWS"}, root=root,
+             headers={"X-Forwarded-For": fake_ip, "X-Aichat-Client-IP": fake_ip, "X-Aichat-Proxy-Secret": "forged"})
+        forged_key = "aichat:v2:rl:login:" + hashlib.sha256(fake_ip.encode()).hexdigest()
+        assert compose("exec", "-T", "redis", "redis-cli", "EXISTS", forged_key).strip() == "0"
+    for internal, body in (("deliver-batch", {"items": []}), ("kick", {"actorId": a1["account"]["id"]})):
+        for authorization in ({}, {"X-Aichat-Internal": "forged"}):
+            request = urllib.request.Request(args.http_a + "/internal/v2/ws/" + internal, json.dumps(body).encode(),
+                                             {"Content-Type": "application/json", **authorization})
+            try:
+                urllib.request.urlopen(request, timeout=10)
+                raise AssertionError("unauthenticated internal request accepted")
+            except urllib.error.HTTPError as rejected:
+                with rejected:
+                    assert rejected.code == 403 and json.load(rejected)["error"]["code"] == "INTERNAL_FORBIDDEN"
+            log(path="/internal/v2/ws/" + internal, status=403, errorCode="INTERNAL_FORBIDDEN",
+                credentialPresent=bool(authorization))
+
+    outage_sock, outage_meta = connect(ticket(b1), args.ws_a)
+    compose("stop", "redis")
+    try:
+        down_payload = {**payload, "clientMessageId": str(uuid.uuid4()), "body": {"text": "M1 Redis outage"}}
+        down = http("POST", path_b + "/messages", 201, down_payload, b1)[0]["message"]
+        assert down["messageId"] in {message["messageId"] for message in
+                                     http("GET", path_b + "/messages", account=b2)[0]["messages"]}
+        assert http("POST", "/realtime/tickets", 503, {"channel": "chat"}, b1)[0]["error"]["code"] == "ROUTE_UNCERTAIN"
+        outage_sock.send(json.dumps({"v": 2, "type": "ws.ping", "payload": {}}))
+        fault = json.loads(outage_sock.recv())
+        assert fault["type"] == "ws.error" and fault["payload"]["code"] == "ROUTE_UNCERTAIN"
+        assert struct.unpack("!H", outage_sock.recv_frame().data[:2])[0] == 1011
+        log(frameType="ws.error", errorCode="ROUTE_UNCERTAIN", closeCode=1011, podUid="a",
+            connectionEpoch=outage_meta["connectionEpoch"], actorId=outage_meta["actorId"])
+    finally:
+        outage_sock.close()
+        start_service("redis")
+    until(lambda: compose("exec", "-T", "redis", "redis-cli", "PING").strip() == "PONG")
+    until(lambda: compose("exec", "-T", "redis", "redis-cli", "EXISTS", "aichat:v2:pod:a").strip() == "1")
     fault_case(False, path_b, b1, b2)
     fault_case(True, path_b, b1, b2)
     sock, meta = connect(ticket(a2), args.ws_a)
@@ -413,6 +544,9 @@ if args.compose_project:
         assert close.opcode == websocket.ABNF.OPCODE_CLOSE and struct.unpack("!H", close.data[:2])[0] == 1001
         log(direction="ws.in", frameType="ws.reconnect", actorId=meta["actorId"], podUid="a",
             connectionEpoch=meta["connectionEpoch"], closeCode=1001, **reconnect["payload"])
+        assert compose("exec", "-T", "redis", "redis-cli", "EXISTS", "aichat:v2:pod:a").strip() == "0"
+        assert not ready(args.http_a)
+        log(podUid="a", readiness=False, podRouteExists=False, event="shutdown")
         replacement = http("POST", "/realtime/tickets", body={"channel": "chat"}, account=a2, root=args.http_b)[0]
         sock_b, replacement_meta = connect(replacement["ticket"], args.ws_b)
         assert replacement_meta["connectionEpoch"] != meta["connectionEpoch"]

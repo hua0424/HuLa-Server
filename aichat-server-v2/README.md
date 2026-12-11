@@ -4,7 +4,7 @@
 
 ## 本地启动
 
-在本目录运行。复制示例后填写独立的开发密码和内部 RPC 密钥。
+在本目录运行。复制示例后填写独立的开发密码、内部 RPC 密钥和边缘代理密钥。
 
 ```sh
 (umask 077 && cp env/aichat-v2.env.example .env)
@@ -47,7 +47,9 @@ MinIO 冒烟复用同一个存储适配器。将 `AICHAT_STORAGE_ENDPOINT` 指�
 
 ## M1 真人私聊与双副本验证
 
-联调环境给每个副本设置唯一的 `AICHAT_INSTANCE_ID` 和仅集群内可达的 `AICHAT_INTERNAL_ENDPOINT`。两副本使用同一个 `AICHAT_INTERNAL_SECRET`、MySQL、`SPRING_DATA_REDIS_HOST`、`AICHAT_MQ_NAMESERVER`、`AICHAT_MQ_TOPIC` 和 `AICHAT_MQ_GROUP`。联调先在 Broker 建 topic；边缘代理仅开放 `/api/v2`、`/health` 和 WS 路由。`AICHAT_H5_ORIGINS` 是实际浏览器入口的逗号分隔白名单。H5 Cookie 默认启用 Secure，只有本地 HTTP 样本环境使用 `V2_H5_COOKIE_SECURE=false`。
+联调环境给每个副本设置唯一的 `AICHAT_INSTANCE_ID` 和仅集群内可达的 `AICHAT_INTERNAL_ENDPOINT`。两副本使用同一个 `AICHAT_INTERNAL_SECRET`、MySQL、`SPRING_DATA_REDIS_HOST`、`AICHAT_MQ_NAMESERVER`、`AICHAT_MQ_TOPIC` 和 `AICHAT_MQ_GROUP`。联调先在 Broker 建 topic；边缘代理仅开放 `/api/v2`、`/health` 和 WS 路由。可信边缘代理与应用使用独立的 `AICHAT_PROXY_SECRET`，Compose 从 `V2_PROXY_SECRET` 注入。Nginx 用其 TCP 对端地址覆盖 `X-Aichat-Client-IP`，并重新设置 `X-Aichat-Proxy-Secret`。应用仅在验证代理密钥后使用该地址限速，其余请求使用应用收到的 TCP 对端地址。生产为 Nginx 和应用注入同一代理密钥，并为内部 WS RPC 使用另一个密钥。
+
+`AICHAT_H5_ORIGINS` 是实际浏览器入口的逗号分隔白名单。H5 Cookie 默认启用 Secure，只有本地 HTTP 样本环境使用 `V2_H5_COOKIE_SECURE=false`。
 
 本机样本脚本依赖 Python 3 和 `websocket-client==1.8.0`。脚本每次生成两组独立的账号和房间。A 组预置顺序固定的 55 条文本，B 组验证切号隔离。`--fixtures` 可将本次账号和随机密码保存在权限为 0600 的新文件中，文件应位于仓库之外。
 
@@ -55,7 +57,7 @@ MinIO 冒烟复用同一个存储适配器。将 `AICHAT_STORAGE_ENDPOINT` 指�
 scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 ```
 
-使用空白 Compose 项目和独立端口时，通过脚本的 `--edge`、`--http-a`、`--http-b`、`--ws-a` 和 `--ws-b` 指定入口。故障验收可附加 `--compose-project v2-537-verify --compose-env /临时目录/v2-verify.env`。该模式仅用于一次性环境。它会停止并恢复 Broker、终止并恢复副本，并短暂安装 MySQL trigger 以保留故障时的领取状态。服务端日志和脚本标准输出记录关联标识。凭据单独保存在样本文件中。
+使用空白 Compose 项目和独立端口时，通过脚本的 `--edge`、`--http-a`、`--http-b`、`--ws-a` 和 `--ws-b` 指定入口。故障验收可附加 `--compose-project v2-537-verify --compose-env /临时目录/v2-verify.env`。该模式仅用于一次性环境。它会停止并恢复 Redis 和 Broker、终止并恢复副本，并短暂安装 MySQL trigger 以保留故障时的领取状态。服务端日志和脚本标准输出记录关联标识。凭据单独保存在样本文件中。
 
 ## H5 同源模板
 
