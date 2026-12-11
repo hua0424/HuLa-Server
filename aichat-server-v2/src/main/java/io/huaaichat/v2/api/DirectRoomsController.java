@@ -123,6 +123,35 @@ class DirectRoomsController {
         return fields("items", items, "nextCursor", next);
     }
 
+    @PatchMapping("/{room}/preferences")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Map<String, Object> preferences(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
+        var session = sessions.require(request);
+        String actor = session.userId();
+        Access access = access(identifier(room), actor, false);
+        requireEpoch(input, access);
+        Boolean pinned = preference(input, "pinned");
+        Boolean muted = preference(input, "muted");
+        if (pinned == null && muted == null) throw problem(400, "INVALID_ARGUMENT");
+        int updated = db.update("""
+                UPDATE room_member SET pinned=COALESCE(?,pinned),muted=COALESCE(?,muted),updated_at=UTC_TIMESTAMP(3)
+                WHERE room_id=? AND user_id=? AND active=1 AND member_epoch=?
+                """, pinned, muted, room, actor, access.epoch);
+        if (updated == 0) throw problem(409, "MEMBER_EPOCH_STALE");
+        var values = db.queryForMap("SELECT pinned,muted FROM room_member WHERE room_id=? AND user_id=?", room, actor);
+        outbox.append("rooms.changed", room, fields("actorId", actor, "sessionId", session.id(),
+                "frame", fields("roomId", room, "reason", "SELF_PREFERENCES_CHANGED", "membershipVersion", access.version)));
+        return fields("roomId", room, "memberEpoch", access.epoch.toString(),
+                "pinned", bool(values.get("pinned")), "muted", bool(values.get("muted")));
+    }
+
+    private static Boolean preference(JsonNode input, String field) {
+        var value = input.path(field);
+        if (value.isMissingNode()) return null;
+        if (!value.isBoolean()) throw problem(400, "INVALID_ARGUMENT");
+        return value.booleanValue();
+    }
+
     @GetMapping("/{room}/messages")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Map<String, ?> messages(@PathVariable String room, @RequestParam(required = false) String beforeSeq,
@@ -142,7 +171,8 @@ class DirectRoomsController {
     @PutMapping("/{room}/read-position")
     @Transactional(isolation = Isolation.READ_COMMITTED)
     Map<String, ?> read(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
-        String actor = sessions.require(request).userId();
+        var session = sessions.require(request);
+        String actor = session.userId();
         Access access = access(identifier(room), actor, true);
         requireEpoch(input, access);
         BigInteger read = sequence(text(input, "throughSeq", 20, true)).min(access.last)
@@ -150,7 +180,7 @@ class DirectRoomsController {
         if (read.compareTo(access.read) > 0) {
             db.update("UPDATE room_member SET read_seq=?,updated_at=UTC_TIMESTAMP(3) WHERE room_id=? AND user_id=?",
                     read, room, actor);
-            outbox.append("chat.read.updated", room, fields("actorId", actor, "sessionId", sessions.require(request).id(),
+            outbox.append("chat.read.updated", room, fields("actorId", actor, "sessionId", session.id(),
                     "frame", fields("roomId", room, "memberEpoch", access.epoch.toString(), "readSeq", read.toString())));
         }
         return fields("roomId", room, "readSeq", read.toString());

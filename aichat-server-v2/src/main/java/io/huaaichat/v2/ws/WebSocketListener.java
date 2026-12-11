@@ -177,11 +177,7 @@ public class WebSocketListener implements SmartLifecycle {
                         fail(context);
                         return;
                     }
-                    authenticated = true;
-                    routes.write(context.channel(), "ws.ready", Map.of("actorId", connection.actor(),
-                            "actorType", "HUMAN", "connectionEpoch", connection.epoch(), "serverTime",
-                            new java.time.format.DateTimeFormatterBuilder().appendInstant(3).toFormatter().format(Instant.now()),
-                            "heartbeatIntervalMs", 25000));
+                    ready(context);
                 } else if (type.equals("ws.ping") && routes.heartbeat(connection)) {
                     routes.write(context.channel(), "ws.pong", Map.of());
                 }
@@ -190,18 +186,31 @@ public class WebSocketListener implements SmartLifecycle {
             }
         }
 
+        private synchronized void ready(ChannelHandlerContext context) {
+            if (failed) return;
+            authenticated = true;
+            routes.write(context.channel(), "ws.ready", Map.of("actorId", connection.actor(),
+                            "actorType", "HUMAN", "connectionEpoch", connection.epoch(), "serverTime",
+                            new java.time.format.DateTimeFormatterBuilder().appendInstant(3).toFormatter().format(Instant.now()),
+                    "heartbeatIntervalMs", 25000));
+        }
+
         @Override
         public void userEventTriggered(ChannelHandlerContext context, Object event) {
             if (event instanceof WebSocketServerProtocolHandler.HandshakeComplete) {
                 deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 context.channel().eventLoop().schedule(() -> {
-                    if (!authenticated && context.channel().isActive()) fail(context);
+                    timeout(context);
                 }, 5, TimeUnit.SECONDS);
             } else if (event instanceof IdleStateEvent) {
                 context.close();
             } else {
                 context.fireUserEventTriggered(event);
             }
+        }
+
+        private synchronized void timeout(ChannelHandlerContext context) {
+            if (!authenticated && context.channel().isActive()) fail(context);
         }
 
         private synchronized void fail(ChannelHandlerContext context) {

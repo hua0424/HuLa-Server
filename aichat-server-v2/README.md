@@ -1,10 +1,10 @@
-# Aichat V2 后端基座
+# Aichat V2 服务端
 
-对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536)。设计来源为伞仓 `master` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/plugin` 共用每个副本的 Netty 监听器。
+对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536)和 [huaaichat/aichatoverview#537](https://github.com/huaaichat/aichatoverview/issues/537)。设计来源为伞仓 `master` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/plugin` 共用每个副本的 Netty 监听器。
 
 ## 本地启动
 
-在本目录运行。复制示例后填写四项独立的开发密码。
+在本目录运行。复制示例后填写独立的开发密码和内部 RPC 密钥。
 
 ```sh
 (umask 077 && cp env/aichat-v2.env.example .env)
@@ -12,13 +12,13 @@ scripts/v2-up.sh --build
 scripts/v2-split-verify.sh
 ```
 
-Compose 使用独立的 `aichat-v2-dev` 项目、桥接网络与命名卷。MySQL 5.7.41 以 `linux/amd64` 运行。Redis 与 RocketMQ 4.9.4 供后续业务接入。开发 broker 的数据目录在容器内，删除容器时清除。MySQL 和 MinIO 管理凭据只用于对应依赖容器或初始化容器。应用使用本库账号和私有对象桶的前缀级读写账号。
+Compose 使用独立的 `aichat-v2-dev` 项目、桥接网络与命名卷。MySQL 5.7.41 以 `linux/amd64` 运行。Redis 保存一次性票据、各连接与副本路由，RocketMQ 4.9.4 转发已提交消息。一次性 mq-init 在副本启动前创建开发 topic。开发 broker 的数据目录在容器内，删除容器时清除。MySQL 和 MinIO 管理凭据只用于对应依赖容器或初始化容器。应用使用本库账号和私有对象桶的前缀级读写账号。
 
 | 用途 | 宿主机默认绑定 | 容器端口 |
 | --- | --- | --- |
 | Nginx 分流入口 | `127.0.0.1:28086` | 8088 |
 | 副本 A、B HTTP 直连 | `127.0.0.1:28180`、`127.0.0.1:28181` | 8080 |
-| 两个 WS 路由 | 经 Nginx 入口 | 同一个 8081 |
+| 副本 A、B WS 直连 | `127.0.0.1:29182`、`127.0.0.1:29183` | 8081 |
 | MinIO 冒烟 | `127.0.0.1:29000` | 9000 |
 
 开发端口由 `env/aichat-v2.env.example` 中的 `V2_*` 参数覆盖。跑指定镜像时设置 `V2_IMAGE` 并执行 `scripts/v2-up.sh --no-build`。停止时运行 `scripts/v2-down.sh`，下次启动沿用卷。复测空库可以用新 Compose 项目名和一组空闲绑定端口。
@@ -27,7 +27,7 @@ Compose 使用独立的 `aichat-v2-dev` 项目、桥接网络与命名卷。MySQ
 
 ## 后端验收
 
-`GET /health/live` 与 `GET /health/ready` 返回 HTTP 200 和 `{"status":"UP"}`。探针未通过时返回 503 和 `{"status":"DOWN"}`。就绪检查覆盖应用状态、Netty 监听与 MySQL 连通。API 前缀的路由检查用未注册路径验证 404、错误结构及请求 ID。两个 WS 路径的验收以 101 及正确的握手响应头为准。业务会话、WS ticket 及帧认证归后续任务。
+`GET /health/live` 与 `GET /health/ready` 返回 HTTP 200 和 `{"status":"UP"}`。探针未通过时返回 503 和 `{"status":"DOWN"}`。就绪检查覆盖应用状态、Netty 监听与 MySQL 连通。API 前缀的路由检查用未注册路径验证 404、错误结构及请求 ID。路径冒烟覆盖两个 WS 路由的 HTTP 101。在 M1 私聊路径中，`/ws/chat` 升级后须发送 `ws.auth`，服务端核销 REST 签发的单次票据。
 
 在空库启动两个副本后，Flyway 通过数据库锁串行执行同一迁移。以下查询验收表数与记录。
 
@@ -44,6 +44,18 @@ SQL
 MinIO 冒烟复用同一个存储适配器。将 `AICHAT_STORAGE_ENDPOINT` 指向本机 MinIO 冒烟端口，通过环境注入该桶的应用访问密钥及桶名，然后运行 `mvn -B -ntp -Dtest=ObjectStorageTest test`。测试在两个前缀下以同一对象 ID 分别上传并读取不同内容，再清理对象。运行 `scripts/v2-minio-policy-check.sh` 验证应用账号无法写入前缀外路径，并验证匿名请求无法读取私有对象。
 
 实测记录见 [后端 Compose 验收](evidence/compose-verification.md)。aihost 采用[单次迁移操作](evidence/flyway-aihost.md)，应用副本启动时关闭 Flyway。
+
+## M1 真人私聊与双副本验证
+
+联调环境给每个副本设置唯一的 `AICHAT_INSTANCE_ID` 和仅集群内可达的 `AICHAT_INTERNAL_ENDPOINT`。两副本使用同一个 `AICHAT_INTERNAL_SECRET`、MySQL、`SPRING_DATA_REDIS_HOST`、`AICHAT_MQ_NAMESERVER`、`AICHAT_MQ_TOPIC` 和 `AICHAT_MQ_GROUP`。联调先在 Broker 建 topic；边缘代理仅开放 `/api/v2`、`/health` 和 WS 路由。`AICHAT_H5_ORIGINS` 是实际浏览器入口的逗号分隔白名单。H5 Cookie 默认启用 Secure，只有本地 HTTP 样本环境使用 `V2_H5_COOKIE_SECURE=false`。
+
+本机样本脚本依赖 Python 3 和 `websocket-client==1.8.0`。脚本每次生成两组独立的账号和房间。A 组预置顺序固定的 55 条文本，B 组验证切号隔离。`--fixtures` 可将本次账号和随机密码保存在权限为 0600 的新文件中，文件应位于仓库之外。
+
+```sh
+scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
+```
+
+使用空白 Compose 项目和独立端口时，通过脚本的 `--edge`、`--http-a`、`--http-b`、`--ws-a` 和 `--ws-b` 指定入口。故障验收可附加 `--compose-project v2-537-verify --compose-env /临时目录/v2-verify.env`。该模式仅用于一次性环境。它会暂停 Broker、终止副本、短暂安装用于拦截发布回写的 MySQL trigger，并恢复副本。服务端日志和脚本标准输出记录关联标识。凭据单独保存在样本文件中。
 
 ## H5 同源模板
 

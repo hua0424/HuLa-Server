@@ -38,7 +38,11 @@ class Outbox {
                   (event_id,topic,tag,sharding_key,payload_json,deliver_until,next_retry_at,created_at)
                 VALUES (?,?,?,?,?,UTC_TIMESTAMP(3)+INTERVAL 30 MINUTE,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 """, eventId, topic, tag, scope, encode(data));
-        events.publishEvent(new Committed());
+        JsonNode envelope = json.valueToTree(data);
+        JsonNode message = envelope.path("message");
+        events.publishEvent(new Committed(eventId, tag, scope, envelope.path("requestId").textValue(),
+                message.path("clientMessageId").textValue(), message.path("messageId").textValue(),
+                message.path("seq").textValue()));
     }
 
     String encode(Object value) {
@@ -57,5 +61,6 @@ class Outbox {
         }
     }
 
-    record Committed() {}
+    record Committed(String id, String tag, String scope, String requestId, String clientMessageId, String messageId,
+                     String seq) {}
 }

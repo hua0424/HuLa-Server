@@ -179,6 +179,43 @@ class ContactsController {
                 "version", row.get("version").toString());
     }
 
+    @GetMapping("/blocks")
+    Map<String, Object> blocks(HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        var blocked = db.queryForList("SELECT blocked_id FROM user_block WHERE blocker_id=? ORDER BY blocked_id",
+                String.class, actor);
+        return fields("items", blocked.stream().map(peer -> fields("userId", peer, "blocked", true)).toList());
+    }
+
+    @PutMapping("/blocks/{peer}")
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    Map<String, Object> block(@PathVariable String peer, @RequestBody JsonNode input, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        Pair pair = Pair.of(actor, identifier(peer));
+        if (!input.path("blocked").isBoolean()) throw problem(400, "INVALID_ARGUMENT");
+        boolean blocked = input.path("blocked").booleanValue();
+        // Use the same room row as sends before changing visibility.
+        var rooms = db.queryForList("SELECT id,membership_version FROM room WHERE direct_pair_key=? FOR UPDATE", pair.key());
+        lockPair(pair);
+        if (blocked) {
+            db.update("""
+                    INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,UTC_TIMESTAMP(3))
+                    ON DUPLICATE KEY UPDATE blocker_id=blocker_id
+                    """, actor, peer);
+        } else {
+            db.update("DELETE FROM user_block WHERE blocker_id=? AND blocked_id=?", actor, peer);
+        }
+        for (var room : rooms) {
+            String roomId = room.get("id").toString();
+            for (String target : java.util.List.of(actor, peer)) {
+                outbox.append("rooms.changed", roomId, fields("actorId", target,
+                        "frame", fields("roomId", roomId, "reason", blocked ? "USER_BLOCKED" : "USER_UNBLOCKED",
+                                "membershipVersion", room.get("membership_version").toString())));
+            }
+        }
+        return fields("userId", peer, "blocked", blocked);
+    }
+
     private void lockPair(Pair pair) {
         var ids = db.queryForList("""
                 SELECT id FROM account WHERE id IN (?,?) AND account_type='HUMAN' AND status='ACTIVE'

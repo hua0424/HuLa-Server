@@ -62,6 +62,7 @@ class OutboxRelayJob implements SmartLifecycle {
         consumer = new DefaultMQPushConsumer(group);
         consumer.setNamesrvAddr(nameserver);
         consumer.setVipChannelEnabled(false);
+        consumer.setPollNameServerInterval(5000);
         consumer.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
         consumer.subscribe(topic, "*");
         consumer.registerMessageListener((MessageListenerConcurrently) (messages, context) -> {
@@ -116,6 +117,9 @@ class OutboxRelayJob implements SmartLifecycle {
 
     @TransactionalEventListener
     synchronized void wake(Outbox.Committed event) {
+        LOG.info("outbox.committed podUid={} eventId={} tag={} scope={} requestId={} clientMessageId={} messageId={} seq={}",
+                pod, event.id(), event.tag(), event.scope(), event.requestId(), event.clientMessageId(), event.messageId(),
+                event.seq());
         if (signal.availablePermits() == 0) signal.release();
     }
 
@@ -143,7 +147,7 @@ class OutboxRelayJob implements SmartLifecycle {
         }
     }
 
-    private boolean relay() throws InterruptedException {
+    boolean relay() throws InterruptedException {
         int expired = db.update("""
                 UPDATE outbox_event SET status='DEAD',payload_json=NULL,claim_token=NULL,lease_until=NULL,
                    finished_at=UTC_TIMESTAMP(3),error_code='DELIVERY_EXPIRED'

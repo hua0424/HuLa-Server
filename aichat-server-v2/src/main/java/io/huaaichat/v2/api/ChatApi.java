@@ -90,6 +90,17 @@ final class ChatApi {
 
 @RestControllerAdvice
 class ChatErrors {
+    @ExceptionHandler({
+            org.springframework.http.converter.HttpMessageNotReadableException.class,
+            org.springframework.web.bind.ServletRequestBindingException.class,
+            org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class,
+            org.springframework.web.multipart.MaxUploadSizeExceededException.class,
+            org.springframework.web.multipart.support.MissingServletRequestPartException.class
+    })
+    ResponseEntity<ApiErrorController.ErrorBody> invalid(HttpServletRequest request) {
+        return chatError(ChatApi.problem(400, "INVALID_ARGUMENT"), request);
+    }
+
     @ExceptionHandler(ChatApi.Problem.class)
     ResponseEntity<ApiErrorController.ErrorBody> chatError(ChatApi.Problem failure, HttpServletRequest request) {
         return ResponseEntity.status(failure.status).body(new ApiErrorController.ErrorBody(

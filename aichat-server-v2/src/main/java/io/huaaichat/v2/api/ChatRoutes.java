@@ -223,6 +223,11 @@ public class ChatRoutes {
                 return "BACKPRESSURE_CLOSED";
             }
             channel.writeAndFlush(new TextWebSocketFrame(outbox.encode(frame))).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
+            JsonNode payload = frame.path("payload");
+            LOG.info("ws.out podUid={} frameType={} actorId={} clientType={} connectionEpoch={} roomId={} messageId={} seq={}",
+                    pod, frame.path("type").asText(), conn.actor(), conn.clientType(), conn.epoch(),
+                    payload.path("roomId").textValue(), payload.path("message").path("messageId").textValue(),
+                    payload.path("message").path("seq").textValue());
             return "DELIVERED";
         });
         outcome.awaitUninterruptibly();
