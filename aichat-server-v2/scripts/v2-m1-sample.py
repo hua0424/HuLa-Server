@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import ipaddress
 import datetime as dt
 import json
 import subprocess
@@ -30,8 +31,17 @@ parser.add_argument("--compose-env", help="Compose environment file for the disp
 args = parser.parse_args()
 if bool(args.compose_project) != bool(args.compose_env):
     parser.error("specify both --compose-project and --compose-env")
-if args.compose_project and not args.compose_project.startswith("v2-537-"):
-    parser.error("fault injection requires a disposable project named v2-537-*")
+if args.compose_project:
+    if not args.compose_project.startswith("v2-537-"):
+        parser.error("fault injection requires a disposable project named v2-537-*")
+    for target in (args.edge, args.http_a, args.http_b, args.ws_a, args.ws_b):
+        endpoint = urllib.parse.urlsplit(target)
+        try:
+            loopback = ipaddress.ip_address(endpoint.hostname or "").is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback or endpoint.port is None:
+            parser.error("fault injection requires literal loopback endpoints with local published ports")
 run = secrets.token_hex(5)
 
 
@@ -64,7 +74,7 @@ def http(method, path, status=200, body=None, account=None, root=None, headers=N
     log(direction="http", method=method, path=path.split("?")[0], status=response.code, requestId=request_id,
         podUid=meta.get("X-Aichat-Instance"), accountId=(account or data).get("account", {}).get("id"),
         clientType=all_headers.get("X-Sample-Client-Type") or (account.get("sampleClientType", "WINDOWS") if account else (body or {}).get("clientType")),
-        errorCode=data.get("error", {}).get("code"), roomId=room_id,
+        errorCode=data.get("error", {}).get("code"), roomId=room_id, origin=all_headers.get("Origin"),
         clientMessageId=(body or {}).get("clientMessageId"), messageId=message.get("messageId"), seq=message.get("seq"))
     allowed = (status,) if isinstance(status, int) else status
     assert response.code in allowed, (method, path, status, response.code, data.get("error"))
@@ -86,7 +96,7 @@ def make_account(label, client_type="WINDOWS", origin=None):
     return credentials, login
 
 
-def connect(ticket, endpoint, expected=True, origin=None, first="ws.auth"):
+def connect(ticket, endpoint, expected=True, origin=None, first="ws.auth", client_type="WINDOWS"):
     sock = websocket.create_connection(endpoint, timeout=10, suppress_origin=origin is None, origin=origin)
     if first is not None:
         sock.send(json.dumps({"v": 2, "type": first, "payload": {"ticket": ticket}}))
@@ -94,15 +104,16 @@ def connect(ticket, endpoint, expected=True, origin=None, first="ws.auth"):
     event = frame["payload"]
     if expected:
         assert frame["type"] == "ws.ready" and event["actorType"] == "HUMAN"
+        event["sampleClientType"] = client_type
         log(direction="ws.in", frameType="ws.ready", podUid="a" if endpoint == args.ws_a else "b",
-            actorId=event["actorId"], connectionEpoch=event["connectionEpoch"])
+            actorId=event["actorId"], connectionEpoch=event["connectionEpoch"], clientType=client_type, origin=origin)
         return sock, event
     assert frame["type"] == "ws.error" and event["code"] == "WS_AUTH_FAILED" and event["fatal"]
     close = sock.recv_frame()
     assert close.opcode == websocket.ABNF.OPCODE_CLOSE
     assert struct.unpack("!H", close.data[:2])[0] == 1008
     log(direction="ws.in", frameType="ws.error", errorCode=event["code"], closeCode=1008, fatal=event["fatal"],
-        podUid="a" if endpoint == args.ws_a else "b")
+        podUid="a" if endpoint == args.ws_a else "b", origin=origin, clientType=client_type)
     sock.close()
 
 
@@ -127,7 +138,7 @@ def chat_message(sock, meta, received, allow_client_id, pod):
             continue
         payload = frame["payload"]
         message = payload["message"]
-        log(direction="ws.in", frameType="chat.message", podUid=pod, clientType="WINDOWS", actorId=meta["actorId"],
+        log(direction="ws.in", frameType="chat.message", podUid=pod, clientType=meta["sampleClientType"], actorId=meta["actorId"],
             connectionEpoch=meta["connectionEpoch"], roomId=payload["roomId"],
             messageId=message["messageId"], seq=message["seq"], clientMessageId=message.get("clientMessageId"))
         if message["messageId"] == received["messageId"]:
@@ -341,7 +352,7 @@ assert http("GET", "/contacts", account=a2)[0]["items"][0]["remark"] is None
 
 ticket_a = ticket(a1)
 ws_a, meta_a = connect(ticket_a, args.ws_a, origin="https://tauri.localhost")
-ws_b, meta_b = connect(ticket(a2), args.ws_b, origin="tauri://localhost")
+ws_b, meta_b = connect(ticket(a2), args.ws_b, origin="tauri://localhost", client_type="ANDROID")
 if args.compose_project:
     verify_redis_route(ws_a, meta_a, "a")
     verify_redis_route(ws_b, meta_b, "b")
@@ -451,10 +462,10 @@ h5_ticket = http("POST", "/realtime/tickets", body={"channel": "chat"}, root=arg
 for unauthorized_origin in (None, "null", "https://untrusted.invalid"):
     bad_ticket = http("POST", "/realtime/tickets", body={"channel": "chat"}, root=args.http_a,
                       headers=h5_headers)[0]["ticket"]
-    connect(bad_ticket, args.ws_b, expected=False, origin=unauthorized_origin)
+    connect(bad_ticket, args.ws_b, expected=False, origin=unauthorized_origin, client_type="H5")
 http("GET", "/auth/session", 401, headers={"Cookie": "aichat_v2_session=" + a1["accessToken"]})
 http("GET", "/auth/session", 401, headers={"Authorization": "Bearer " + cookie["Cookie"].split("=", 1)[1]})
-h5_sock, h5_ws_meta = connect(h5_ticket, args.ws_b, origin=args.edge)
+h5_sock, h5_ws_meta = connect(h5_ticket, args.ws_b, origin=args.edge, client_type="H5")
 http("POST", "/auth/logout", 204, root=args.http_a, headers=h5_headers)
 assert_revoked(h5_sock, h5_ws_meta, "H5")
 http("GET", "/auth/session", 401, root=args.edge, headers=cookie)
@@ -492,6 +503,11 @@ if args.compose_project:
     _, peer_a = make_account("race-peer-a")
     _, peer_b = make_account("race-peer-b")
     race_rooms = [friend(racer, peer_a)["roomId"], friend(racer, peer_b)["roomId"]]
+    first_room_page = http("GET", "/rooms?limit=1", account=racer)[0]
+    room_cursor = urllib.parse.quote(first_room_page["nextCursor"], safe="")
+    last_room_page = http("GET", "/rooms?limit=1&cursor=" + room_cursor, account=racer)[0]
+    assert not last_room_page["nextCursor"]
+    assert {room["roomId"] for room in first_room_page["items"] + last_room_page["items"]} == set(race_rooms)
     race_key = str(uuid.uuid4())
     race_payload = {**payload, "clientMessageId": race_key, "body": {"text": "Cross-room key race"}}
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -558,7 +574,7 @@ if args.compose_project:
     until(lambda: compose("exec", "-T", "redis", "redis-cli", "EXISTS", "aichat:v2:pod:a").strip() == "1")
     fault_case(False, path_b, b1, b2)
     fault_case(True, path_b, b1, b2)
-    sock, meta = connect(ticket(a2), args.ws_a)
+    sock, meta = connect(ticket(a2), args.ws_a, client_type="ANDROID")
     # Hold Redis writes briefly so readiness can be observed while the pod route is being withdrawn.
     compose("exec", "-T", "redis", "redis-cli", "CLIENT", "PAUSE", "1800", "WRITE")
     try:
@@ -577,7 +593,7 @@ if args.compose_project:
         assert not ready(args.http_a)
         log(podUid="a", readiness=False, podRouteExists=False, event="shutdown")
         replacement = http("POST", "/realtime/tickets", body={"channel": "chat"}, account=a2, root=args.http_b)[0]
-        sock_b, replacement_meta = connect(replacement["ticket"], args.ws_b)
+        sock_b, replacement_meta = connect(replacement["ticket"], args.ws_b, client_type="ANDROID")
         assert replacement_meta["connectionEpoch"] != meta["connectionEpoch"]
         sock_b.close()
     finally:
