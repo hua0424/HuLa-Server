@@ -204,14 +204,15 @@ class AttachmentsController {
     }
 
     static Map<String, Object> bind(JdbcTemplate db, String attachment, String room, String actor, BigInteger epoch,
-                                    String kind, String message, BigInteger seq, Timestamp now) {
+                                    String kind, String message, BigInteger seq) {
         var row = db.queryForList("SELECT * FROM attachment WHERE id=? FOR UPDATE", attachment)
                 .stream().findFirst().orElseThrow(() -> problem(404, "ATTACHMENT_NOT_FOUND"));
         if (!room.equals(row.get("room_id")) || !actor.equals(row.get("uploader_id"))
                 || !epoch.toString().equals(row.get("uploader_member_epoch").toString())) {
             throw problem(404, "ATTACHMENT_NOT_FOUND");
         }
-        if (!now.toInstant().isBefore(instant(row.get("expires_at")))) throw problem(410, "ATTACHMENT_EXPIRED");
+        // Evaluate expiry after acquiring the row and rechecking ownership.
+        if (expired(db, row)) throw problem(410, "ATTACHMENT_EXPIRED");
         if (!"UPLOADED".equals(row.get("state"))) throw problem(409, "ATTACHMENT_ALREADY_BOUND");
         if ("IMAGE".equals(kind) && !row.get("content_type").toString().matches("image/(png|jpeg|gif|webp)")) {
             throw problem(400, "INVALID_ARGUMENT");
@@ -226,7 +227,7 @@ class AttachmentsController {
     ResponseEntity<StreamingResponseBody> content(@PathVariable String attachment, HttpServletRequest request) throws IOException {
         request.setAttribute("attachmentContent", true);
         String actor = sessions.require(request).userId();
-        var row = db.queryForList("SELECT *,expires_at<=UTC_TIMESTAMP(3) AS expired FROM attachment WHERE id=?",
+        var row = db.queryForList("SELECT * FROM attachment WHERE id=?",
                         identifier(attachment)).stream().findFirst().orElseThrow(() -> problem(404, "ATTACHMENT_NOT_FOUND"));
         String room = (String) row.get("room_id");
         var uploader = (String) row.get("uploader_id");
@@ -243,7 +244,7 @@ class AttachmentsController {
                 : sequence(messageSeq.toString()).compareTo(access.joinAfter()) > 0
                   && (actor.equals(uploader) || !ContactsController.blocked(db, ContactsController.Pair.of(actor, uploader)));
         if (!visible) throw problem(404, "ATTACHMENT_NOT_FOUND");
-        if (DirectRoomsController.bool(row.get("expired"))) throw problem(410, "ATTACHMENT_EXPIRED");
+        if (expired(db, row)) throw problem(410, "ATTACHMENT_EXPIRED");
 
         boolean head = "HEAD".equals(request.getMethod());
         long size = ((Number) row.get("byte_size")).longValue();
@@ -288,8 +289,9 @@ class AttachmentsController {
                 "sha256", row.get("sha256"), "expiresAt", DirectRoomsController.time(row.get("expires_at")));
     }
 
-    static Instant instant(Object date) {
-        return Instant.parse(DirectRoomsController.time(date));
+    private static boolean expired(JdbcTemplate db, Map<String, Object> row) {
+        var now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
+        return !now.toInstant().isBefore(Instant.parse(DirectRoomsController.time(row.get("expires_at"))));
     }
 
     private static String fileName(String name) {

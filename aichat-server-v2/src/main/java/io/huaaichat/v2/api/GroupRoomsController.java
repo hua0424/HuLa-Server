@@ -157,7 +157,9 @@ class GroupRoomsController {
                 .orElseThrow(() -> problem(404, "INVITE_NOT_FOUND"));
         String room = found.get("room_id").toString();
         var group = group(room, true);
-        ContactsController.lockHumanPair(db, ContactsController.Pair.of(actor, found.get("inviter_id").toString()));
+        var pair = ContactsController.Pair.of(actor, found.get("inviter_id").toString());
+        db.queryForList("SELECT id FROM account WHERE id IN (?,?) ORDER BY id FOR UPDATE", String.class,
+                pair.low(), pair.high());
         var row = db.queryForList("SELECT status,inviter_id FROM room_invite WHERE id=? AND invitee_id=? FOR UPDATE",
                 invite, actor).stream().findFirst().orElseThrow(() -> problem(404, "INVITE_NOT_FOUND"));
         String current = (String) row.get("status");

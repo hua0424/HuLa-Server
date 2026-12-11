@@ -278,7 +278,7 @@ class DirectRoomsController {
                     clientId, time(old.get("committed_at")), existing));
         }
         var payload = pending.attachment == null ? pending.payload
-                : AttachmentsController.bind(db, pending.attachment, room, actor, epoch, pending.kind, messageId, seq, committed);
+                : AttachmentsController.bind(db, pending.attachment, room, actor, epoch, pending.kind, messageId, seq);
         if (pending.reply != null && db.queryForObject("""
                 SELECT COUNT(*) FROM chat_message m WHERE room_id=? AND id=? AND seq>?
                 """ + VISIBLE, Integer.class, room, pending.reply, access.joinAfter, actor, actor) == 0) {

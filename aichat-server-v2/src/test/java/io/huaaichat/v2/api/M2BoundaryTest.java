@@ -60,6 +60,7 @@ class M2BoundaryTest {
     }
 
     private static void bind(JdbcTemplate db, String actor, Timestamp now) {
-        AttachmentsController.bind(db, "att_1", "r_1", actor, BigInteger.ONE, "IMAGE", "m_1", BigInteger.ONE, now);
+        when(db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class)).thenReturn(now);
+        AttachmentsController.bind(db, "att_1", "r_1", actor, BigInteger.ONE, "IMAGE", "m_1", BigInteger.ONE);
     }
 }
