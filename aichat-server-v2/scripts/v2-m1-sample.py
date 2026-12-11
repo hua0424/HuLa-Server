@@ -119,9 +119,20 @@ def chat_message(sock, meta, received, allow_client_id, pod):
 
 def compose(*command, input_sql=None):
     base = Path(__file__).resolve().parent.parent
-    return subprocess.run(["docker", "compose", "--project-name", args.compose_project,
+    result = subprocess.run(["docker", "compose", "--project-name", args.compose_project,
                            "--env-file", args.compose_env, "-f", str(base / "docker-compose.dev.yml"), *command],
-                          input=input_sql, text=True, capture_output=True, check=True).stdout
+                          input=input_sql, text=True, capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"Compose command {command[0]} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def start_replica(service):
+    # Start only the selected replica. Broker and one-shot init already belong to this project.
+    container = compose("ps", "-q", "--all", service).strip()
+    if not container or "\n" in container:
+        raise AssertionError(f"expected exactly one {service} container")
+    subprocess.run(["docker", "start", container], check=True, stdout=subprocess.DEVNULL)
 
 
 def sql(query):
@@ -157,7 +168,7 @@ def outbox_row(message, client_id, event_id):
             (SELECT COUNT(*) FROM chat_message WHERE room_id=r.room_id AND seq=r.seq),
             (SELECT COUNT(*) FROM client_send_receipt WHERE actor_id=r.actor_id AND client_message_id=r.client_message_id),
             (SELECT COUNT(*) FROM outbox_event WHERE tag='chat.message.committed' AND
-              (id=e.id OR JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.message.messageId'))=r.message_id))
+              (id=e.id OR CONVERT(JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.message.messageId')) USING ascii)=r.message_id))
         FROM client_send_receipt r JOIN outbox_event e ON e.event_id='{event_id}'
         WHERE r.client_message_id='{client_id}' AND r.message_id='{message_id}' AND e.tag='chat.message.committed';
         """)
@@ -204,7 +215,7 @@ def fault_case(after_ack, path, actor, peer):
             sql("DROP TRIGGER IF EXISTS m1_fence_publish;")
         else:
             compose("unpause", "broker")
-        compose("start", "replica-b")
+        start_replica("replica-b")
 
     until(lambda: ready(args.http_b))
     ws_b, b_meta = connect(http("POST", "/realtime/tickets", body={"channel": "chat"}, account=peer,
@@ -224,7 +235,7 @@ def fault_case(after_ack, path, actor, peer):
             sqlPublished=published.split("\t"), receiptSeconds=int(row[3]), singleRows=row[4:])
     finally:
         ws_b.close()
-        compose("start", "replica-a")
+        start_replica("replica-a")
         until(lambda: ready(args.http_a))
 
 
@@ -367,6 +378,6 @@ if args.compose_project:
         sock_b.close()
     finally:
         sock.close()
-        compose("start", "replica-a")
+        start_replica("replica-a")
 log(result="PASS", sampleVersion=run, idempotencyMessageId=first["message"]["messageId"],
     idempotencyClientMessageId=payload["clientMessageId"], A=room["roomId"], B=room_b["roomId"])

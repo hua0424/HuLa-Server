@@ -36,7 +36,6 @@ import org.springframework.stereotype.Component;
 
 import java.util.concurrent.TimeUnit;
 import java.util.Map;
-import java.time.Instant;
 
 @Component
 public class WebSocketListener implements SmartLifecycle {
@@ -177,7 +176,7 @@ public class WebSocketListener implements SmartLifecycle {
                         fail(context);
                         return;
                     }
-                    ready(context);
+                    ready();
                 } else if (type.equals("ws.ping") && routes.heartbeat(connection)) {
                     routes.write(context.channel(), "ws.pong", Map.of());
                 }
@@ -186,13 +185,10 @@ public class WebSocketListener implements SmartLifecycle {
             }
         }
 
-        private synchronized void ready(ChannelHandlerContext context) {
+        private synchronized void ready() {
             if (failed) return;
             authenticated = true;
-            routes.write(context.channel(), "ws.ready", Map.of("actorId", connection.actor(),
-                            "actorType", "HUMAN", "connectionEpoch", connection.epoch(), "serverTime",
-                            new java.time.format.DateTimeFormatterBuilder().appendInstant(3).toFormatter().format(Instant.now()),
-                    "heartbeatIntervalMs", 25000));
+            routes.ready(connection);
         }
 
         @Override

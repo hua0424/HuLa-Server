@@ -6,6 +6,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
+import io.netty.util.AttributeKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -30,6 +31,7 @@ import static io.huaaichat.v2.api.ChatApi.*;
 public class ChatRoutes {
     private static final Logger LOG = LoggerFactory.getLogger(ChatRoutes.class);
     private static final String PREFIX = "aichat:v2:";
+    private static final AttributeKey<Boolean> READY = AttributeKey.valueOf("aichat.v2.chat.ready");
     private static final Duration CONNECTION_TTL = Duration.ofSeconds(90);
     private final StringRedisTemplate redis;
     private final HumanSession sessions;
@@ -96,7 +98,6 @@ public class ChatRoutes {
             remove(conn);
             throw failure;
         }
-        LOG.info("ws.ready podUid={} actorId={} clientType={} connectionEpoch={}", pod, conn.actor(), conn.clientType(), conn.epoch());
         return conn;
     }
 
@@ -139,6 +140,19 @@ public class ChatRoutes {
     public void drain() {
         draining = true;
         local.values().forEach(conn -> reconnect(conn, "SERVER_DRAINING"));
+    }
+
+    public void ready(Connection conn) {
+        Channel channel = conn.channel();
+        channel.eventLoop().execute(() -> {
+            if (!channel.isActive()) return;
+            write(channel, "ws.ready", fields("actorId", conn.actor(), "actorType", "HUMAN",
+                    "connectionEpoch", conn.epoch(), "serverTime", HumanSession.time(Instant.now()),
+                    "heartbeatIntervalMs", 25_000));
+            channel.attr(READY).set(true);
+            LOG.info("ws.ready podUid={} actorId={} clientType={} connectionEpoch={}",
+                    pod, conn.actor(), conn.clientType(), conn.epoch());
+        });
     }
 
     public void write(Channel channel, String type, Object payload) {
@@ -217,7 +231,7 @@ public class ChatRoutes {
     private String writeEvent(Connection conn, JsonNode frame) {
         Channel channel = conn.channel();
         var outcome = channel.eventLoop().submit(() -> {
-            if (!channel.isActive()) return "CONN_NOT_FOUND";
+            if (!channel.isActive() || !Boolean.TRUE.equals(channel.attr(READY).get())) return "CONN_NOT_FOUND";
             if (!channel.isWritable()) {
                 channel.close();
                 return "BACKPRESSURE_CLOSED";
