@@ -177,7 +177,7 @@ class DirectRoomsController {
         Collections.reverse(page);
         return fields("roomId", room, "memberEpoch", access.epoch.toString(), "membershipVersion", access.version,
                 "roomLastSeq", access.last.toString(), "readSeq", access.read.toString(), "messages", page,
-                "activeRuns", List.of(), "hasMore", rows.size() > limit);
+                "activeRuns", tasks == null ? List.of() : tasks.activeRuns(room, actor, access.joinAfter), "hasMore", rows.size() > limit);
     }
 
     @PutMapping("/{room}/read-position")
@@ -243,6 +243,9 @@ class DirectRoomsController {
         return sends.execute(status -> commitSend(room, actor, clientId, epoch, pending));
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private AiclawTasks tasks;
+
     private record PendingMessage(String kind, Map<String, Object> payload, String attachment,
                                   List<String> mentions, String reply, String digest) {}
 
@@ -275,7 +278,7 @@ class DirectRoomsController {
             var existing = db.query("SELECT m.* FROM chat_message m WHERE id=?", (rs, row) -> message(rs, clientId),
                     old.get("message_id")).stream().findFirst().orElse(null);
             return ResponseEntity.ok(result(old.get("message_id").toString(), old.get("seq").toString(),
-                    clientId, time(old.get("committed_at")), existing));
+                    clientId, time(old.get("committed_at")), existing, actor));
         }
         var payload = pending.attachment == null ? pending.payload
                 : AttachmentsController.bind(db, pending.attachment, room, actor, epoch, pending.kind, messageId, seq);
@@ -309,14 +312,15 @@ class DirectRoomsController {
         var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
                 "kind", pending.kind, "body", payload, "mentions", pending.mentions, "inReplyTo", pending.reply,
                 "committedAt", time(committed), "clientMessageId", clientId);
+        if (tasks != null && !pending.mentions.isEmpty()) tasks.enqueue(room, actor, epoch, messageId, seq, pending.mentions);
         outbox.append("chat.message.committed", room, fields("roomId", room, "message", message));
-        return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message));
+        return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message, actor));
     }
 
-    private static Map<String, Object> result(String messageId, String seq, String clientId, String committed,
-                                               Map<String, Object> message) {
+    private Map<String, Object> result(String messageId, String seq, String clientId, String committed,
+                                               Map<String, Object> message, String actor) {
         return fields("receipt", fields("messageId", messageId, "seq", seq, "clientMessageId", clientId,
-                "committedAt", committed), "message", message, "deliveries", List.of());
+                "committedAt", committed), "message", message, "deliveries", tasks == null ? List.of() : tasks.deliveries(messageId, actor));
     }
 
     private List<Map<String, Object>> page(String room, String actor, Object joinAfter, BigInteger before, int count) {

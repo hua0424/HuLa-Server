@@ -10,6 +10,10 @@ import io.netty.util.AttributeKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
@@ -43,6 +47,20 @@ public class ChatRoutes {
     private final Map<String, Connection> local = new ConcurrentHashMap<>();
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
     private volatile boolean draining;
+    private AiclawInstances instances;
+
+    @Autowired
+    @org.springframework.context.annotation.Lazy
+    private AiclawTasks tasks;
+    private JdbcTemplate db;
+    private TransactionTemplate transactions;
+
+    @Autowired
+    void configurePlugins(AiclawInstances instances, JdbcTemplate db, PlatformTransactionManager manager) {
+        this.instances = instances;
+        this.db = db;
+        this.transactions = new TransactionTemplate(manager);
+    }
 
     ChatRoutes(StringRedisTemplate redis, HumanSession sessions, Outbox outbox, ObjectMapper json,
                @Value("${aichat.instance.id}") String pod,
@@ -59,14 +77,31 @@ public class ChatRoutes {
 
     @PostMapping("/api/v2/realtime/tickets")
     Map<String, Object> ticket(@RequestBody JsonNode input, HttpServletRequest request) {
-        var session = sessions.require(request);
-        if (!"chat".equals(text(input, "channel", 16, true))) throw problem(400, "INVALID_ARGUMENT");
+        String channel = text(input, "channel", 16, true);
+        String actor;
+        String sessionId;
+        String actorType;
+        switch (channel) {
+            case "chat" -> {
+                var session = sessions.require(request);
+                actor = session.userId();
+                sessionId = session.id();
+                actorType = "HUMAN";
+            }
+            case "plugin" -> {
+                var session = instances.require(request);
+                actor = session.actor();
+                sessionId = session.id();
+                actorType = "AICLAW";
+            }
+            default -> throw problem(400, "INVALID_ARGUMENT");
+        }
         if (draining) throw problem(503, "ROUTE_UNCERTAIN");
         String ticket = id("") + id("");
         Instant expires = Instant.now().plusSeconds(30);
         try {
-            redis.opsForValue().set(PREFIX + "wsticket:" + ticket, outbox.encode(fields("actorId", session.userId(),
-                    "actorType", "HUMAN", "sessionId", session.id(), "channel", "chat")), Duration.ofSeconds(30));
+            redis.opsForValue().set(PREFIX + "wsticket:" + ticket, outbox.encode(fields("actorId", actor,
+                    "actorType", actorType, "sessionId", sessionId, "channel", channel)), Duration.ofSeconds(30));
         } catch (org.springframework.dao.DataAccessException unavailable) {
             throw problem(503, "ROUTE_UNCERTAIN");
         }
@@ -76,11 +111,17 @@ public class ChatRoutes {
     public record Connection(String actor, String session, String clientType, String epoch, Channel channel) {}
 
     public Connection authenticate(String ticket, String origin, Channel channel) {
+        return authenticate(ticket, origin, channel, "chat");
+    }
+
+    public Connection authenticate(String ticket, String origin, Channel channel, String targetChannel) {
         if (draining || ticket == null || ticket.length() > 128) return null;
         String item = redis.opsForValue().getAndDelete(PREFIX + "wsticket:" + ticket);
         if (item == null) return null;
         JsonNode data = outbox.parse(item);
-        if (!data.path("channel").asText().equals("chat") || !data.path("actorType").asText().equals("HUMAN")) return null;
+        if (!targetChannel.equals(data.path("channel").asText())) return null;
+        if ("plugin".equals(targetChannel)) return authenticatePlugin(data, channel);
+        if (!"HUMAN".equals(data.path("actorType").asText())) return null;
         var session = sessions.byId(data.path("sessionId").asText());
         if (session == null || !session.userId().equals(data.path("actorId").asText())) return null;
         if (session.clientType().equals("H5")) {
@@ -105,6 +146,77 @@ public class ChatRoutes {
         return conn;
     }
 
+    private Connection authenticatePlugin(JsonNode ticket, Channel channel) {
+        String actor = ticket.path("actorId").asText();
+        String sessionId = ticket.path("sessionId").asText();
+        if (!"AICLAW".equals(ticket.path("actorType").asText())) return null;
+        var conn = new Connection(actor, sessionId, "PLUGIN", id("ce_"), channel);
+        JsonNode replaced;
+        try {
+            replaced = transactions.execute(status -> {
+                instances.row(actor, true);
+                var session = instances.byId(sessionId);
+                if (session == null || !actor.equals(session.actor()) || draining || !channel.isActive()) return null;
+                JsonNode prior = pluginRoute(actor);
+                db.update("""
+                        UPDATE aiclaw_instance SET active_connection_epoch=?,route_version=route_version+1
+                        WHERE aiclaw_id=?
+                        """, conn.epoch(), actor);
+                local.put(conn.epoch(), conn);
+                renew(conn);
+                publishPlugin(conn, instances.row(actor, false).get("route_version").toString());
+                return prior == null ? json.nullNode() : prior;
+            });
+        } catch (RuntimeException failure) {
+            remove(conn);
+            throw failure;
+        }
+        if (replaced == null) return null;
+        if (!replaced.isNull()) {
+            var kick = json.<JsonNode>valueToTree(fields("actorId", actor,
+                    "connectionEpoch", replaced.path("connectionEpoch").asText(), "reason", "CONNECTION_REPLACED"));
+            String target = replaced.path("podUid").asText();
+            try {
+                if (pod.equals(target)) kickLocal(kick, pod);
+                else post(target, "kick", kick);
+            } catch (RuntimeException failure) {
+                LOG.warn("Plugin replacement kick failed for actorId={} targetPodUid={}", actor, target);
+            }
+        }
+        return conn;
+    }
+
+    JsonNode pluginRoute(String actor) {
+        String raw = redis.opsForValue().get(PREFIX + "pconn:" + actor);
+        return raw == null ? null : outbox.parse(raw);
+    }
+
+    private void publishPlugin(Connection conn, String version) {
+        redis.execute(org.springframework.data.redis.core.script.RedisScript.of("""
+                local prior = redis.call('GET', KEYS[1])
+                if prior then
+                    local old = cjson.decode(prior).routeVersion
+                    if type(old) == 'string' and (#old > #ARGV[1] or (#old == #ARGV[1] and old > ARGV[1])) then
+                        return 0
+                    end
+                end
+                redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+                return 1
+                """, Long.class), List.of(PREFIX + "pconn:" + conn.actor()), version,
+                outbox.encode(fields("routeVersion", version, "connectionEpoch", conn.epoch(), "podUid", pod)),
+                Long.toString(CONNECTION_TTL.toSeconds()));
+    }
+
+    boolean currentPlugin(Connection conn) {
+        var row = instances.row(conn.actor(), false);
+        return AiclawInstances.enabled(row) && conn.epoch().equals(row.get("active_connection_epoch"))
+                && instances.byId(conn.session()) != null;
+    }
+
+    private static boolean isPlugin(Connection conn) {
+        return "PLUGIN".equals(conn.clientType());
+    }
+
     public void renew(Connection conn) {
         if (local.get(conn.epoch()) != conn) return;
         redis.opsForValue().set(connectionKey(conn.actor(), conn.epoch()),
@@ -113,6 +225,18 @@ public class ChatRoutes {
     }
 
     public boolean heartbeat(Connection conn) {
+        if (isPlugin(conn)) {
+            boolean current = Boolean.TRUE.equals(transactions.execute(status -> {
+                var row = instances.row(conn.actor(), true);
+                if (!AiclawInstances.enabled(row) || !conn.epoch().equals(row.get("active_connection_epoch"))
+                        || instances.byId(conn.session()) == null) return false;
+                renew(conn);
+                publishPlugin(conn, row.get("route_version").toString());
+                return true;
+            }));
+            if (!current) reconnect(conn, "SESSION_REVOKED");
+            return current;
+        }
         if (sessions.byId(conn.session()) == null) {
             reconnect(conn, "SESSION_REVOKED");
             return false;
@@ -123,8 +247,17 @@ public class ChatRoutes {
 
     public void remove(Connection conn) {
         if (conn != null && local.remove(conn.epoch(), conn)) {
+            pending.values().stream().filter(call -> call.connection() == conn)
+                    .forEach(call -> call.result().completeExceptionally(new IllegalStateException("Connection closed")));
             try {
                 redis.delete(connectionKey(conn.actor(), conn.epoch()));
+                if (isPlugin(conn)) redis.execute(org.springframework.data.redis.core.script.RedisScript.of("""
+                        local route = redis.call('GET', KEYS[1])
+                        if route and cjson.decode(route).connectionEpoch == ARGV[1] then
+                            return redis.call('DEL', KEYS[1])
+                        end
+                        return 0
+                        """, Long.class), List.of(PREFIX + "pconn:" + conn.actor()), conn.epoch());
                 redis.opsForSet().remove(PREFIX + "uconns:" + conn.actor(), conn.epoch());
             } catch (RuntimeException failure) {
                 LOG.warn("WS route cleanup deferred to TTL, podUid={} connectionEpoch={}", pod, conn.epoch());
@@ -160,7 +293,7 @@ public class ChatRoutes {
         Channel channel = conn.channel();
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
-            write(channel, "ws.ready", fields("actorId", conn.actor(), "actorType", "HUMAN",
+            write(channel, "ws.ready", fields("actorId", conn.actor(), "actorType", isPlugin(conn) ? "AICLAW" : "HUMAN",
                     "connectionEpoch", conn.epoch(), "serverTime", HumanSession.time(Instant.now()),
                     "heartbeatIntervalMs", 25_000));
             channel.attr(READY).set(true);
@@ -230,7 +363,8 @@ public class ChatRoutes {
             if (conn == null || !conn.channel().isActive()) {
                 result = local.values().stream().anyMatch(value -> value.actor().equals(actor))
                         ? "EPOCH_MISMATCH" : "CONN_NOT_FOUND";
-            } else if (!conn.actor().equals(actor) || !item.path("targetChannel").asText().equals("chat")) {
+            } else if (!conn.actor().equals(actor) || !item.path("targetChannel").asText().equals(isPlugin(conn) ? "plugin" : "chat")
+                    || isPlugin(conn) && !currentPlugin(conn)) {
                 result = "EPOCH_MISMATCH";
             } else {
                 result = writeEvent(conn, frame, eventId);
@@ -320,6 +454,126 @@ public class ChatRoutes {
             else routes.put(epoch, outbox.parse(value));
         }
         return routes;
+    }
+
+    void deliverPlugin(String eventId, String actor, String expected, String type, Object payload,
+                       Map<String, List<Map<String, Object>>> batches) {
+        JsonNode route = pluginRoute(actor);
+        if (route == null || expected != null && !expected.equals(route.path("connectionEpoch").asText())) return;
+        batches.computeIfAbsent(route.path("podUid").asText(), key -> new ArrayList<>()).add(
+                fields("eventId", eventId, "targetChannel", "plugin", "actorId", actor,
+                        "connectionEpoch", route.path("connectionEpoch").asText(),
+                        "frame", fields("v", 2, "type", type, "payload", payload)));
+    }
+
+    public boolean pluginFrame(Connection conn, JsonNode frame) {
+        if (!isPlugin(conn)) return false;
+        JsonNode payload = frame.path("payload");
+        String requestId = frame.path("requestId").textValue();
+        String type = frame.path("type").asText();
+        switch (type) {
+            case "aiclaw.received", "aiclaw.receipt.query" -> {
+                var response = fields("v", 2, "type", "aiclaw.receipt",
+                        "payload", tasks.receipt(conn, payload, type.endsWith(".query")));
+                if (requestId != null) response.put("requestId", requestId);
+                conn.channel().writeAndFlush(new TextWebSocketFrame(outbox.encode(response)));
+            }
+            case "run.heartbeat" -> tasks.heartbeat(conn, payload);
+            case "run.snapshot", "history.sessions.result", "history.records.result" -> {
+                var waiter = requestId == null ? null : pending.get(requestId);
+                if (waiter != null && waiter.connection() == conn && waiter.type().equals(type)) {
+                    waiter.result().complete(frame);
+                }
+            }
+            default -> { return false; }
+        }
+        return true;
+    }
+
+    record PluginResponse(String epoch, JsonNode payload) {}
+    private record PendingRpc(Connection connection, String type, java.util.concurrent.CompletableFuture<JsonNode> result) {}
+    private final Map<String, PendingRpc> pending = new ConcurrentHashMap<>();
+
+    PluginResponse pluginRpc(String actor, String type, Object payload) {
+        boolean history = type.startsWith("history.");
+        try {
+            var route = pluginRoute(actor);
+            if (route == null) throw problem(503, "AICLAW_OFFLINE");
+            String epoch = route.path("connectionEpoch").asText();
+            if (!epoch.equals(instances.row(actor, false).get("active_connection_epoch"))) throw problem(503, "AICLAW_OFFLINE");
+            String target = route.path("podUid").asText();
+            String requestId = id("rpc_");
+            JsonNode input = json.valueToTree(fields("requestId", requestId, "aiclawId", actor, "connectionEpoch", epoch,
+                    "timeoutMs", 8000,
+                    "frame", fields("v", 2, "type", type, "requestId", requestId, "payload", payload)));
+            JsonNode response;
+            if (pod.equals(target)) {
+                response = json.valueToTree(pluginRpcLocal(input));
+            } else {
+                String raw = redis.opsForValue().get(PREFIX + "pod:" + target);
+                if (raw == null) throw problem(503, "AICLAW_OFFLINE");
+                URI address = URI.create(outbox.parse(raw).path("endpoint").asText() + "/internal/v2/ws/plugin-rpc");
+                var request = HttpRequest.newBuilder(address).timeout(Duration.ofSeconds(8))
+                        .header("Content-Type", MediaType.APPLICATION_JSON_VALUE).header("X-Aichat-Internal", secret)
+                        .header("X-Aichat-Caller", pod).POST(HttpRequest.BodyPublishers.ofString(outbox.encode(input))).build();
+                var result = client.send(request, HttpResponse.BodyHandlers.ofString());
+                if (result.statusCode() != 200) throw problem(503, history ? "HISTORY_CONNECTION_LOST" : "RUN_QUERY_INTERRUPTED");
+                response = outbox.parse(result.body());
+            }
+            return switch (response.path("status").asText()) {
+                case "OK" -> new PluginResponse(epoch, response.path("responseFrame").path("payload"));
+                case "OFFLINE" -> throw problem(503, "AICLAW_OFFLINE");
+                case "TIMEOUT" -> throw problem(504, history ? "HISTORY_QUERY_TIMEOUT" : "RUN_QUERY_TIMEOUT");
+                default -> throw problem(503, history ? "HISTORY_CONNECTION_LOST" : "RUN_QUERY_INTERRUPTED");
+            };
+        } catch (java.net.http.HttpTimeoutException timeout) {
+            throw problem(504, history ? "HISTORY_QUERY_TIMEOUT" : "RUN_QUERY_TIMEOUT");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw problem(503, history ? "HISTORY_CONNECTION_LOST" : "RUN_QUERY_INTERRUPTED");
+        } catch (java.io.IOException | org.springframework.dao.DataAccessException failure) {
+            throw problem(503, history ? "HISTORY_CONNECTION_LOST" : "RUN_QUERY_INTERRUPTED");
+        }
+    }
+
+    @PostMapping("/internal/v2/ws/plugin-rpc")
+    Map<String, Object> pluginRpc(@RequestBody JsonNode input, HttpServletRequest request) {
+        authorize(request);
+        return pluginRpcLocal(input);
+    }
+
+    private Map<String, Object> pluginRpcLocal(JsonNode input) {
+        String epoch = identifier(input, "connectionEpoch");
+        String actor = identifier(input, "aiclawId");
+        Connection conn = local.get(epoch);
+        if (conn == null || !actor.equals(conn.actor()) || !isPlugin(conn) || !currentPlugin(conn)) {
+            return fields("status", "OFFLINE");
+        }
+        String requestId = identifier(input, "requestId");
+        var future = new java.util.concurrent.CompletableFuture<JsonNode>();
+        JsonNode frame = input.path("frame");
+        String responseType = switch (frame.path("type").asText()) {
+            case "run.query" -> "run.snapshot";
+            case "history.sessions.query" -> "history.sessions.result";
+            case "history.records.query" -> "history.records.result";
+            default -> throw problem(400, "INVALID_ARGUMENT");
+        };
+        var entry = new PendingRpc(conn, responseType, future);
+        if (pending.putIfAbsent(requestId, entry) != null) return fields("status", "INTERRUPTED");
+        try {
+            if (!"DELIVERED".equals(writeEvent(conn, frame, requestId))) return fields("status", "OFFLINE");
+            var response = future.get(8, java.util.concurrent.TimeUnit.SECONDS);
+            return currentPlugin(conn) ? fields("status", "OK", "responseFrame", response) : fields("status", "INTERRUPTED");
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            return fields("status", "TIMEOUT");
+        } catch (java.util.concurrent.ExecutionException stopped) {
+            return fields("status", "INTERRUPTED");
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return fields("status", "INTERRUPTED");
+        } finally {
+            pending.remove(requestId, entry);
+        }
     }
 
     private void authorize(HttpServletRequest request) {
