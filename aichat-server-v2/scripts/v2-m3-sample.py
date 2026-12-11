@@ -3,6 +3,7 @@
 import asyncio
 import concurrent.futures
 import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -11,20 +12,25 @@ import signal
 import subprocess
 import tempfile
 import time
+import threading
+import uuid
 
+import pymysql
 import requests
+from redis import Redis
 import websocket
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-A, B, EDGE = [f"http://127.0.0.1:{port}" for port in (30480, 30481, 30486)]
+A, B = [f"http://127.0.0.1:{port}" for port in (30480, 30481)]
 MOCK = Path(os.environ["V2_M3_MOCK"]).resolve()
-COMPOSE = ["docker", "compose", "--env-file", os.environ["V2_M3_ENV"], "-p", "v2-m3-544",
-           "-f", str(Path(__file__).resolve().parents[1] / "docker-compose.dev.yml")]
+APP_B = "v2-m3-544-replica-b-1"
 BATCH = secrets.token_hex(4)
 TARGET = 30483
+API_TARGET = B
 DROP = set()
+DROP_RECEIPT_EPOCHS = set()
 FAULTS = {}
 CONTROL = {}
 LOOP = None
@@ -33,14 +39,18 @@ FRAMES = []
 
 
 def evidence(**event):
-    print(json.dumps({"batch": BATCH, **event}, ensure_ascii=False), flush=True)
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+    print(json.dumps({"utc": now, "batch": BATCH, **event}, ensure_ascii=False), flush=True)
 
 
 def request(method, path, expected=200, *, root=A, token=None, data=None, **kwargs):
     headers = {"X-Request-Id": secrets.token_hex(8), **kwargs.pop("headers", {})}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    response = requests.request(method, root + path, json=data, headers=headers, timeout=25, **kwargs)
+    payload = None if data is None else json.dumps(data, ensure_ascii=False).encode()
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    response = requests.request(method, root + path, data=payload, headers=headers, timeout=25, **kwargs)
     body = response.json() if response.content and "application/json" in response.headers.get("content-type", "") else response.content
     error = body.get("error", {}) if isinstance(body, dict) else None
     evidence(kind="http", method=method, path=path.split("?")[0], status=response.status_code,
@@ -59,16 +69,27 @@ def control(actor, method, path, expected=200, data=None):
     return request(method, f"/instances/{actor}{path}", expected, root=CONTROL["url"], data=data)
 
 
-def container(service, command):
-    return subprocess.check_output([*COMPOSE, "exec", "-T", service, *command], text=True).strip()
+def bridge_address(service):
+    return subprocess.check_output(["docker", "inspect", f"v2-m3-544-{service}-1", "--format",
+                                    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"],
+                                   text=True, timeout=15).strip()
+
+
+MYSQL = bridge_address("mysql")
+REDIS = Redis(host=bridge_address("redis"), decode_responses=True, socket_timeout=8)
 
 
 def sql(query):
-    return container("mysql", ["sh", "-c", 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -N -B -u "$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"', "mysql", query])
+    with pymysql.connect(host=MYSQL, user="aichat_v2", password=os.environ["V2_DB_PASSWORD"],
+                         database="aichat_v2", connect_timeout=5, read_timeout=8, autocommit=True) as db:
+        with db.cursor() as cursor:
+            cursor.execute(query)
+            return "\n".join("\t".join(str(value) for value in row) for row in cursor.fetchall())
 
 
 def redis(*args):
-    return container("redis", ["redis-cli", "--raw", *args])
+    value = REDIS.execute_command(*args)
+    return "" if value is None else str(value)
 
 
 def account(name):
@@ -93,8 +114,39 @@ def wait_until(fetch, accepted=bool, timeout=40):
     raise AssertionError(f"timed out at {found!r}")
 
 
+class MockHttpProxy(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def forward(self):
+        if not self.path.startswith("/api/v2/"):
+            self.send_error(404)
+            return
+        payload = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        upstream = API_TARGET
+        headers = {name: self.headers[name] for name in ("Authorization", "Content-Type", "Range") if name in self.headers}
+        headers["Accept-Encoding"] = "identity"
+        try:
+            response = requests.request(self.command, upstream + self.path, data=payload, headers=headers, timeout=7)
+        except requests.RequestException:
+            self.send_error(502)
+            return
+        self.send_response(response.status_code)
+        for name in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "X-Request-Id", "Cache-Control"):
+            if name in response.headers:
+                self.send_header(name, response.headers[name])
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(response.content)
+        evidence(kind="plugin-http", method=self.command, path=self.path.split("?")[0], status=response.status_code,
+                 pod=response.headers.get("X-Aichat-Instance"), requestId=response.headers.get("X-Request-Id"))
+
+    do_POST = do_GET = do_HEAD = forward
+
+
 async def proxy(client):
-    async with connect(f"ws://127.0.0.1:{TARGET}/ws/plugin", proxy=None, max_size=3_000_000) as upstream:
+    target = TARGET
+    async with connect(f"ws://127.0.0.1:{target}/ws/plugin", proxy=None, max_size=3_000_000) as upstream:
         state = {}
         async def pipe(source, destination, down):
             async for raw in source:
@@ -102,6 +154,7 @@ async def proxy(client):
                 typ, data = frame["type"], frame.get("payload", {})
                 if down and typ == "ws.ready":
                     state["actor"] = data["actorId"]
+                    state["epoch"] = data["connectionEpoch"]
                     PEERS[state["actor"]] = (client, data["connectionEpoch"], upstream)
                 if down and typ == "aiclaw.trigger":
                     actor, delivery = data["targetAiclawId"], data["deliveryId"]
@@ -111,11 +164,14 @@ async def proxy(client):
                         await asyncio.to_thread(control, actor, "POST", f"/deliveries/{delivery}/fault", 200, fault)
                 if typ not in {"ws.ping", "ws.pong", "ws.auth"}:
                     event = {"kind": "frame", "direction": "down" if down else "up", "type": typ,
-                             "actor": state.get("actor"), "deliveryId": data.get("deliveryId"), "runId": data.get("runId"),
+                             "actor": state.get("actor"), "pod": "a" if target == 30482 else "b",
+                             "connectionEpoch": state.get("epoch"), "handoverDeadline": data.get("handoverDeadline"),
+                             "deliveryId": data.get("deliveryId"), "runId": data.get("runId"),
                              "state": data.get("state"), "requestId": frame.get("requestId")}
                     FRAMES.append(event)
                     evidence(**event)
-                if typ not in DROP:
+                dropped_receipt = typ == "aiclaw.receipt" and state.get("epoch") in DROP_RECEIPT_EPOCHS
+                if typ not in DROP and not dropped_receipt:
                     await destination.send(raw)
         tasks = [asyncio.create_task(pipe(client, upstream, False)),
                  asyncio.create_task(pipe(upstream, client, True))]
@@ -154,12 +210,16 @@ def start_mock(config, folder):
 def stop_mock(process):
     if process.poll() is None:
         os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=15)
+        try:
+            process.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=15)
 
 
 def send(token, room, label, actors, epoch="1", kind="TEXT", body=None):
     return api("POST", f"/rooms/{room}/messages", 201, token=token,
-               data={"clientMessageId": secrets.token_hex(16), "memberEpoch": epoch, "kind": kind,
+               data={"clientMessageId": str(uuid.uuid4()), "memberEpoch": epoch, "kind": kind,
                      "body": body if body is not None else {"text": label}, "mentions": actors})
 
 
@@ -201,7 +261,7 @@ def await_state(delivery_id, state, timeout=40):
 def t05(owner, room, alpha, beta, gamma):
     control(beta, "POST", "/disconnect", data={})
     control(gamma, "POST", "/disconnect", data={})
-    wait_until(lambda: not redis("GET", f"aichat:v2:pconn:{gamma}"))
+    wait_until(lambda: all(not redis("GET", f"aichat:v2:pconn:{actor}") for actor in (beta, gamma)))
     redis("SET", f"aichat:v2:pconn:{gamma}", '{"connectionEpoch":"ambiguous","podUid":"b"}', "EX", "40")
     FAULTS["three-targets"] = {"dropReceipt": True, "hold": True}
     tasks = send(owner, room, "three-targets", [alpha, beta, gamma])["deliveries"]
@@ -221,10 +281,24 @@ def t05(owner, room, alpha, beta, gamma):
     wait_until(lambda: alpha in PEERS and PEERS[alpha][1] != moved_epoch)
     _, epoch, upstream = PEERS[alpha]
     asyncio.run_coroutine_threadsafe(upstream.send(json.dumps({
-        "v": 2, "type": "aiclaw.received", "payload": {"deliveryId": no_ack, "connectionEpoch": epoch},
+        "v": 2, "type": "aiclaw.received", "requestId": "test-rebound-ack",
+        "payload": {"deliveryId": no_ack, "connectionEpoch": epoch},
     })), LOOP).result(timeout=10)
-    wait_until(lambda: sum(f["deliveryId"] == no_ack and f["state"] == "NOT_FOUND" for f in FRAMES) >= 2)
+    wait_until(lambda: any(f["deliveryId"] == no_ack and f["state"] == "NOT_FOUND"
+                           and f["requestId"] == "test-rebound-ack" for f in FRAMES))
     assert_count(alpha, no_ack, 0, "PENDING_HANDOVER", 0)
+    lost_epoch = PEERS[alpha][1]
+    DROP_RECEIPT_EPOCHS.add(lost_epoch)
+    reattach = delivery(owner, room, alpha, "reconnect-receipt", {"hold": True})
+    await_state(reattach, "QUEUED")
+    wait_until(lambda: any(f["deliveryId"] == reattach and f["type"] == "aiclaw.receipt" for f in FRAMES))
+    control(alpha, "POST", "/reconnect", data={})
+    wait_until(lambda: alpha in PEERS and PEERS[alpha][1] != lost_epoch)
+    DROP_RECEIPT_EPOCHS.remove(lost_epoch)
+    wait_until(lambda: any(f["deliveryId"] == reattach and f["type"] == "aiclaw.receipt.query"
+                           and f["connectionEpoch"] != lost_epoch for f in FRAMES))
+    wait_until(lambda: control(alpha, "GET", "/metrics").get(reattach, {}).get("frameworkStartCount") == 1)
+    assert_count(alpha, reattach, 1, "QUEUED", 0)
     late = delivery(owner, room, alpha, "late-ack", {"ackDelayMs": 70000})
     wait_until(lambda: any(f["deliveryId"] == late and f["type"] == "aiclaw.trigger" for f in FRAMES))
     DROP.add("aiclaw.trigger")
@@ -237,24 +311,13 @@ def t05(owner, room, alpha, beta, gamma):
         await_state(current, "DELIVERY_EXPIRED", 130)
         assert_count(alpha, current, 0, "DELIVERY_EXPIRED", 0)
 
-    DROP.add("aiclaw.receipt")
-    reattach = delivery(owner, room, alpha, "reconnect-receipt", {"hold": True})
-    await_state(reattach, "QUEUED")
-    wait_until(lambda: any(f["deliveryId"] == reattach and f["type"] == "aiclaw.receipt" for f in FRAMES))
-    DROP.remove("aiclaw.receipt")
-    old_epoch = PEERS[alpha][1]
-    control(alpha, "POST", "/reconnect", data={})
-    wait_until(lambda: alpha in PEERS and PEERS[alpha][1] != old_epoch)
-    wait_until(lambda: any(f["deliveryId"] == reattach and f["type"] == "aiclaw.receipt.query" for f in FRAMES))
-    wait_until(lambda: control(alpha, "GET", "/metrics").get(reattach, {}).get("frameworkStartCount") == 1)
-    assert_count(alpha, reattach, 1, "QUEUED", 0)
     for current in (online_delivery, reattach):
         control(alpha, "POST", f"/deliveries/{current}/finish", data={"state": "NO_REPLY"})
         await_state(current, "NO_REPLY")
     evidence(kind="pass", case="T05")
 
 
-def t06(owner, room, alpha):
+def t06(owner, room, alpha, credential):
     control(alpha, "POST", "/drop-config-update", data={})
     profile = api("PATCH", f"/aiclaw/instances/{alpha}", token=owner, data={"persona": "updated fixture"})
     run_delivery = delivery(owner, room, alpha, "long", {"queued": True, "hold": True})
@@ -264,7 +327,9 @@ def t06(owner, room, alpha):
     request("POST", "/advance", root=CONTROL["url"], data={"ms": 14400000})
     await_state(run_delivery, "RUNNING")
     key = f"aichat:v2:runhb:{run}"
-    wait_until(lambda: redis("HGET", key, "lastHeartbeatAt"))
+    control(alpha, "POST", f"/deliveries/{run_delivery}/fault", data={"pauseHeartbeat": True})
+    wait_until(lambda: int(redis("HGET", key, "progressSeq") or 0) >= 240, timeout=55)
+    evidence(kind="heartbeat-count", runId=run, accepted=int(redis("HGET", key, "progressSeq")))
     status_path = f"/rooms/{room}/aiclaw-tasks/status"
     message_id = sql(f"SELECT message_id FROM aiclaw_task WHERE delivery_id='{run_delivery}'")
     def state():
@@ -272,10 +337,20 @@ def t06(owner, room, alpha):
     old = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=181)
     redis("HSET", key, "lastHeartbeatAt", old.isoformat())
     assert state()["awaitingConfirmation"]
+    control(alpha, "POST", f"/deliveries/{run_delivery}/fault", data={"pauseHeartbeat": False})
     request("POST", "/advance", root=CONTROL["url"], data={"ms": 60000})
     wait_until(state, lambda task: not task["awaitingConfirmation"])
-    control(alpha, "POST", f"/deliveries/{run_delivery}/finish", data=result("x" * 262144))
+    inline = "界" * 87381 + "x"
+    plugin_token = api("POST", "/plugin/session", root=B, data=credential)["accessToken"]
+    oversized = api("POST", f"/plugin/runs/{run}/result", 400, root=B, token=plugin_token,
+                    data={**result(inline + "x"), "connectionEpoch": PEERS[alpha][1]})
+    assert oversized["error"]["code"] == "INVALID_ARGUMENT"
+    control(alpha, "POST", f"/deliveries/{run_delivery}/finish", data=result(inline))
     await_state(run_delivery, "COMPLETED")
+    size = int(sql("SELECT OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(body_json,'$.text'))) "
+                   f"FROM chat_message WHERE source_run_id='{run}'"))
+    assert size == 262144
+    evidence(kind="inline-bytes", runId=run, bytes=size)
     assert_count(alpha, run_delivery, 1, "COMPLETED", 1)
     for payload in ({"state": "FAILED", "failureCode": "FIXTURE_FAILURE"}, {"state": "CANCELLED"}):
         current = delivery(owner, room, alpha, payload["state"], {"outcome": payload})
@@ -362,9 +437,10 @@ def group_member(owner, user, token, room):
     api("PUT", "/room-invites/" + invite["inviteId"] + "/decision", token=token, data={"decision": "accept"})
 
 
-def t10(owner, member_id, member, room, alpha, credential, completed):
+def t10(owner, member_id, member, room, alpha, credential, completed, attachment_ref):
     current = delivery(member, room, alpha, "revoke", {"hold": True})
     run = await_state(current, "QUEUED")
+    wait_until(lambda: control(alpha, "GET", "/metrics").get(current, {}).get("frameworkStartCount") == 1)
     request("POST", "/advance", root=CONTROL["url"], data={"ms": 7200000})
     await_state(current, "RUNNING")
     api("DELETE", f"/rooms/{room}/members/{member_id}", token=owner)
@@ -376,7 +452,15 @@ def t10(owner, member_id, member, room, alpha, credential, completed):
     api("DELETE", f"/rooms/{room}/members/{alpha}", token=owner)
     rejoined = api("POST", f"/rooms/{room}/invites", token=owner, data={"targetUserId": alpha})
     assert rejoined["memberEpoch"] == "2"
+    delivery_id, attachment_id = attachment_ref
+    control(alpha, "GET", f"/attachments/{delivery_id}/{attachment_id}", expected=404)
     done_delivery, done_run, reply = completed
+    client_id = sql("SELECT r.client_message_id FROM client_send_receipt r JOIN aiclaw_task t "
+                    f"ON r.message_id=t.message_id WHERE t.delivery_id='{done_delivery}'")
+    replay = api("POST", f"/rooms/{room}/messages", token=owner,
+                 data={"clientMessageId": client_id, "memberEpoch": "1", "kind": "TEXT",
+                       "body": {"text": "race"}, "mentions": [alpha]})
+    assert replay["deliveries"] == []
     api("POST", f"/rooms/{room}/runs/{done_run}/refresh", 404, token=owner, data={})
     token = api("POST", "/plugin/session", root=B, data=credential)["accessToken"]
     api("POST", f"/plugin/runs/{done_run}/result", 404, root=B, token=token,
@@ -387,26 +471,34 @@ def t10(owner, member_id, member, room, alpha, credential, completed):
 
 
 def failover(owner, room, actor):
-    global TARGET
+    global TARGET, API_TARGET
     current = delivery(owner, room, actor, "failover", {"hold": True})
     await_state(current, "QUEUED")
     wait_until(lambda: control(actor, "GET", "/metrics").get(current, {}).get("frameworkStartCount") == 1)
     before = PEERS[actor][1]
-    TARGET = 30482
+    TARGET, API_TARGET = 30482, A
+    killed = False
     try:
-        subprocess.run([*COMPOSE, "kill", "replica-b"], check=True, capture_output=True)
+        subprocess.run(["docker", "kill", APP_B], check=True, capture_output=True, timeout=90)
+        killed = True
         wait_until(lambda: actor not in PEERS or PEERS[actor][1] != before)
-        subprocess.run([*COMPOSE, "up", "-d", "--no-build", "--pull", "never", "--no-deps", "--wait",
-                        "--wait-timeout", "240", "replica-b"], check=True, capture_output=True)
         if not online(actor)["connected"]:
             control(actor, "POST", "/reconnect", data={})
-        wait_until(lambda: actor in PEERS and PEERS[actor][1] != before)
+        wait_until(lambda: actor in PEERS and PEERS[actor][1] != before, timeout=60)
         assert json.loads(redis("GET", f"aichat:v2:pconn:{actor}"))["podUid"] == "a"
         control(actor, "POST", f"/deliveries/{current}/finish", data=result("after replica failure"))
         await_state(current, "COMPLETED")
         assert_count(actor, current, 1, "COMPLETED", 1)
     finally:
-        TARGET = 30483
+        if killed:
+            subprocess.run(["docker", "start", APP_B], check=True, capture_output=True, timeout=90)
+            def ready():
+                try:
+                    return requests.get(B + "/health/ready", timeout=3).ok
+                except requests.RequestException:
+                    return False
+            wait_until(ready, timeout=180)
+        TARGET, API_TARGET = 30483, B
     control(actor, "POST", "/reconnect", data={})
     wait_until(lambda: (route := redis("GET", f"aichat:v2:pconn:{actor}")) and json.loads(route)["podUid"] == "b")
     evidence(kind="pass", case="T06-replica-failover")
@@ -428,6 +520,7 @@ def attachment(owner, room, actor):
     sql(f"UPDATE attachment SET expires_at=UTC_TIMESTAMP(3) WHERE id='{attachment_id}'")
     control(actor, "GET", f"/attachments/{delivery_id}/{attachment_id}", expected=410)
     evidence(kind="pass", case="plugin-attachment-permission-range-ttl")
+    return delivery_id, attachment_id
 
 
 def restart_case(owner, room, alpha, config, folder, process):
@@ -480,22 +573,23 @@ def run(folder):
     alpha, beta, gamma = [entry["aiclawId"] for entry in credentials]
     for actor in (alpha, beta, gamma):
         api("POST", f"/rooms/{room}/invites", token=owner, data={"targetUserId": actor})
-    config = {"apiUrl": B, "wsUrl": "ws://127.0.0.1:30485/ws/plugin", "controlPort": 0,
+    config = {"apiUrl": "http://127.0.0.1:30484", "wsUrl": "ws://127.0.0.1:30485/ws/plugin", "controlPort": 0,
               "dataDir": str(folder / "mock-data"), "instances": credentials}
     fixture = start_mock(config, folder)
     try:
-        wait_until(lambda: all(actor in PEERS and online(actor)["connected"] for actor in (alpha, beta, gamma)))
+        wait_until(lambda: all(actor in PEERS and online(actor)["connected"] for actor in (alpha, beta, gamma)),
+                   timeout=75)
         t05(owner, room, alpha, beta, gamma)
-        t06(owner, room, alpha)
+        t06(owner, room, alpha, credentials[0])
         fixture = restart_case(owner, room, alpha, config, folder, fixture)
-        failover(owner, room, alpha)
-        attachment(owner, room, alpha)
+        attachment_ref = attachment(owner, room, alpha)
         observer = chat_connect(member)
         try:
             completed = t07(owner, member, room, alpha, credentials[0], observer)
         finally:
             observer.close()
-        t10(owner, member_id, member, room, alpha, credentials[0], completed)
+        t10(owner, member_id, member, room, alpha, credentials[0], completed, attachment_ref)
+        failover(owner, room, alpha)
         lifecycle(owner, credentials[0])
     finally:
         stop_mock(fixture)
@@ -505,9 +599,16 @@ def run(folder):
 async def main():
     global LOOP
     LOOP = asyncio.get_running_loop()
-    with tempfile.TemporaryDirectory(prefix="v2-m3-fixture-") as folder:
-        async with serve(proxy, "127.0.0.1", 30485, max_size=3_000_000):
-            await asyncio.to_thread(run, Path(folder))
+    with ThreadingHTTPServer(("127.0.0.1", 30484), MockHttpProxy) as gateway:
+        thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="v2-m3-fixture-") as folder:
+                async with serve(proxy, "127.0.0.1", 30485, max_size=3_000_000):
+                    await asyncio.to_thread(run, Path(folder))
+        finally:
+            gateway.shutdown()
+            thread.join()
 
 
 if __name__ == "__main__":

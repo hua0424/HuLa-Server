@@ -65,7 +65,7 @@ class AiclawTasks {
 
     List<Map<String, Object>> deliveries(String message, String actor) {
         return db.queryForList("SELECT * FROM aiclaw_task WHERE message_id=? AND trigger_user_id=?", message, actor)
-                .stream().map(this::view).toList();
+                .stream().filter(this::allowed).map(this::view).toList();
     }
 
     void triggers(String eventId, JsonNode message, Map<String, List<Map<String, Object>>> batches) {
@@ -375,7 +375,7 @@ class AiclawTasks {
                 routes.deliver(eventId, actor, null, "chat.task.updated", outbox.parse(outbox.encode(
                         fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"), "task", view(task)))), batches);
             }
-            if (state != null && (allowed || "DONE".equals(state) && !actor.equals(sender))
+            if (state != null && (allowed || "DONE".equals(state))
                     && (!"BUSY".equals(state) || RUNNING.contains(str(task, "state")))) {
                 routes.deliver(eventId, actor, null, "chat.run.status", outbox.parse(outbox.encode(
                         fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"),
