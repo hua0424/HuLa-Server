@@ -106,6 +106,16 @@ def connect(ticket, endpoint, expected=True, origin=None, first="ws.auth"):
     sock.close()
 
 
+def assert_revoked(sock, meta, client_type):
+    frame = json.loads(sock.recv())
+    assert frame["type"] == "ws.reconnect" and frame["payload"]["reason"] == "SESSION_REVOKED"
+    close = sock.recv_frame()
+    assert close.opcode == websocket.ABNF.OPCODE_CLOSE and struct.unpack("!H", close.data[:2])[0] == 1008
+    log(direction="ws.in", frameType="ws.reconnect", actorId=meta["actorId"], podUid="b", clientType=client_type,
+        connectionEpoch=meta["connectionEpoch"], closeCode=1008, **frame["payload"])
+    sock.close()
+
+
 def ticket(account):
     return http("POST", "/realtime/tickets", body={"channel": "chat"}, account=account)[0]["ticket"]
 
@@ -446,13 +456,7 @@ http("GET", "/auth/session", 401, headers={"Cookie": "aichat_v2_session=" + a1["
 http("GET", "/auth/session", 401, headers={"Authorization": "Bearer " + cookie["Cookie"].split("=", 1)[1]})
 h5_sock, h5_ws_meta = connect(h5_ticket, args.ws_b, origin=args.edge)
 http("POST", "/auth/logout", 204, root=args.http_a, headers=h5_headers)
-revoked = json.loads(h5_sock.recv())
-assert revoked["type"] == "ws.reconnect" and revoked["payload"]["reason"] == "SESSION_REVOKED"
-revoked_close = h5_sock.recv_frame()
-assert revoked_close.opcode == websocket.ABNF.OPCODE_CLOSE and struct.unpack("!H", revoked_close.data[:2])[0] == 1008
-log(direction="ws.in", frameType="ws.reconnect", actorId=h5_ws_meta["actorId"], podUid="b", clientType="H5",
-    connectionEpoch=h5_ws_meta["connectionEpoch"], closeCode=1008, **revoked["payload"])
-h5_sock.close()
+assert_revoked(h5_sock, h5_ws_meta, "H5")
 http("GET", "/auth/session", 401, root=args.edge, headers=cookie)
 
 bad_sock, bad_meta = connect(ticket(a1), args.ws_a, origin="https://tauri.localhost")
@@ -466,7 +470,9 @@ log(frameType="ws.error", errorCode="INVALID_ARGUMENT", closeCode=1008,
 
 original_password = credentials["b2"]["password"]
 temporary_password = secrets.token_urlsafe(24)
+password_sock, password_meta = connect(ticket(b2), args.ws_b)
 http("PUT", "/me/password", 204, {"oldPassword": original_password, "newPassword": temporary_password}, b2)
+assert_revoked(password_sock, password_meta, "WINDOWS")
 http("GET", "/auth/session", 401, account=b2)
 b2_new = http("POST", "/auth/login", body={**credentials["b2"], "password": temporary_password,
                                          "clientType": "ANDROID"})[0]
@@ -508,6 +514,16 @@ if args.compose_project:
              headers={"X-Forwarded-For": fake_ip, "X-Aichat-Client-IP": fake_ip, "X-Aichat-Proxy-Secret": "forged"})
         forged_key = "aichat:v2:rl:login:" + hashlib.sha256(fake_ip.encode()).hexdigest()
         assert compose("exec", "-T", "redis", "redis-cli", "EXISTS", forged_key).strip() == "0"
+    edge_loopback_key = "aichat:v2:rl:login:" + hashlib.sha256(b"127.0.0.1").hexdigest()
+    before_edge = int(compose("exec", "-T", "redis", "redis-cli", "GET", edge_loopback_key).strip() or "0")
+    probe_body = json.dumps({"username": "m1-nonexistent-" + run, "password": "synthetic-not-a-credential",
+                             "clientType": "WINDOWS"})
+    compose("exec", "-T", "nginx", "sh", "-c",
+            'wget -q -O /dev/null --header="Content-Type: application/json" --post-data="$1" '
+            'http://127.0.0.1:8088/api/v2/auth/login || test "$?" = 1', "probe", probe_body)
+    after_edge = int(compose("exec", "-T", "redis", "redis-cli", "GET", edge_loopback_key).strip() or "0")
+    assert after_edge == before_edge + 1
+    log(scenario="proxy_rate_limit", edgeAddress="127.0.0.1", trustedAddressUsed=True, directSpoofAccepted=False)
     for internal, body in (("deliver-batch", {"items": []}), ("kick", {"actorId": a1["account"]["id"]})):
         for authorization in ({}, {"X-Aichat-Internal": "forged"}):
             request = urllib.request.Request(args.http_a + "/internal/v2/ws/" + internal, json.dumps(body).encode(),
