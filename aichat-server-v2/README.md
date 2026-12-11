@@ -55,7 +55,7 @@ MinIO 冒烟复用同一个存储适配器。将 `AICHAT_STORAGE_ENDPOINT` 指�
 scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 ```
 
-使用空白 Compose 项目和独立端口时，通过脚本的 `--edge`、`--http-a`、`--http-b`、`--ws-a` 和 `--ws-b` 指定入口。故障验收可附加 `--compose-project v2-537-verify --compose-env /临时目录/v2-verify.env`。该模式仅用于一次性环境。它会暂停 Broker、终止副本、短暂安装用于拦截发布回写的 MySQL trigger，并恢复副本。服务端日志和脚本标准输出记录关联标识。凭据单独保存在样本文件中。
+使用空白 Compose 项目和独立端口时，通过脚本的 `--edge`、`--http-a`、`--http-b`、`--ws-a` 和 `--ws-b` 指定入口。故障验收可附加 `--compose-project v2-537-verify --compose-env /临时目录/v2-verify.env`。该模式仅用于一次性环境。它会停止并恢复 Broker、终止并恢复副本，并短暂安装 MySQL trigger 以保留故障时的领取状态。服务端日志和脚本标准输出记录关联标识。凭据单独保存在样本文件中。
 
 ## H5 同源模板
 

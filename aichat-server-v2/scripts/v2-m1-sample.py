@@ -127,8 +127,8 @@ def compose(*command, input_sql=None):
     return result.stdout
 
 
-def start_replica(service):
-    # Start only the selected replica. Broker and one-shot init already belong to this project.
+def start_service(service):
+    # Start only the selected container, preserving its identity and existing dependencies.
     container = compose("ps", "-q", "--all", service).strip()
     if not container or "\n" in container:
         raise AssertionError(f"expected exactly one {service} container")
@@ -208,15 +208,25 @@ def committed_event(replica, message_id):
 def fault_case(after_ack, path, actor, peer):
     scenario = "after_broker_ack" if after_ack else "before_broker_send"
     compose("stop", "replica-b")
-    if after_ack:
-        sql("""
-        CREATE TRIGGER m1_fence_publish BEFORE UPDATE ON outbox_event FOR EACH ROW
-        SET @m1_wait = IF(NEW.status='PUBLISHED' AND OLD.status='CLAIMED',SLEEP(25),0);
-        """)
-    else:
-        compose("pause", "broker")
     stored = None
+    broker_stopped = False
+    trigger_created = False
     try:
+        if not after_ack:
+            compose("stop", "broker")
+            broker_stopped = True
+        fenced_status = "PUBLISHED" if after_ack else "PENDING"
+        sql(f"""
+            DELIMITER $$
+            CREATE TRIGGER m1_fence_publish BEFORE UPDATE ON outbox_event FOR EACH ROW
+            BEGIN
+              IF NEW.status='{fenced_status}' AND OLD.status='CLAIMED' THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='M1 fault leaves the claim in place';
+              END IF;
+            END$$
+            DELIMITER ;
+            """)
+        trigger_created = True
         payload = {"memberEpoch": "1", "kind": "TEXT", "body": {"text": scenario},
                    "clientMessageId": str(uuid.uuid4())}
         stored = http("POST", path + "/messages", 201, payload, actor)[0]["message"]
@@ -234,11 +244,13 @@ def fault_case(after_ack, path, actor, peer):
             victimOutboxStatus=row[1], brokerConfirmed=after_ack)
         compose("kill", "-s", "SIGKILL", "replica-a")
     finally:
-        if after_ack:
-            sql("DROP TRIGGER IF EXISTS m1_fence_publish;")
-        else:
-            compose("unpause", "broker")
-        start_replica("replica-b")
+        try:
+            if trigger_created:
+                sql("DROP TRIGGER IF EXISTS m1_fence_publish;")
+        finally:
+            if broker_stopped:
+                start_service("broker")
+            start_service("replica-b")
 
     until(lambda: ready(args.http_b))
     ws_b, b_meta = connect(http("POST", "/realtime/tickets", body={"channel": "chat"}, account=peer,
@@ -247,7 +259,8 @@ def fault_case(after_ack, path, actor, peer):
         # The relay publishes the claimed event once its 30-second lease expires.
         ws_b.settimeout(50)
         chat_message(ws_b, b_meta, stored, False, "b")
-        until(lambda: event_id in compose("logs", "--no-color", "replica-b"), seconds=15)
+        until(lambda: any("outbox.broker_ack" in line and event_id in line
+                          for line in compose("logs", "--no-color", "replica-b").splitlines()), seconds=15)
         published = until(lambda: sql(f"SELECT event_id,status,payload_json IS NULL FROM outbox_event "
                                       f"WHERE event_id='{event_id}' AND status='PUBLISHED';"), seconds=15)
         row = outbox_row(stored, payload["clientMessageId"], event_id)
@@ -258,7 +271,7 @@ def fault_case(after_ack, path, actor, peer):
             sqlPublished=published.split("\t"), receiptSeconds=int(row[3]), singleRows=row[4:])
     finally:
         ws_b.close()
-        start_replica("replica-a")
+        start_service("replica-a")
         until(lambda: ready(args.http_a))
 
 
@@ -406,6 +419,6 @@ if args.compose_project:
         sock_b.close()
     finally:
         sock.close()
-        start_replica("replica-a")
+        start_service("replica-a")
 log(result="PASS", sampleVersion=run, idempotencyMessageId=first["message"]["messageId"],
     idempotencyClientMessageId=payload["clientMessageId"], A=room["roomId"], B=room_b["roomId"])
