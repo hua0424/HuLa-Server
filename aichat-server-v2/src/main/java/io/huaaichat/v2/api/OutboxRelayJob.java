@@ -34,6 +34,9 @@ class OutboxRelayJob implements SmartLifecycle {
     private static final Logger LOG = LoggerFactory.getLogger(OutboxRelayJob.class);
     private final JdbcTemplate db;
     private final ChatRoutes routes;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private AiclawTasks tasks;
     private final Outbox outbox;
     private final DefaultMQProducer producer;
     private final DefaultMQPushConsumer consumer;
@@ -223,6 +226,14 @@ class OutboxRelayJob implements SmartLifecycle {
                         outbox.parse(outbox.encode(fields("roomId", room, "memberEpoch", row.get("member_epoch").toString(),
                                 "message", view))), batches);
             }
+            if (tasks != null && (event.path("hasTasks").asBoolean() || data.path("mentions").size() > 0)) {
+                tasks.triggers(eventId, data, batches);
+            }
+        } else if (tag.equals("aiclaw.config.updated")) {
+            routes.deliverPlugin(eventId, event.path("aiclawId").asText(), null, tag,
+                    fields("aiclawId", event.path("aiclawId").asText(), "configVersion", event.path("configVersion").asText()), batches);
+        } else if (tag.equals("aiclaw.task.changed") && tasks != null) {
+            tasks.deliverStatus(eventId, event, batches);
         } else if (tag.equals("chat.read.updated") || tag.equals("rooms.changed") || tag.equals("notifications.changed")) {
             routes.deliver(eventId, event.path("actorId").asText(), event.path("sessionId").textValue(),
                     tag, event.path("frame"), batches);

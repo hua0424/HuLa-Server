@@ -244,6 +244,35 @@ class AttachmentsController {
                 : sequence(messageSeq.toString()).compareTo(access.joinAfter()) > 0
                   && (actor.equals(uploader) || !ContactsController.blocked(db, ContactsController.Pair.of(actor, uploader)));
         if (!visible) throw problem(404, "ATTACHMENT_NOT_FOUND");
+        return stream(attachment, request, row);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private AiclawInstances instances;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private AiclawTasks tasks;
+
+    @RequestMapping(path = "/plugin/deliveries/{delivery}/attachments/{attachment}/content",
+            method = {RequestMethod.GET, RequestMethod.HEAD})
+    @org.springframework.transaction.annotation.Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    ResponseEntity<StreamingResponseBody> pluginContent(@PathVariable String delivery, @PathVariable String attachment,
+                                                        HttpServletRequest request) throws IOException {
+        request.setAttribute("attachmentContent", true);
+        String actor = instances.require(request).actor();
+        var task = tasks.findDelivery(identifier(delivery));
+        if (!actor.equals(task.get("target_aiclaw_id")) || !tasks.allowed(task)) {
+            throw problem(404, "ATTACHMENT_NOT_FOUND");
+        }
+        var row = db.queryForList("""
+                SELECT * FROM attachment WHERE id=? AND room_id=? AND message_id=? AND message_seq=?
+                """, identifier(attachment), task.get("room_id"), task.get("message_id"), task.get("message_seq"))
+                .stream().findFirst().orElseThrow(() -> problem(404, "ATTACHMENT_NOT_FOUND"));
+        return stream(attachment, request, row);
+    }
+
+    private ResponseEntity<StreamingResponseBody> stream(String attachment, HttpServletRequest request,
+                                                         Map<String, Object> row) throws IOException {
         if (expired(db, row)) throw problem(410, "ATTACHMENT_EXPIRED");
 
         boolean head = "HEAD".equals(request.getMethod());

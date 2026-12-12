@@ -177,7 +177,7 @@ class DirectRoomsController {
         Collections.reverse(page);
         return fields("roomId", room, "memberEpoch", access.epoch.toString(), "membershipVersion", access.version,
                 "roomLastSeq", access.last.toString(), "readSeq", access.read.toString(), "messages", page,
-                "activeRuns", List.of(), "hasMore", rows.size() > limit);
+                "activeRuns", tasks == null ? List.of() : tasks.activeRuns(room, actor, access.joinAfter), "hasMore", rows.size() > limit);
     }
 
     @PutMapping("/{room}/read-position")
@@ -243,16 +243,35 @@ class DirectRoomsController {
         return sends.execute(status -> commitSend(room, actor, clientId, epoch, pending));
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private AiclawTasks tasks;
+
     private record PendingMessage(String kind, Map<String, Object> payload, String attachment,
                                   List<String> mentions, String reply, String digest) {}
 
     private ResponseEntity<?> commitSend(String room, String actor, String clientId, BigInteger epoch,
                                          PendingMessage pending) {
-        for (String mentioned : pending.mentions.stream().sorted().toList()) {
-            GroupChanges.lockAiclaw(db, mentioned, false);
+        Access candidate = access(room, actor, false, true);
+        List<String> targets = candidate.peer() == null ? pending.mentions()
+                : candidate.aiclawPeer() ? List.of(candidate.peer()) : List.of();
+        boolean directInstanceLocked = candidate.aiclawPeer() && !db.queryForList("""
+                SELECT aiclaw_id FROM aiclaw_instance WHERE aiclaw_id=? FOR UPDATE
+                """, candidate.peer()).isEmpty();
+        if (candidate.peer() == null) {
+            for (String target : targets.stream().sorted().toList()) {
+                GroupChanges.lockAiclaw(db, target, false);
+            }
         }
         Access access = access(room, actor, true, true);
         if (!access.epoch.equals(epoch)) throw problem(409, "MEMBER_EPOCH_STALE");
+        // A changed peer must be resolved in a new transaction before taking any instance lock.
+        if (!java.util.Objects.equals(candidate.peer(), access.peer()) || candidate.aiclawPeer() != access.aiclawPeer()) {
+            throw problem(503, "ROUTE_UNCERTAIN");
+        }
+        if (access.aiclawPeer()) {
+            if (!access.aiclawAvailable()) throw problem(404, "USER_NOT_FOUND");
+            if (!directInstanceLocked) throw problem(503, "ROUTE_UNCERTAIN");
+        }
 
         BigInteger seq = access.last.add(BigInteger.ONE);
         String messageId = id("m_");
@@ -275,8 +294,9 @@ class DirectRoomsController {
             var existing = db.query("SELECT m.* FROM chat_message m WHERE id=?", (rs, row) -> message(rs, clientId),
                     old.get("message_id")).stream().findFirst().orElse(null);
             return ResponseEntity.ok(result(old.get("message_id").toString(), old.get("seq").toString(),
-                    clientId, time(old.get("committed_at")), existing));
+                    clientId, time(old.get("committed_at")), existing, actor));
         }
+        if (access.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
         var payload = pending.attachment == null ? pending.payload
                 : AttachmentsController.bind(db, pending.attachment, room, actor, epoch, pending.kind, messageId, seq);
         if (pending.reply != null && db.queryForObject("""
@@ -309,14 +329,17 @@ class DirectRoomsController {
         var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
                 "kind", pending.kind, "body", payload, "mentions", pending.mentions, "inReplyTo", pending.reply,
                 "committedAt", time(committed), "clientMessageId", clientId);
-        outbox.append("chat.message.committed", room, fields("roomId", room, "message", message));
-        return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message));
+        if (tasks != null && !targets.isEmpty()) tasks.enqueue(room, actor, epoch, messageId, seq, targets);
+        var event = fields("roomId", room, "message", message);
+        if (access.aiclawPeer()) event.put("hasTasks", true);
+        outbox.append("chat.message.committed", room, event);
+        return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message, actor));
     }
 
-    private static Map<String, Object> result(String messageId, String seq, String clientId, String committed,
-                                               Map<String, Object> message) {
+    private Map<String, Object> result(String messageId, String seq, String clientId, String committed,
+                                               Map<String, Object> message, String actor) {
         return fields("receipt", fields("messageId", messageId, "seq", seq, "clientMessageId", clientId,
-                "committedAt", committed), "message", message, "deliveries", List.of());
+                "committedAt", committed), "message", message, "deliveries", tasks == null ? List.of() : tasks.deliveries(messageId, actor));
     }
 
     private List<Map<String, Object>> page(String room, String actor, Object joinAfter, BigInteger before, int count) {
@@ -353,17 +376,22 @@ class DirectRoomsController {
         }
         return db.query("""
                 SELECT r.last_seq,r.membership_version,m.member_epoch,m.join_after_seq,m.read_seq,
+                  peer.user_id AS direct_peer,peer_account.account_type='AICLAW' AS aiclaw_peer,
+                  (peer_account.status='ACTIVE' AND EXISTS (SELECT 1 FROM aiclaw_instance i
+                   WHERE i.aiclaw_id=peer.user_id AND i.enabled=1 AND i.deleted_at IS NULL)) AS aiclaw_available,
                   EXISTS (SELECT 1 FROM user_block b WHERE
                    (b.blocker_id=m.user_id AND b.blocked_id=peer.user_id) OR
                    (b.blocked_id=m.user_id AND b.blocker_id=peer.user_id)) AS blocked
                 FROM room r JOIN room_member m ON m.room_id=r.id AND m.user_id=? AND m.active=1
                 LEFT JOIN room_member peer ON r.room_type='DIRECT' AND peer.room_id=r.id AND peer.user_id<>m.user_id AND peer.active=1
+                LEFT JOIN account peer_account ON peer_account.id=peer.user_id
                 WHERE r.id=? AND (r.room_type='GROUP' OR peer.user_id IS NOT NULL)
                 """, (rs, index) -> {
             if (rs.getBoolean("blocked")) throw sending ? problem(403, "USER_BLOCKED") : problem(404, "ROOM_FORBIDDEN");
             return new Access(new BigInteger(rs.getString("member_epoch")),
                     new BigInteger(rs.getString("join_after_seq")), new BigInteger(rs.getString("read_seq")),
-                    new BigInteger(rs.getString("last_seq")), rs.getString("membership_version"));
+                    new BigInteger(rs.getString("last_seq")), rs.getString("membership_version"),
+                    rs.getString("direct_peer"), rs.getBoolean("aiclaw_peer"), rs.getBoolean("aiclaw_available"));
         }, actor, room)
                 .stream().findFirst().orElseThrow(() -> problem(404, "ROOM_FORBIDDEN"));
     }
@@ -381,5 +409,6 @@ class DirectRoomsController {
         return Boolean.TRUE.equals(value) || value instanceof Number number && number.intValue() != 0;
     }
 
-    record Access(BigInteger epoch, BigInteger joinAfter, BigInteger read, BigInteger last, String version) {}
+    record Access(BigInteger epoch, BigInteger joinAfter, BigInteger read, BigInteger last, String version,
+                  String peer, boolean aiclawPeer, boolean aiclawAvailable) {}
 }

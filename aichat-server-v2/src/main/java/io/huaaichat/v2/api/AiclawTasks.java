@@ -1,0 +1,439 @@
+package io.huaaichat.v2.api;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.*;
+
+import static io.huaaichat.v2.api.ChatApi.*;
+
+@RestController
+class AiclawTasks {
+    private static final Set<String> RESULTS = Set.of("COMPLETED", "FAILED", "NO_REPLY", "CANCELLED");
+    private static final Set<String> RUNNING = Set.of("QUEUED", "RUNNING", "UNKNOWN_AFTER_RESTART");
+    private final JdbcTemplate db;
+    private final ChatRoutes routes;
+    private final HumanSession humans;
+    private final AiclawInstances instances;
+    private final Outbox outbox;
+    private final StringRedisTemplate redis;
+
+    AiclawTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, AiclawInstances instances,
+                Outbox outbox, StringRedisTemplate redis) {
+        this.db = db;
+        this.routes = routes;
+        this.humans = humans;
+        this.instances = instances;
+        this.outbox = outbox;
+        this.redis = redis;
+    }
+
+    void enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq, List<String> mentions) {
+        for (String actor : mentions) {
+            var instance = instances.row(actor, false);
+            if (!AiclawInstances.enabled(instance)) continue;
+            String epoch = (String) instance.get("active_connection_epoch");
+            String state = "OFFLINE";
+            try {
+                var route = routes.pluginRoute(actor);
+                if (route != null) state = Objects.equals(epoch, route.path("connectionEpoch").textValue())
+                        ? "PENDING_HANDOVER" : "ROUTE_UNCERTAIN";
+            } catch (DataAccessException unavailable) {
+                state = "ROUTE_UNCERTAIN";
+            }
+            Object targetEpoch = db.queryForObject("SELECT member_epoch FROM room_member WHERE room_id=? AND user_id=?",
+                    BigInteger.class, room, actor);
+            db.update("""
+                    INSERT INTO aiclaw_task(delivery_id,room_id,message_id,message_seq,trigger_user_id,trigger_member_epoch,
+                      target_aiclaw_id,target_member_epoch,expected_connection_epoch,handover_deadline,state,created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,IF(?='PENDING_HANDOVER',UTC_TIMESTAMP(3)+INTERVAL 60 SECOND,NULL),
+                      ?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """, id("d_"), room, message, seq, sender, senderEpoch, actor, targetEpoch,
+                    state.equals("PENDING_HANDOVER") ? epoch : null, state, state);
+        }
+    }
+
+    List<Map<String, Object>> deliveries(String message, String actor) {
+        return db.queryForList("SELECT * FROM aiclaw_task WHERE message_id=? AND trigger_user_id=?", message, actor)
+                .stream().filter(this::allowed).map(this::view).toList();
+    }
+
+    void triggers(String eventId, JsonNode message, Map<String, List<Map<String, Object>>> batches) {
+        for (var task : db.queryForList("""
+                SELECT * FROM aiclaw_task WHERE message_id=? AND state='PENDING_HANDOVER'
+                  AND handover_deadline>=UTC_TIMESTAMP(3)
+                """, message.path("messageId").asText())) {
+            String actor = str(task, "target_aiclaw_id");
+            var instance = instances.row(actor, false);
+            String expected = str(task, "expected_connection_epoch");
+            if (!AiclawInstances.enabled(instance) || !expected.equals(instance.get("active_connection_epoch"))
+                    || !allowed(task)) continue;
+            var view = message.deepCopy();
+            if (view instanceof com.fasterxml.jackson.databind.node.ObjectNode node) node.remove("clientMessageId");
+            routes.deliverPlugin(eventId, actor, expected, "aiclaw.trigger",
+                    fields("deliveryId", task.get("delivery_id"), "roomId", task.get("room_id"),
+                            "targetAiclawId", actor, "connectionEpoch", expected,
+                            "handoverDeadline", DirectRoomsController.time(task.get("handover_deadline")),
+                            "triggerUserId", task.get("trigger_user_id"), "configVersion",
+                            instance.get("config_version").toString(), "message", view), batches);
+        }
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Map<String, Object> receipt(ChatRoutes.Connection conn, JsonNode data, boolean query) {
+        String delivery = identifier(data, "deliveryId");
+        var base = find("delivery_id", delivery, false);
+        if (!conn.actor().equals(base.get("target_aiclaw_id"))) return receipt(delivery, null);
+        instances.row(conn.actor(), true);
+        if (!routes.currentPlugin(conn)) return receipt(delivery, null);
+        if (query) {
+            var task = find("delivery_id", delivery, false);
+            return receipt(delivery, allowed(task) && !"REJECTED_PERMISSION".equals(task.get("state"))
+                    ? str(task, "run_id") : null);
+        }
+        if (!conn.epoch().equals(identifier(data, "connectionEpoch"))
+                || !conn.epoch().equals(base.get("expected_connection_epoch"))) return receipt(delivery, null);
+        lockRoom(str(base, "room_id"));
+        var task = find("delivery_id", delivery, true);
+        if (!allowed(task)) {
+            reject(task);
+            return receipt(delivery, null);
+        }
+        if ("REJECTED_PERMISSION".equals(task.get("state"))) return receipt(delivery, null);
+        String prior = str(task, "run_id");
+        if (prior != null) return receipt(delivery, prior);
+        String run = id("run_");
+        int accepted = db.update("""
+                UPDATE aiclaw_task SET run_id=?,state='QUEUED',state_version=state_version+1,
+                  accepted_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                WHERE delivery_id=? AND state='PENDING_HANDOVER' AND handover_deadline>=UTC_TIMESTAMP(3)
+                """, run, delivery);
+        if (accepted == 0) return receipt(delivery, null);
+        changed(find("delivery_id", delivery, false), "BUSY");
+        return receipt(delivery, run);
+    }
+
+    private static Map<String, Object> receipt(String delivery, String run) {
+        return run == null ? fields("deliveryId", delivery, "state", "NOT_FOUND")
+                : fields("deliveryId", delivery, "state", "RECEIVED", "runId", run);
+    }
+
+    boolean allowed(Map<String, Object> task) {
+        if (task.isEmpty()) return false;
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM room_member h JOIN room_member p ON p.room_id=h.room_id
+                  JOIN account ha ON ha.id=h.user_id AND ha.status='ACTIVE'
+                  JOIN account pa ON pa.id=p.user_id AND pa.status='ACTIVE'
+                  JOIN aiclaw_instance i ON i.aiclaw_id=p.user_id AND i.enabled=1 AND i.deleted_at IS NULL
+                  WHERE h.room_id=? AND h.user_id=? AND h.member_epoch=? AND h.active=1 AND h.join_after_seq<?
+                    AND p.user_id=? AND p.member_epoch=? AND p.active=1 AND p.join_after_seq<?
+                    AND NOT EXISTS(SELECT 1 FROM user_block b WHERE
+                        (b.blocker_id=h.user_id AND b.blocked_id=p.user_id) OR
+                        (b.blocker_id=p.user_id AND b.blocked_id=h.user_id)))
+                """, Boolean.class, task.get("room_id"), task.get("trigger_user_id"), task.get("trigger_member_epoch"),
+                task.get("message_seq"), task.get("target_aiclaw_id"), task.get("target_member_epoch"), task.get("message_seq")));
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void heartbeat(ChatRoutes.Connection conn, JsonNode input) {
+        String run = identifier(input, "runId");
+        String state = text(input, "state", 32, true);
+        if (!conn.epoch().equals(identifier(input, "connectionEpoch")) || !Set.of("QUEUED", "RUNNING").contains(state)) return;
+        var base = find("run_id", run, false);
+        if (!conn.actor().equals(base.get("target_aiclaw_id"))) return;
+        instances.row(conn.actor(), true);
+        if (!routes.currentPlugin(conn)) return;
+        lockRoom(str(base, "room_id"));
+        var task = find("run_id", run, true);
+        if (!RUNNING.contains(str(task, "state"))) return;
+        if (!allowed(task)) {
+            reject(task);
+            return;
+        }
+        if ("RUNNING".equals(state) && "QUEUED".equals(task.get("state"))) {
+            db.update("""
+                    UPDATE aiclaw_task SET state='RUNNING',state_version=state_version+1,updated_at=UTC_TIMESTAMP(3)
+                    WHERE run_id=?
+                    """, run);
+            changed(find("run_id", run, false), null);
+        }
+        redis.execute(org.springframework.data.redis.core.script.RedisScript.of("""
+                redis.call('HINCRBY', KEYS[1], 'progressSeq', 1)
+                redis.call('HSET', KEYS[1], 'state', ARGV[1], 'lastHeartbeatAt', ARGV[2])
+                return redis.call('EXPIRE', KEYS[1], 86400)
+                """, Long.class), List.of("aichat:v2:runhb:" + run), state, HumanSession.time(Instant.now()));
+    }
+
+    @PostMapping("/api/v2/plugin/runs/{run}/result")
+    @Transactional(isolation = Isolation.READ_COMMITTED, noRollbackFor = ChatApi.Problem.class)
+    Map<String, Object> result(@PathVariable String run, @RequestBody JsonNode input, HttpServletRequest request) {
+        var session = instances.require(request);
+        return finish(identifier(run), session.actor(), session.id(), identifier(input, "connectionEpoch"), input, null);
+    }
+
+    @PostMapping("/api/v2/rooms/{room}/aiclaw-tasks/status")
+    @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
+    Map<String, Object> status(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
+        String actor = humans.require(request).userId();
+        DirectRoomsController.access(db, identifier(room), actor, false, false);
+        var messages = input.path("messageIds");
+        if (!messages.isArray() || messages.size() > 50) throw problem(400, "INVALID_ARGUMENT");
+        var items = new ArrayList<Map<String, Object>>();
+        var unique = new LinkedHashSet<String>();
+        messages.forEach(message -> unique.add(identifier(message.textValue())));
+        for (String message : unique) {
+            db.queryForList("""
+                    SELECT * FROM aiclaw_task WHERE message_id=? AND room_id=? AND trigger_user_id=?
+                    """, message, room, actor).stream().filter(this::allowed).map(this::view).forEach(items::add);
+        }
+        return fields("items", items);
+    }
+
+    List<Map<String, Object>> activeRuns(String room, String actor, BigInteger after) {
+        return db.queryForList("""
+                SELECT t.* FROM aiclaw_task t
+                WHERE room_id=? AND message_seq>? AND state IN ('QUEUED','RUNNING','UNKNOWN_AFTER_RESTART')
+                  AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                    (b.blocker_id=? AND b.blocked_id IN (t.trigger_user_id,t.target_aiclaw_id)) OR
+                    (b.blocked_id=? AND b.blocker_id IN (t.trigger_user_id,t.target_aiclaw_id)))
+                """, room, after, actor, actor).stream().filter(this::allowed)
+                .map(t -> fields("messageId", t.get("message_id"), "targetAiclawId", t.get("target_aiclaw_id"),
+                        "state", "BUSY")).toList();
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.transaction.PlatformTransactionManager transactions;
+
+    @PostMapping("/api/v2/rooms/{room}/runs/{run}/refresh")
+    Map<String, Object> refresh(@PathVariable String room, @PathVariable String run, HttpServletRequest request) {
+        String owner = humans.require(request).userId();
+        var task = find("run_id", identifier(run), false);
+        if (!identifier(room).equals(task.get("room_id")) || !owner.equals(task.get("trigger_user_id")) || !allowed(task)) {
+            throw problem(404, "RUN_NOT_FOUND");
+        }
+        if (!RUNNING.contains(str(task, "state"))) return outcome(task);
+        String actor = str(task, "target_aiclaw_id");
+        var response = routes.pluginRpc(actor, "run.query", fields("runId", run));
+        if (!run.equals(response.payload().path("runId").textValue())) throw problem(503, "RUN_QUERY_INTERRUPTED");
+        var tx = new org.springframework.transaction.support.TransactionTemplate(transactions);
+        tx.setIsolationLevel(Isolation.READ_COMMITTED.value());
+        var result = tx.execute(status -> {
+            try {
+                return finish(run, actor, null, response.epoch(), response.payload(), owner);
+            } catch (ChatApi.Problem failure) {
+                if (failure.status != 404) throw failure;
+                return null;
+            }
+        });
+        if (result == null) throw problem(404, "RUN_NOT_FOUND");
+        return result;
+    }
+
+    private Map<String, Object> finish(String run, String actor, String session, String epoch, JsonNode input, String owner) {
+        var base = find("run_id", run, false);
+        if (!actor.equals(base.get("target_aiclaw_id")) || owner != null && !owner.equals(base.get("trigger_user_id"))) {
+            throw problem(404, "RUN_NOT_FOUND");
+        }
+        var instance = instances.row(actor, true);
+        if (!AiclawInstances.enabled(instance) || !epoch.equals(instance.get("active_connection_epoch"))
+                || session != null && instances.byId(session) == null) throw problem(404, "RUN_NOT_FOUND");
+        String room = str(base, "room_id");
+        BigInteger last = lockRoom(room);
+        var task = find("run_id", run, true);
+        if (!allowed(task)) {
+            reject(task);
+            throw problem(404, "RUN_NOT_FOUND");
+        }
+        String state = text(input, "state", 32, true);
+        String previous = str(task, "state");
+        if (!RESULTS.contains(state)) {
+            if (!"UNKNOWN_AFTER_RESTART".equals(state) && (owner == null || !RUNNING.contains(state))) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            if ("UNKNOWN_AFTER_RESTART".equals(state) && RUNNING.contains(previous) && !state.equals(previous)) {
+                db.update("""
+                        UPDATE aiclaw_task SET state=?,state_version=state_version+1,updated_at=UTC_TIMESTAMP(3)
+                        WHERE run_id=?
+                        """, state, run);
+                task = find("run_id", run, false);
+                changed(task, null);
+            }
+            return outcome(task);
+        }
+        String failure = "FAILED".equals(state) ? text(input, "failureCode", 64, true) : null;
+        String summary = "FAILED".equals(state) ? text(input, "failureSummary", 256, false) : null;
+        String body = "";
+        if ("COMPLETED".equals(state)) {
+            JsonNode result = input.path("result");
+            if (!"TEXT".equals(result.path("kind").textValue())) throw problem(400, "INVALID_ARGUMENT");
+            body = text(result.path("body"), "text", 262144, true).replace("\r\n", "\n");
+            if (body.getBytes(StandardCharsets.UTF_8).length > 262144 || !StandardCharsets.UTF_8.newEncoder().canEncode(body)) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+        }
+        String digest = hash(state + "\n" + (failure == null ? body : failure));
+        if (!RUNNING.contains(previous)) {
+            if (!digest.equals(task.get("result_digest"))) throw problem(409, "RUN_RESULT_CONFLICT");
+            return outcome(task);
+        }
+        String reply = null;
+        BigInteger seq = null;
+        if ("COMPLETED".equals(state)) {
+            reply = id("m_");
+            seq = last.add(BigInteger.ONE);
+            publishReply(task, reply, seq, run, body);
+        }
+        db.update("""
+                UPDATE aiclaw_task SET state=?,state_version=state_version+1,reply_message_id=?,reply_seq=?,
+                  result_digest=?,failure_code=?,failure_summary=?,finished_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                WHERE run_id=?
+                """, state, reply, seq, digest, failure, summary, run);
+        task = find("run_id", run, false);
+        changed(task, "DONE");
+        return outcome(task);
+    }
+
+    private void publishReply(Map<String, Object> task, String reply, BigInteger seq, String run, String text) {
+        Object room = task.get("room_id");
+        Object actor = task.get("target_aiclaw_id");
+        Object trigger = task.get("message_id");
+        Timestamp now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
+        var body = fields("text", text);
+        db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, now, room);
+        db.update("""
+                INSERT INTO chat_message(id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
+                  in_reply_to,source_run_id,committed_at)
+                VALUES (?,?,?,?,'AICLAW','TEXT',?,'[]',?,?,?)
+                """, reply, room, seq, actor, outbox.encode(body), trigger, run, now);
+        outbox.append("chat.message.committed", room.toString(), fields("roomId", room, "message",
+                fields("messageId", reply, "seq", seq.toString(), "senderId", actor, "senderType", "AICLAW",
+                        "kind", "TEXT", "body", body, "mentions", List.of(), "inReplyTo", trigger,
+                        "committedAt", DirectRoomsController.time(now))));
+    }
+
+    private void reject(Map<String, Object> task) {
+        String state = str(task, "state");
+        if (!RUNNING.contains(state) && !"PENDING_HANDOVER".equals(state)) return;
+        String delivery = str(task, "delivery_id");
+        db.update("""
+                UPDATE aiclaw_task SET state='REJECTED_PERMISSION',state_version=state_version+1,
+                  finished_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE delivery_id=?
+                """, delivery);
+        changed(find("delivery_id", delivery, false), RUNNING.contains(state) ? "DONE" : null);
+    }
+
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 60000)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void expire() {
+        for (String actor : db.queryForList("""
+                SELECT DISTINCT target_aiclaw_id FROM aiclaw_task
+                WHERE state='PENDING_HANDOVER' AND handover_deadline<UTC_TIMESTAMP(3)
+                ORDER BY target_aiclaw_id LIMIT 16
+                """, String.class)) {
+            instances.row(actor, true);
+            for (String delivery : db.queryForList("""
+                    SELECT delivery_id FROM aiclaw_task WHERE target_aiclaw_id=? AND state='PENDING_HANDOVER'
+                      AND handover_deadline<UTC_TIMESTAMP(3) LIMIT 64
+                    """, String.class, actor)) {
+                if (db.update("""
+                        UPDATE aiclaw_task SET state='DELIVERY_EXPIRED',state_version=state_version+1,
+                          finished_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                        WHERE delivery_id=? AND state='PENDING_HANDOVER' AND handover_deadline<UTC_TIMESTAMP(3)
+                        """, delivery) != 0) changed(find("delivery_id", delivery, false), null);
+            }
+        }
+    }
+
+    void deliverStatus(String eventId, JsonNode event, Map<String, List<Map<String, Object>>> batches) {
+        var task = find("delivery_id", event.path("deliveryId").asText(), false);
+        if (task.isEmpty()) return;
+        String room = str(task, "room_id");
+        String sender = str(task, "trigger_user_id");
+        String target = str(task, "target_aiclaw_id");
+        boolean allowed = allowed(task);
+        String state = event.path("status").textValue();
+        for (var row : db.queryForList("""
+                SELECT m.user_id,m.member_epoch FROM room_member m JOIN account a ON a.id=m.user_id
+                WHERE m.room_id=? AND m.active=1 AND m.join_after_seq<? AND a.status='ACTIVE' AND a.account_type='HUMAN'
+                  AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                    (b.blocker_id=m.user_id AND b.blocked_id IN (?,?)) OR
+                    (b.blocked_id=m.user_id AND b.blocker_id IN (?,?)))
+                """, room, task.get("message_seq"), sender, target, sender, target)) {
+            String actor = str(row, "user_id");
+            String epoch = row.get("member_epoch").toString();
+            if (actor.equals(sender) && allowed) {
+                routes.deliver(eventId, actor, null, "chat.task.updated", outbox.parse(outbox.encode(
+                        fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"), "task", view(task)))), batches);
+            }
+            if (state != null && (allowed || "DONE".equals(state))
+                    && (!"BUSY".equals(state) || RUNNING.contains(str(task, "state")))) {
+                routes.deliver(eventId, actor, null, "chat.run.status", outbox.parse(outbox.encode(
+                        fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"),
+                                "targetAiclawId", target, "state", state, "version", event.path("version").asText()))), batches);
+            }
+        }
+    }
+
+    private void changed(Map<String, Object> task, String status) {
+        outbox.append("aiclaw.task.changed", str(task, "room_id"), fields("deliveryId", task.get("delivery_id"),
+                "status", status, "version", task.get("state_version").toString()));
+    }
+
+    Map<String, Object> findDelivery(String delivery) {
+        return find("delivery_id", delivery, false);
+    }
+
+    private Map<String, Object> find(String column, String id, boolean lock) {
+        return db.queryForList("SELECT * FROM aiclaw_task WHERE " + column + "=?" + (lock ? " FOR UPDATE" : ""), id)
+                .stream().findFirst().orElseGet(Map::of);
+    }
+
+    private BigInteger lockRoom(String room) {
+        return db.queryForObject("SELECT last_seq FROM room WHERE id=? FOR UPDATE", BigInteger.class, room);
+    }
+
+    private Map<String, Object> view(Map<String, Object> task) {
+        String state = str(task, "state");
+        String run = str(task, "run_id");
+        String heartbeat = null;
+        if (run != null && RUNNING.contains(state)) {
+            try {
+                heartbeat = (String) redis.opsForHash().get("aichat:v2:runhb:" + run, "lastHeartbeatAt");
+            } catch (DataAccessException unavailable) {
+                // The task ledger remains readable during a Redis outage.
+            }
+        }
+        Object accepted = task.get("accepted_at");
+        Instant latest = heartbeat != null ? Instant.parse(heartbeat)
+                : accepted == null ? null : Instant.parse(DirectRoomsController.time(accepted));
+        return fields("deliveryId", task.get("delivery_id"), "messageId", task.get("message_id"),
+                "targetAiclawId", task.get("target_aiclaw_id"), "state", state,
+                "version", task.get("state_version").toString(), "runId", run, "lastHeartbeatAt", heartbeat,
+                "awaitingConfirmation", RUNNING.contains(state) && latest != null && latest.plusSeconds(180).isBefore(Instant.now()),
+                "replyMessageId", task.get("reply_message_id"), "failureCode", task.get("failure_code"),
+                "failureSummary", task.get("failure_summary"));
+    }
+
+    private Map<String, Object> outcome(Map<String, Object> task) {
+        String state = str(task, "state");
+        return fields("runId", task.get("run_id"), "state", state, "roomId", task.get("room_id"),
+                "inReplyTo", task.get("message_id"), "terminal", !RUNNING.contains(state),
+                "replyMessageId", task.get("reply_message_id"),
+                "replySeq", Objects.toString(task.get("reply_seq"), null), "failureCode", task.get("failure_code"),
+                "failureSummary", task.get("failure_summary"));
+    }
+
+    private static String str(Map<String, Object> row, String column) {
+        return (String) row.get(column);
+    }
+}
