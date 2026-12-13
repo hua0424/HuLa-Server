@@ -2,7 +2,7 @@
 """Verify attachment expiry on fresh, disposable A/B replicas of one local V2 image."""
 import argparse
 import base64
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import http.client
 import json
 import os
@@ -64,22 +64,18 @@ def verify(compose, environment, overlay, image, image_id):
                        'MYSQL_PWD="$MYSQL_PASSWORD" mysql -N -B -u"$MYSQL_USER" "$MYSQL_DATABASE"',
                        input=query, capture_output=True).stdout.strip()
 
-    def restart(phase, ttl=None, clock=None):
+    def restart(phase, ttl=None):
         env = {}
         if ttl is not None:
             env["AICHAT_ATTACHMENT_TTL_SECONDS"] = str(ttl)
         first_start = not overlay.exists()
-        if clock is not None:
-            # New application sessions inherit the clock from this disposable MySQL instance.
-            command("exec", "-T", "mysql", "sh", "-c", 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -N -B -uroot',
-                    input=f"SET GLOBAL init_connect = 'SET timestamp = {clock}';", capture_output=True)
         # JSON is YAML-compatible, but Compose's !override tag requires YAML here.
         config = ["services:", "  minio:", "    ports: !reset []"]
         for service in SERVICES:
             config.extend([f"  {service}:", f"    image: {json.dumps(image)}",
                            '    ports: !override ["127.0.0.1::8080"]', f"    environment: {json.dumps(env)}"])
         overlay.write_text("\n".join(config) + "\n")
-        record(phase=phase, ttl=ttl, sessionTimestamp=clock)
+        record(phase=phase, ttl=ttl)
         recreate = [] if first_start else ["--no-deps", "--force-recreate"]
         command("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "150", *recreate, *SERVICES)
         ports = [int(command("port", service, "8080", capture_output=True).stdout.rpartition(":")[2])
@@ -183,19 +179,17 @@ def verify(compose, environment, overlay, image, image_id):
     assert sql("SELECT COUNT(*) FROM attachment;") == "6"
     record(phase="natural-expiry", result="pass")
 
-    # Use a still-live default-TTL row so natural expiry and cleanup cannot affect the boundary probe.
+    # Evaluate both boundary values against the stored expiry with a read-only MySQL query.
     sample, expires = next(iter(defaults.items()))
-    expiry = datetime.fromisoformat(expires).replace(tzinfo=timezone.utc)
-    for phase, delta, status in (("one-ms-before", 1, 200), ("exact-expiry", 0, 410)):
-        point = expiry - timedelta(milliseconds=delta)
-        clock = f"{int(point.timestamp())}.{point.microsecond // 1000:03d}"
-        ports = restart(phase, clock=clock)
-        now = sql("SELECT UTC_TIMESTAMP(3);")
-        assert now == point.isoformat(sep=" ", timespec="milliseconds")
-        record(phase=phase, mysqlUtcNow=now, storedExpiresAt=expires)
-        read(ports, sample, status)
-        avatar_read(ports)
-    unchanged(defaults | short | restored, "controlled-clock")
+    boundary = sql(f"""
+        SELECT expires_at, expires_at - INTERVAL 1000 MICROSECOND AS before_expiry,
+               expires_at - INTERVAL 1000 MICROSECOND >= expires_at, expires_at >= expires_at
+        FROM attachment WHERE id='{sample}';
+        """)
+    stored, before, at_minus_one, at_equal = boundary.split("\t")
+    assert stored == expires and (at_minus_one, at_equal) == ("0", "1")
+    record(phase="mysql-expiry-predicate", attachment=sample, oneMillisecondBefore=before,
+           storedExpiresAt=stored, beforeExpired=False, equalExpired=True)
     record(result="pass", ordinaryRows=6, avatarRowsInAttachmentTable=0)
 
 

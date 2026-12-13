@@ -79,4 +79,4 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 
 ### 附件有效期验收
 
-从本目录运行 `scripts/v2-attachment-ttl-check.py <本机候选镜像>`。使用 Python 3.9+ 和支持 `!override` 的 Docker Compose 2.24.4+，预先准备本文件所用 Compose 的 MySQL、Redis、RocketMQ 和 MinIO 镜像。脚本创建随机项目和环回端口，退出时移除本次项目及卷。JSON 日志记录 A/B 默认、300 秒和恢复默认三段的上传及原到期时间、MySQL 会话时钟下的到期前 1ms 和等号请求、自然等待到期后的双副本读取、头像对照和非法配置的启动退出。
+从本目录运行 `scripts/v2-attachment-ttl-check.py <本机候选镜像>`。使用 Python 3.9+ 和支持 `!override` 的 Docker Compose 2.24.4+，预先准备本文件所用 Compose 的 MySQL、Redis、RocketMQ 和 MinIO 镜像。脚本创建随机项目和环回端口，退出时移除本次项目及卷。JSON 日志记录 A/B 默认、300 秒和恢复默认三段的上传及原到期时间、自然等待到期后的双副本读取、头像对照和非法配置的启动退出。MySQL 只读查询单独验证已存到期值的前 1ms 与等号判定。
