@@ -5,6 +5,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.apache.tomcat.util.http.fileupload.FileUpload;
 import org.apache.tomcat.util.http.fileupload.MultipartStream;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.ContentDisposition;
@@ -55,9 +56,19 @@ class AttachmentsController {
     private final HumanSession sessions;
     private final ObjectStoragePort storage;
     private final TransactionTemplate transactions;
+    private final int attachmentTtlSeconds;
 
     AttachmentsController(JdbcTemplate db, HumanSession sessions, ObjectStoragePort storage,
-                          PlatformTransactionManager manager) {
+                          PlatformTransactionManager manager,
+                          @Value("${aichat.attachment.ttl-seconds}") String ttlSeconds) {
+        try {
+            attachmentTtlSeconds = Integer.parseInt(ttlSeconds);
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException("aichat.attachment.ttl-seconds must be a positive 32-bit integer", invalid);
+        }
+        if (attachmentTtlSeconds <= 0) {
+            throw new IllegalArgumentException("aichat.attachment.ttl-seconds must be a positive 32-bit integer");
+        }
         this.db = db;
         this.sessions = sessions;
         this.storage = storage;
@@ -121,9 +132,10 @@ class AttachmentsController {
                 db.update("""
                         INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,
                           content_type,byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
-                        VALUES (?,?,?,?,?,?,?,?,?,'UPLOADED',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL 72 HOUR,
+                        VALUES (?,?,?,?,?,?,?,?,?,'UPLOADED',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL ? SECOND,
                           UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                        """, attachment, objectKey, room, actor, epoch, filename, mediaType, file.count, hash);
+                        """, attachment, objectKey, room, actor, epoch, filename, mediaType, file.count, hash,
+                        attachmentTtlSeconds);
                 var record = db.queryForMap("SELECT * FROM attachment WHERE id=?", attachment);
                 return ResponseEntity.status(201).body(projection(record));
             });

@@ -25,6 +25,8 @@ Compose 使用独立的 `aichat-v2-dev` 项目、桥接网络与命名卷。MySQ
 
 脱离 Compose 运行镜像时，通过 `SERVER_PORT` 和 `AICHAT_WS_PORT` 设置监听端口，通过 `AICHAT_INSTANCE_ID` 标记副本。配置 `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD`，以及 `AICHAT_STORAGE_ENDPOINT`、`AICHAT_STORAGE_ACCESS_KEY`、`AICHAT_STORAGE_SECRET_KEY`、`AICHAT_STORAGE_BUCKET`。应用桶由环境预先创建，权限限定在该桶及 `attachments/`、`avatars/`。Compose 为 Flyway 配置启动连接重试，适用于数据库初次就绪期间的短暂连接失败。测试机的专用 MySQL 空库、源 IP 限制、MinIO 地址及凭据由联调环境提供。
 
+普通房间附件的有效期由 `AICHAT_ATTACHMENT_TTL_SECONDS` 设置，默认 `259200`（72 小时）。应用启动时要求该值为 `1` 至 `2147483647` 的十进制整数。联调用 `300`（5 分钟）时，给两个副本注入同一环境变量并重建容器。使用 Compose 时，在覆盖文件的 `replica-a.environment` 和 `replica-b.environment` 中分别注入。配置只影响新上传的普通附件，读取和清理使用每条记录存储的到期时间。头像走独立存储路径，无此有效期。
+
 ## 后端验收
 
 `GET /health/live` 与 `GET /health/ready` 返回 HTTP 200 和 `{"status":"UP"}`。探针未通过时返回 503 和 `{"status":"DOWN"}`。就绪检查覆盖应用状态、Netty 监听与 MySQL 连通。API 前缀的路由检查用未注册路径验证 404、错误结构及请求 ID。路径冒烟覆盖两个 WS 路由的 HTTP 101。在 M1 私聊路径中，`/ws/chat` 升级后须发送 `ws.auth`，服务端核销 REST 签发的单次票据。
@@ -74,3 +76,7 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 `M2MaintenanceDatabaseTest` 仅在提供 `V2_M2_DISPOSABLE_JDBC_URL`、`V2_M2_DISPOSABLE_JDBC_USER` 和 `V2_M2_DISPOSABLE_JDBC_PASSWORD` 的一次性已迁移 MySQL 5.7 上启用。该测试写入和清除专用记录，要求单独的样本身份。它用同一批固定 DB UTC 时间验证精确边界和清理重试。
 
 对象存储应用身份只在 `attachments/` 下列举。要求存储端回收进程退出后留下的未完成 multipart。完整对象由应用按同一前缀分批回收，上传和登记的限时短于孤儿宽限。
+
+### 附件有效期验收
+
+从本目录运行 `scripts/v2-attachment-ttl-check.py <本机候选镜像>`。使用 Python 3.9+ 和支持 `!override` 的 Docker Compose 2.24.4+，预先准备本文件所用 Compose 的 MySQL、Redis、RocketMQ 和 MinIO 镜像。脚本创建随机项目和环回端口，退出时移除本次项目及卷。JSON 日志记录 A/B 默认、300 秒和恢复默认三段的上传及原到期时间、MySQL 会话时钟下的到期前 1ms 和等号请求、自然等待到期后的双副本读取、头像对照和非法配置的启动退出。
