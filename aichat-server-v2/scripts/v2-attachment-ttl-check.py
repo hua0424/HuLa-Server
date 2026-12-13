@@ -68,8 +68,11 @@ def verify(compose, environment, overlay, image, image_id):
         env = {}
         if ttl is not None:
             env["AICHAT_ATTACHMENT_TTL_SECONDS"] = str(ttl)
+        first_start = not overlay.exists()
         if clock is not None:
-            env["SPRING_DATASOURCE_HIKARI_CONNECTION_INIT_SQL"] = f"SET timestamp = {clock}"
+            # New application sessions inherit the clock from this disposable MySQL instance.
+            command("exec", "-T", "mysql", "sh", "-c", 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -N -B -uroot',
+                    input=f"SET GLOBAL init_connect = 'SET timestamp = {clock}';", capture_output=True)
         # JSON is YAML-compatible, but Compose's !override tag requires YAML here.
         config = ["services:", "  minio:", "    ports: !reset []"]
         for service in SERVICES:
@@ -77,7 +80,8 @@ def verify(compose, environment, overlay, image, image_id):
                            '    ports: !override ["127.0.0.1::8080"]', f"    environment: {json.dumps(env)}"])
         overlay.write_text("\n".join(config) + "\n")
         record(phase=phase, ttl=ttl, sessionTimestamp=clock)
-        command("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "150", *SERVICES)
+        recreate = [] if first_start else ["--no-deps", "--force-recreate"]
+        command("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "150", *recreate, *SERVICES)
         ports = [int(command("port", service, "8080", capture_output=True).stdout.rpartition(":")[2])
                  for service in SERVICES]
         for service in SERVICES:
@@ -143,7 +147,7 @@ def verify(compose, environment, overlay, image, image_id):
     ports = restart("override", ttl=300)
     unchanged(defaults, "override")
     short = upload_attachments(ports, room, 300)
-    sample, expires = next(iter(short.items()))
+    sample = next(iter(short))
     request(ports[1], "POST", room + "/messages", 201, token=token, payload={
         "clientMessageId": str(uuid.uuid4()), "memberEpoch": "1", "kind": "FILE", "body": {"attachmentId": sample},
     })
@@ -153,18 +157,6 @@ def verify(compose, environment, overlay, image, image_id):
     read(ports, sample, 200)
     avatar_read(ports)
 
-    expiry = datetime.fromisoformat(expires).replace(tzinfo=timezone.utc)
-    for phase, delta, status in (("one-ms-before", 1, 200), ("exact-expiry", 0, 410)):
-        point = expiry - timedelta(milliseconds=delta)
-        clock = f"{int(point.timestamp())}.{point.microsecond // 1000:03d}"
-        ports = restart(phase, clock=clock)
-        now = sql(f"SET timestamp = {clock}; SELECT UTC_TIMESTAMP(3);")
-        assert now == point.isoformat(sep=" ", timespec="milliseconds")
-        record(phase=phase, mysqlUtcNow=now, storedExpiresAt=expires)
-        read(ports, sample, status)
-        avatar_read(ports)
-
-    ports = restart("real-clock")
     for value, label in (("0", "zero"), ("-1", "negative"), ("", "empty"), ("oops", "text"),
                          ("1.5", "fractional"), ("2147483648", "overflow")):
         invalid = subprocess.run([*compose, "run", "--no-deps", "--rm", "-T",
@@ -189,6 +181,21 @@ def verify(compose, environment, overlay, image, image_id):
     unchanged(defaults | short | restored, "natural-expiry")
     avatar_read(ports)
     assert sql("SELECT COUNT(*) FROM attachment;") == "6"
+    record(phase="natural-expiry", result="pass")
+
+    # Use a still-live default-TTL row so natural expiry and cleanup cannot affect the boundary probe.
+    sample, expires = next(iter(defaults.items()))
+    expiry = datetime.fromisoformat(expires).replace(tzinfo=timezone.utc)
+    for phase, delta, status in (("one-ms-before", 1, 200), ("exact-expiry", 0, 410)):
+        point = expiry - timedelta(milliseconds=delta)
+        clock = f"{int(point.timestamp())}.{point.microsecond // 1000:03d}"
+        ports = restart(phase, clock=clock)
+        now = sql("SELECT UTC_TIMESTAMP(3);")
+        assert now == point.isoformat(sep=" ", timespec="milliseconds")
+        record(phase=phase, mysqlUtcNow=now, storedExpiresAt=expires)
+        read(ports, sample, status)
+        avatar_read(ports)
+    unchanged(defaults | short | restored, "controlled-clock")
     record(result="pass", ordinaryRows=6, avatarRowsInAttachmentTable=0)
 
 
