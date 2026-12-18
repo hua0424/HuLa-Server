@@ -77,7 +77,7 @@ class AiclawTasks {
             var instance = instances.row(actor, false);
             String expected = str(task, "expected_connection_epoch");
             if (!AiclawInstances.enabled(instance) || !expected.equals(instance.get("active_connection_epoch"))
-                    || !allowed(task)) continue;
+                    || !canExecute(task)) continue;
             var view = message.deepCopy();
             if (view instanceof com.fasterxml.jackson.databind.node.ObjectNode node) node.remove("clientMessageId");
             routes.deliverPlugin(eventId, actor, expected, "aiclaw.trigger",
@@ -98,14 +98,14 @@ class AiclawTasks {
         if (!routes.currentPlugin(conn)) return receipt(delivery, null);
         if (query) {
             var task = find("delivery_id", delivery, false);
-            return receipt(delivery, allowed(task) && !"REJECTED_PERMISSION".equals(task.get("state"))
+            return receipt(delivery, canExecute(task) && !"REJECTED_PERMISSION".equals(task.get("state"))
                     ? str(task, "run_id") : null);
         }
         if (!conn.epoch().equals(identifier(data, "connectionEpoch"))
                 || !conn.epoch().equals(base.get("expected_connection_epoch"))) return receipt(delivery, null);
         lockRoom(str(base, "room_id"));
         var task = find("delivery_id", delivery, true);
-        if (!allowed(task)) {
+        if (!canExecute(task)) {
             reject(task);
             return receipt(delivery, null);
         }
@@ -129,19 +129,41 @@ class AiclawTasks {
     }
 
     boolean allowed(Map<String, Object> task) {
+        return allowed(task, false);
+    }
+
+    // A group task is accepted in the message transaction. Leaving later ends the
+    // sender's access, but the plugin may still execute that accepted task.
+    private boolean canExecute(Map<String, Object> task) {
+        return allowed(task, true);
+    }
+
+    boolean canReadInput(Map<String, Object> task) {
+        String state = str(task, "state");
+        boolean pending = "PENDING_HANDOVER".equals(state) && Boolean.TRUE.equals(db.queryForObject(
+                "SELECT handover_deadline>=UTC_TIMESTAMP(3) FROM aiclaw_task WHERE delivery_id=?",
+                Boolean.class, task.get("delivery_id")));
+        return pending || RUNNING.contains(state) ? canExecute(task) : allowed(task);
+    }
+
+    private boolean allowed(Map<String, Object> task, boolean executing) {
         if (task.isEmpty()) return false;
         return Boolean.TRUE.equals(db.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM room_member h JOIN room_member p ON p.room_id=h.room_id
-                  JOIN account ha ON ha.id=h.user_id AND ha.status='ACTIVE'
+                SELECT EXISTS(SELECT 1 FROM room_member p JOIN room r ON r.id=p.room_id
+                  JOIN account ha ON ha.id=? AND ha.status='ACTIVE'
                   JOIN account pa ON pa.id=p.user_id AND pa.status='ACTIVE'
                   JOIN aiclaw_instance i ON i.aiclaw_id=p.user_id AND i.enabled=1 AND i.deleted_at IS NULL
-                  WHERE h.room_id=? AND h.user_id=? AND h.member_epoch=? AND h.active=1 AND h.join_after_seq<?
+                  WHERE p.room_id=?
+                    AND ((? AND r.room_type='GROUP') OR EXISTS (
+                        SELECT 1 FROM room_member h WHERE h.room_id=p.room_id AND h.user_id=ha.id
+                          AND h.member_epoch=? AND h.active=1 AND h.join_after_seq<?))
                     AND p.user_id=? AND p.member_epoch=? AND p.active=1 AND p.join_after_seq<?
                     AND NOT EXISTS(SELECT 1 FROM user_block b WHERE
-                        (b.blocker_id=h.user_id AND b.blocked_id=p.user_id) OR
-                        (b.blocker_id=p.user_id AND b.blocked_id=h.user_id)))
-                """, Boolean.class, task.get("room_id"), task.get("trigger_user_id"), task.get("trigger_member_epoch"),
-                task.get("message_seq"), task.get("target_aiclaw_id"), task.get("target_member_epoch"), task.get("message_seq")));
+                        (b.blocker_id=ha.id AND b.blocked_id=p.user_id) OR
+                        (b.blocker_id=p.user_id AND b.blocked_id=ha.id)))
+                """, Boolean.class, task.get("trigger_user_id"), task.get("room_id"), executing,
+                task.get("trigger_member_epoch"), task.get("message_seq"), task.get("target_aiclaw_id"),
+                task.get("target_member_epoch"), task.get("message_seq")));
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -156,7 +178,7 @@ class AiclawTasks {
         lockRoom(str(base, "room_id"));
         var task = find("run_id", run, true);
         if (!RUNNING.contains(str(task, "state"))) return;
-        if (!allowed(task)) {
+        if (!canExecute(task)) {
             reject(task);
             return;
         }
@@ -250,8 +272,9 @@ class AiclawTasks {
         String room = str(base, "room_id");
         BigInteger last = lockRoom(room);
         var task = find("run_id", run, true);
-        if (!allowed(task)) {
-            reject(task);
+        if (!allowed(task, owner == null)) {
+            // A refresh can lose its caller's permission while the RPC is in flight.
+            if (owner == null || !canExecute(task)) reject(task);
             throw problem(404, "RUN_NOT_FOUND");
         }
         String state = text(input, "state", 32, true);
