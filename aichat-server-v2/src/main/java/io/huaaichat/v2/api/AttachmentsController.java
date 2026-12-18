@@ -273,7 +273,7 @@ class AttachmentsController {
         request.setAttribute("attachmentContent", true);
         String actor = instances.require(request).actor();
         var task = tasks.findDelivery(identifier(delivery));
-        if (!actor.equals(task.get("target_aiclaw_id")) || !tasks.allowed(task)) {
+        if (!actor.equals(task.get("target_aiclaw_id")) || !tasks.canReadInput(task)) {
             throw problem(404, "ATTACHMENT_NOT_FOUND");
         }
         var row = db.queryForList("""

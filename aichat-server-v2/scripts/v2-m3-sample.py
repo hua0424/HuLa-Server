@@ -455,9 +455,9 @@ def t10(owner, member_id, member, room, alpha, credential, completed, attachment
     api("DELETE", f"/rooms/{room}/members/{member_id}", token=owner)
     group_member(owner, member_id, member, room)
     control(alpha, "POST", f"/deliveries/{current}/finish", data=result("revoked"))
-    await_state(current, "REJECTED_PERMISSION")
+    await_state(current, "COMPLETED")
     api("POST", f"/rooms/{room}/runs/{run}/refresh", 404, token=member, data={})
-    assert_count(alpha, current, 1, "REJECTED_PERMISSION", 0)
+    assert_count(alpha, current, 1, "COMPLETED", 1)
     api("DELETE", f"/rooms/{room}/members/{alpha}", token=owner)
     rejoined = api("POST", f"/rooms/{room}/invites", token=owner, data={"targetUserId": alpha})
     assert rejoined["memberEpoch"] == "2"
