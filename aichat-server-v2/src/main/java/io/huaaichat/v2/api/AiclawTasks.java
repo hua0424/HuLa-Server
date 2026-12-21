@@ -398,7 +398,8 @@ class AiclawTasks {
         boolean allowed = allowed(task);
         String state = event.path("status").textValue();
         for (var row : db.queryForList("""
-                SELECT m.user_id,m.member_epoch FROM room_member m JOIN account a ON a.id=m.user_id
+                SELECT m.user_id,m.member_epoch,r.room_type FROM room_member m
+                JOIN room r ON r.id=m.room_id JOIN account a ON a.id=m.user_id
                 WHERE m.room_id=? AND m.active=1 AND m.join_after_seq<? AND a.status='ACTIVE' AND a.account_type='HUMAN'
                   AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
                     (b.blocker_id=m.user_id AND b.blocked_id IN (?,?)) OR
@@ -410,7 +411,8 @@ class AiclawTasks {
                 routes.deliver(eventId, actor, null, "chat.task.updated", outbox.parse(outbox.encode(
                         fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"), "task", view(task)))), batches);
             }
-            if (state != null && (allowed || "DONE".equals(state))
+            if ("GROUP".equals(row.get("room_type")) && !actor.equals(sender)
+                    && state != null && (allowed || "DONE".equals(state))
                     && (!"BUSY".equals(state) || RUNNING.contains(str(task, "state")))) {
                 routes.deliver(eventId, actor, null, "chat.run.status", outbox.parse(outbox.encode(
                         fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"),
