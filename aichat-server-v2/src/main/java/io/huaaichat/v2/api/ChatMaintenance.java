@@ -17,32 +17,12 @@ class ChatMaintenance {
     private final JdbcTemplate db;
     private final ObjectStoragePort storage;
     private final AttachmentsController attachments;
-    private String afterRoom = "";
     private String afterObject = "";
 
     ChatMaintenance(JdbcTemplate db, ObjectStoragePort storage, AttachmentsController attachments) {
         this.db = db;
         this.storage = storage;
         this.attachments = attachments;
-    }
-
-    @Scheduled(initialDelay = 300_000, fixedDelay = 300_000)
-    void trim() {
-        trim(now());
-    }
-
-    void trim(Timestamp now) {
-        var rooms = db.queryForList("""
-                SELECT id FROM room WHERE id>? AND last_seq>10 ORDER BY id LIMIT 500
-                """, String.class, afterRoom);
-        for (String room : rooms) {
-            db.update("""
-                    DELETE FROM chat_message WHERE room_id=?
-                      AND seq<=(SELECT last_seq-10 FROM room WHERE id=?)
-                      AND committed_at<?-INTERVAL 30 MINUTE ORDER BY seq LIMIT 200
-                    """, room, room, now);
-        }
-        afterRoom = rooms.size() == 500 ? rooms.getLast() : "";
     }
 
     @Scheduled(initialDelay = 300_000, fixedDelay = 300_000)
@@ -91,7 +71,6 @@ class ChatMaintenance {
     }
 
     void clean(Timestamp now) {
-        db.update("DELETE FROM client_send_receipt WHERE expires_at<=UTC_TIMESTAMP(3) LIMIT 5000");
         db.update("""
                 DELETE FROM login_session WHERE expires_at<=UTC_TIMESTAMP(3)
                    OR revoked_at<UTC_TIMESTAMP(3)-INTERVAL 1 DAY LIMIT 5000

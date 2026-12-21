@@ -247,9 +247,9 @@ def assert_count(actor, delivery, starts, state, reply_count):
     item = samples.get(delivery, {})
     counts = {key: item.get(key, 0) for key in ("triggerReceivedCount", "frameworkStartCount", "resultSubmittedCount")}
     run, actual = run_row(delivery)
-    replies = int(sql(f"SELECT COUNT(*) FROM chat_message WHERE source_run_id='{run}'")) if run else 0
+    replies = int(sql(f"SELECT COUNT(*) FROM aiclaw_task WHERE reply_message_id IS NOT NULL AND run_id='{run}'")) if run else 0
     assert actual == state and counts["frameworkStartCount"] == starts and replies == reply_count, (actual, counts, replies)
-    evidence(kind="counts", deliveryId=delivery, runId=run or None, state=actual, replyRows=replies, **counts)
+    evidence(kind="counts", deliveryId=delivery, runId=run or None, state=actual, replyPointers=replies, **counts)
 
 
 def online(actor):
@@ -356,8 +356,8 @@ def t06(owner, room, alpha, credential):
     assert oversized["error"]["code"] == "INVALID_ARGUMENT"
     control(alpha, "POST", f"/deliveries/{run_delivery}/finish", data=result(inline))
     await_state(run_delivery, "COMPLETED")
-    size = int(sql("SELECT OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(body_json,'$.text'))) "
-                   f"FROM chat_message WHERE source_run_id='{run}'"))
+    reply_seq = sql(f"SELECT reply_seq FROM aiclaw_task WHERE run_id='{run}'")
+    size = len(json.loads(redis("GET", f"aichat:v2:msg:{room}:{reply_seq}"))["body"]["text"].encode())
     assert size == 262144
     evidence(kind="inline-bytes", runId=run, bytes=size)
     assert_count(alpha, run_delivery, 1, "COMPLETED", 1)
@@ -464,8 +464,7 @@ def t10(owner, member_id, member, room, alpha, credential, completed, attachment
     delivery_id, attachment_id = attachment_ref
     control(alpha, "GET", f"/attachments/{delivery_id}/{attachment_id}", expected=404)
     done_delivery, done_run, reply = completed
-    client_id = sql("SELECT r.client_message_id FROM client_send_receipt r JOIN aiclaw_task t "
-                    f"ON r.message_id=t.message_id WHERE t.delivery_id='{done_delivery}'")
+    client_id = sql(f"SELECT trigger_client_message_id FROM aiclaw_task WHERE delivery_id='{done_delivery}'")
     replay = api("POST", f"/rooms/{room}/messages", token=owner,
                  data={"clientMessageId": client_id, "memberEpoch": "1", "kind": "TEXT",
                        "body": {"text": "race"}, "mentions": [alpha]})
@@ -611,7 +610,7 @@ def direct_cases(owner, alpha, group):
     FAULTS["direct-online"] = {"outcome": result("direct-reply")}
     first = post(room, online_message, 201)
     assert first["message"]["mentions"] == []
-    assert json.loads(sql(f"SELECT mentions_json FROM chat_message WHERE id='{first['message']['messageId']}'")) == []
+    assert json.loads(redis("GET", f"aichat:v2:msg:{room}:{first['message']['seq']}"))["mentions"] == []
     assert len(first["deliveries"]) == 1
     delivery_id = first["deliveries"][0]["deliveryId"]
     await_state(delivery_id, "COMPLETED")

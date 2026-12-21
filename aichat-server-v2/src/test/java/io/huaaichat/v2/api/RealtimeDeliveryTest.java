@@ -60,7 +60,7 @@ class RealtimeDeliveryTest {
         when(db.queryForList(contains("lease_until<=UTC_TIMESTAMP(3)"), eq(Long.class))).thenReturn(List.of(42L));
         when(db.update(contains("status='CLAIMED',claim_token=?"), anyString(), eq(42L))).thenReturn(1);
         when(db.queryForMap(contains("payload_json"), eq(42L))).thenReturn(Map.of("event_id", "ev_1",
-                "topic", "events", "tag", "chat.message.committed", "payload_json", "{}", "retry_count", 0));
+                "topic", "events", "tag", "rooms.changed", "payload_json", "{}", "retry_count", 0));
         var ack = new SendResult(SendStatus.SEND_OK, "mq-1", "offset-1", new MessageQueue("events", "test", 0), 0);
         when(producer.send(any(Message.class), eq(3000L))).thenReturn(ack);
 
