@@ -28,7 +28,18 @@ class Outbox {
         this.topic = topic;
     }
 
+    private static final java.util.Set<String> CONTROL = java.util.Set.of("aiclaw.task.changed",
+            "aiclaw.config.updated", "rooms.changed", "notifications.changed", "chat.read.updated");
+
+    static boolean control(String tag) {
+        return CONTROL.contains(tag);
+    }
+
     void append(String tag, String scope, Map<String, Object> data) {
+        JsonNode payload = json.valueToTree(data);
+        if (!control(tag) || payload.findValue("message") != null || payload.findValue("body") != null) {
+            throw new IllegalArgumentException("SQL outbox accepts control events only");
+        }
         String eventId = id("ev_");
         data.put("eventId", eventId);
         data.put("requestId", MDC.get("requestId"));
@@ -38,11 +49,7 @@ class Outbox {
                   (event_id,topic,tag,sharding_key,payload_json,deliver_until,next_retry_at,created_at)
                 VALUES (?,?,?,?,?,UTC_TIMESTAMP(3)+INTERVAL 30 MINUTE,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 """, eventId, topic, tag, scope, encode(data));
-        JsonNode envelope = json.valueToTree(data);
-        JsonNode message = envelope.path("message");
-        events.publishEvent(new Committed(eventId, tag, scope, envelope.path("requestId").textValue(),
-                message.path("clientMessageId").textValue(), message.path("messageId").textValue(),
-                message.path("seq").textValue()));
+        events.publishEvent(new Committed(eventId, tag, scope, MDC.get("requestId")));
     }
 
     String encode(Object value) {
@@ -61,6 +68,5 @@ class Outbox {
         }
     }
 
-    record Committed(String id, String tag, String scope, String requestId, String clientMessageId, String messageId,
-                     String seq) {}
+    record Committed(String id, String tag, String scope, String requestId) {}
 }

@@ -78,7 +78,7 @@ final class ChatApi {
         return new Problem(status, code);
     }
 
-    static final class Problem extends RuntimeException {
+    static class Problem extends RuntimeException {
         final int status;
         final String contentRange;
 

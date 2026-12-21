@@ -41,24 +41,12 @@ class M2MaintenanceDatabaseTest {
         String unrelatedInviteNotice = "n_ui_" + batch;
         String unrelatedContactNotice = "n_uc_" + batch;
         Timestamp now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
-        Timestamp trimAt = Timestamp.from(now.toInstant().minus(30, ChronoUnit.MINUTES));
         Timestamp terminalAt = Timestamp.from(now.toInstant().minus(30, ChronoUnit.DAYS));
         db.update("""
                 INSERT INTO room(id,room_type,name,owner_id,last_seq,created_at,updated_at)
                 VALUES (?,'GROUP','m2-time-fixture',?,211,?,?)
                 """, room, actor, now, now);
         try {
-            List<Integer> seqs = java.util.stream.IntStream.rangeClosed(1, 211).boxed().toList();
-            db.batchUpdate("""
-                    INSERT INTO chat_message(id,room_id,seq,sender_id,sender_type,kind,body_json,committed_at)
-                    VALUES (?,?,?,?,'HUMAN','TEXT','{"text":"sample"}',?)
-                    """, seqs, 100, (statement, seq) -> {
-                statement.setString(1, "m_" + batch + "_" + seq);
-                statement.setString(2, room);
-                statement.setInt(3, seq);
-                statement.setString(4, actor);
-                statement.setTimestamp(5, seq == 201 ? trimAt : Timestamp.from(trimAt.toInstant().minusMillis(1)));
-            });
             db.update("""
                     INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,
                       content_type,byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
@@ -89,13 +77,6 @@ class M2MaintenanceDatabaseTest {
                     """, contactNotice, "u_target", contact, actor, now, terminalAt, now,
                     unrelatedContactNotice, "u_other", contact, actor, now, terminalAt, now,
                     unrelatedInviteNotice, "u_other", terminal, actor, now, terminalAt, now);
-
-            maintenance.trim(now);
-            assertThat(db.queryForList("SELECT seq FROM chat_message WHERE room_id=? ORDER BY seq", Integer.class, room))
-                    .containsExactlyElementsOf(seqs.subList(200, 211));
-            maintenance.trim(Timestamp.from(now.toInstant().plusMillis(1)));
-            assertThat(db.queryForList("SELECT seq FROM chat_message WHERE room_id=? ORDER BY seq", Integer.class, room))
-                    .containsExactlyElementsOf(seqs.subList(201, 211));
 
             when(storage.listAttachments(anyString(), eq(200))).thenReturn(List.of());
             maintenance.cleanupAttachments(now);
@@ -131,7 +112,6 @@ class M2MaintenanceDatabaseTest {
             db.update("DELETE FROM contact_request WHERE id=?", contact);
             db.update("DELETE FROM room_invite WHERE id IN (?,?)", terminal, pending);
             db.update("DELETE FROM attachment WHERE id=?", old);
-            db.update("DELETE FROM chat_message WHERE room_id=?", room);
             db.update("DELETE FROM room WHERE id=?", room);
         }
     }

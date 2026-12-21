@@ -120,9 +120,8 @@ class OutboxRelayJob implements SmartLifecycle {
 
     @TransactionalEventListener
     synchronized void wake(Outbox.Committed event) {
-        LOG.info("outbox.committed podUid={} eventId={} tag={} scope={} requestId={} clientMessageId={} messageId={} seq={}",
-                pod, event.id(), event.tag(), event.scope(), event.requestId(), event.clientMessageId(), event.messageId(),
-                event.seq());
+        LOG.info("outbox.committed podUid={} eventId={} tag={} scope={} requestId={}",
+                pod, event.id(), event.tag(), event.scope(), event.requestId());
         if (signal.availablePermits() == 0) signal.release();
     }
 
@@ -159,7 +158,8 @@ class OutboxRelayJob implements SmartLifecycle {
                 """);
         if (expired > 0) LOG.warn("Outbox delivery expired podUid={} count={}", pod, expired);
         var candidate = db.queryForList("""
-                SELECT id FROM outbox_event WHERE deliver_until>UTC_TIMESTAMP(3)
+                SELECT id FROM outbox_event WHERE tag IN ('rooms.changed','notifications.changed','chat.read.updated',
+                  'aiclaw.task.changed','aiclaw.config.updated') AND deliver_until>UTC_TIMESTAMP(3)
                   AND ((status='PENDING' AND next_retry_at<=UTC_TIMESTAMP(3))
                     OR (status='CLAIMED' AND lease_until<=UTC_TIMESTAMP(3)))
                 ORDER BY id LIMIT 1
@@ -202,12 +202,42 @@ class OutboxRelayJob implements SmartLifecycle {
         return true;
     }
 
-    private void consume(String tag, JsonNode event) {
+    boolean publish(String room, Map<String, Object> message, boolean hasTasks) {
+        String eventId = id("ev_");
+        String messageId = (String) message.get("messageId");
+        try {
+            var snapshot = fields("eventId", eventId, "roomId", room, "message", message, "hasTasks", hasTasks,
+                    "requestId", org.slf4j.MDC.get("requestId"), "deliverUntil",
+                    java.time.Instant.parse((String) message.get("committedAt")).toEpochMilli() + 1_800_000);
+            var result = producer.send(new Message(topic, "chat.message.committed", eventId,
+                    outbox.encode(snapshot).getBytes(StandardCharsets.UTF_8)), 3000);
+            if (result.getSendStatus() == SendStatus.SEND_OK) {
+                LOG.info("chat.broker_ack podUid={} eventId={} messageId={} delivery=SEND_OK", pod, eventId, messageId);
+                return true;
+            }
+            LOG.warn("chat.delivery_unconfirmed messageId={} status={}", messageId, result.getSendStatus());
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            LOG.warn("chat.delivery_unconfirmed messageId={} error={}", messageId, failure.getClass().getSimpleName());
+        }
+        return false;
+    }
+
+    void consume(String tag, JsonNode event) {
         if (event.path("deliverUntil").asLong() <= System.currentTimeMillis()) return;
         String eventId = event.path("eventId").asText();
         Map<String, List<Map<String, Object>>> batches = new HashMap<>();
         if (tag.equals("chat.message.committed")) {
             JsonNode data = event.path("message");
+            if (!data.hasNonNull("messageId") || !data.hasNonNull("senderId") || !data.hasNonNull("seq")
+                    || !data.path("body").isObject() || data.path("body").isEmpty()) return;
+            var body = data.path("body");
+            boolean complete = switch (data.path("kind").asText()) {
+                case "TEXT" -> body.path("text").isTextual() && !body.path("text").asText().isEmpty();
+                case "IMAGE", "FILE" -> body.path("attachmentId").isTextual();
+                default -> false;
+            };
+            if (!complete) return;
             String sender = data.path("senderId").asText();
             String room = event.path("roomId").asText();
             var recipients = db.queryForList("""

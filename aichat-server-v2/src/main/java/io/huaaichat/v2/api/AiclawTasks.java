@@ -27,9 +27,11 @@ class AiclawTasks {
     private final AiclawInstances instances;
     private final Outbox outbox;
     private final StringRedisTemplate redis;
+    private final MessageWindow window;
 
     AiclawTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, AiclawInstances instances,
-                Outbox outbox, StringRedisTemplate redis) {
+                Outbox outbox, StringRedisTemplate redis, MessageWindow window) {
+        this.window = window;
         this.db = db;
         this.routes = routes;
         this.humans = humans;
@@ -38,10 +40,17 @@ class AiclawTasks {
         this.redis = redis;
     }
 
-    void enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq, List<String> mentions) {
+    void enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq, List<String> mentions,
+                 String clientId, String digest, Timestamp committed) {
         for (String actor : mentions) {
             var instance = instances.row(actor, false);
             if (!AiclawInstances.enabled(instance)) continue;
+            // A legacy delivery has no client key. Never guess a match or start a second
+            // execution in that same sender/room/epoch/target scope before reconciliation.
+            if (!db.queryForList("""
+                    SELECT delivery_id FROM aiclaw_task WHERE trigger_user_id=? AND trigger_client_message_id IS NULL
+                      AND room_id=? AND trigger_member_epoch=? AND target_aiclaw_id=? LIMIT 1
+                    """, sender, room, senderEpoch, actor).isEmpty()) throw problem(409, "SEND_KEY_CONFLICT");
             String epoch = (String) instance.get("active_connection_epoch");
             String state = "OFFLINE";
             try {
@@ -55,11 +64,12 @@ class AiclawTasks {
                     BigInteger.class, room, actor);
             db.update("""
                     INSERT INTO aiclaw_task(delivery_id,room_id,message_id,message_seq,trigger_user_id,trigger_member_epoch,
-                      target_aiclaw_id,target_member_epoch,expected_connection_epoch,handover_deadline,state,created_at,updated_at)
+                      target_aiclaw_id,target_member_epoch,expected_connection_epoch,handover_deadline,state,created_at,updated_at,
+                      trigger_client_message_id,trigger_request_digest,trigger_committed_at)
                     VALUES (?,?,?,?,?,?,?,?,?,IF(?='PENDING_HANDOVER',UTC_TIMESTAMP(3)+INTERVAL 60 SECOND,NULL),
-                      ?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                      ?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3),?,?,?)
                     """, id("d_"), room, message, seq, sender, senderEpoch, actor, targetEpoch,
-                    state.equals("PENDING_HANDOVER") ? epoch : null, state, state);
+                    state.equals("PENDING_HANDOVER") ? epoch : null, state, state, clientId, digest, committed);
         }
     }
 
@@ -196,8 +206,12 @@ class AiclawTasks {
                 """, Long.class), List.of("aichat:v2:runhb:" + run), state, HumanSession.time(Instant.now()));
     }
 
+    private static final class RejectedPermission extends ChatApi.Problem {
+        RejectedPermission() { super(404, "RUN_NOT_FOUND"); }
+    }
+
     @PostMapping("/api/v2/plugin/runs/{run}/result")
-    @Transactional(isolation = Isolation.READ_COMMITTED, noRollbackFor = ChatApi.Problem.class)
+    @Transactional(isolation = Isolation.READ_COMMITTED, noRollbackFor = RejectedPermission.class)
     Map<String, Object> result(@PathVariable String run, @RequestBody JsonNode input, HttpServletRequest request) {
         var session = instances.require(request);
         return finish(identifier(run), session.actor(), session.id(), identifier(input, "connectionEpoch"), input, null);
@@ -274,7 +288,10 @@ class AiclawTasks {
         var task = find("run_id", run, true);
         if (!allowed(task, owner == null)) {
             // A refresh can lose its caller's permission while the RPC is in flight.
-            if (owner == null || !canExecute(task)) reject(task);
+            if (owner == null || !canExecute(task)) {
+                reject(task);
+                throw new RejectedPermission();
+            }
             throw problem(404, "RUN_NOT_FOUND");
         }
         String state = text(input, "state", 32, true);
@@ -332,16 +349,11 @@ class AiclawTasks {
         Object trigger = task.get("message_id");
         Timestamp now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
         var body = fields("text", text);
+        var message = fields("messageId", reply, "seq", seq.toString(), "senderId", actor, "senderType", "AICLAW",
+                "kind", "TEXT", "body", body, "mentions", List.of(), "inReplyTo", trigger,
+                "committedAt", DirectRoomsController.time(now));
+        window.stage(room.toString(), seq, message, run, false);
         db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, now, room);
-        db.update("""
-                INSERT INTO chat_message(id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
-                  in_reply_to,source_run_id,committed_at)
-                VALUES (?,?,?,?,'AICLAW','TEXT',?,'[]',?,?,?)
-                """, reply, room, seq, actor, outbox.encode(body), trigger, run, now);
-        outbox.append("chat.message.committed", room.toString(), fields("roomId", room, "message",
-                fields("messageId", reply, "seq", seq.toString(), "senderId", actor, "senderType", "AICLAW",
-                        "kind", "TEXT", "body", body, "mentions", List.of(), "inReplyTo", trigger,
-                        "committedAt", DirectRoomsController.time(now))));
     }
 
     private void reject(Map<String, Object> task) {

@@ -26,14 +26,14 @@ parser.add_argument("--ws-a", default="ws://127.0.0.1:29182/ws/chat")
 parser.add_argument("--ws-b", default="ws://127.0.0.1:29183/ws/chat")
 parser.add_argument("--fixtures", help="Optional new owner-only JSON file for local credentials")
 parser.add_argument("--development-http", action="store_true")
-parser.add_argument("--compose-project", help="Disposable Compose project for the two destructive fault cases")
+parser.add_argument("--compose-project", help="Disposable Compose project for Redis outage and replica drain tests")
 parser.add_argument("--compose-env", help="Compose environment file for the disposable project")
 args = parser.parse_args()
 if bool(args.compose_project) != bool(args.compose_env):
     parser.error("specify both --compose-project and --compose-env")
 if args.compose_project:
-    if not args.compose_project.startswith("v2-537-"):
-        parser.error("fault injection requires a disposable project named v2-537-*")
+    if not args.compose_project.startswith(("v2-537-", "v2-578-")):
+        parser.error("fault injection requires a disposable project named v2-537-* or v2-578-*")
     for target in (args.edge, args.http_a, args.http_b, args.ws_a, args.ws_b):
         endpoint = urllib.parse.urlsplit(target)
         try:
@@ -218,100 +218,22 @@ def verify_redis_route(sock, meta, pod):
         podTtl=int(redis("TTL", f"aichat:v2:pod:{pod}")))
 
 
-def outbox_row(message, client_id, event_id):
-    message_id = message["messageId"]
-    assert str(uuid.UUID(client_id)) == client_id and message_id.startswith("m_") and "'" not in message_id
-    assert event_id.startswith("ev_") and "'" not in event_id
-    row = sql(f"""
-        SELECT e.event_id,e.status,e.payload_json IS NULL,
-            TIMESTAMPDIFF(SECOND,r.committed_at,r.expires_at),
-            (SELECT COUNT(*) FROM chat_message WHERE room_id=r.room_id AND seq=r.seq),
-            (SELECT COUNT(*) FROM client_send_receipt WHERE actor_id=r.actor_id AND client_message_id=r.client_message_id),
-            (SELECT COUNT(*) FROM outbox_event WHERE tag='chat.message.committed' AND
-              (id=e.id OR CONVERT(JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.message.messageId')) USING ascii)=r.message_id))
-        FROM client_send_receipt r JOIN outbox_event e ON e.event_id='{event_id}'
-        WHERE r.client_message_id='{client_id}' AND r.message_id='{message_id}' AND e.tag='chat.message.committed';
-        """)
-    return row.split("\t") if row else []
-
-
-def committed_event(replica, message_id):
-    for line in compose("logs", "--no-color", replica).splitlines():
-        if "outbox.committed " in line and f"messageId={message_id} " in line:
-            return line.split("eventId=", 1)[1].split()[0]
-    return None
-
-
-def fault_case(after_ack, path, actor, peer):
-    scenario = "after_broker_ack" if after_ack else "before_broker_send"
-    compose("stop", "replica-b")
-    stored = None
-    broker_stopped = False
-    trigger_created = False
-    try:
-        if not after_ack:
-            compose("stop", "broker")
-            broker_stopped = True
-        fenced_status = "PUBLISHED" if after_ack else "PENDING"
-        sql(f"""
-            DELIMITER $$
-            CREATE TRIGGER m1_fence_publish BEFORE UPDATE ON outbox_event FOR EACH ROW
-            BEGIN
-              IF NEW.status='{fenced_status}' AND OLD.status='CLAIMED' THEN
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='M1 fault leaves the claim in place';
-              END IF;
-            END$$
-            DELIMITER ;
-            """)
-        trigger_created = True
-        payload = {"memberEpoch": "1", "kind": "TEXT", "body": {"text": scenario},
-                   "clientMessageId": str(uuid.uuid4())}
-        stored = http("POST", path + "/messages", 201, payload, actor)[0]["message"]
-        event_id = until(lambda: committed_event("replica-a", stored["messageId"]), seconds=10)
-        row = until(lambda: sql("SELECT event_id,status,sharding_key,retry_count,created_at,finished_at,error_code "
-                                f"FROM outbox_event WHERE event_id='{event_id}' AND status='CLAIMED';"),
-                    seconds=10).split("\t")
-        if after_ack:
-            until(lambda: any("outbox.broker_ack" in line and event_id in line
-                              for line in compose("logs", "--no-color", "replica-a").splitlines()), seconds=20)
-        else:
-            assert not any("outbox.broker_ack" in line and event_id in line
-                           for line in compose("logs", "--no-color", "replica-a").splitlines())
-        log(scenario=scenario, boundary="victim", podUid="a", outboxEventId=event_id,
-            clientMessageId=payload["clientMessageId"], messageId=stored["messageId"], seq=stored["seq"],
-            victimOutboxStatus=row[1], brokerConfirmed=after_ack, shardingKey=row[2], retryCount=int(row[3]),
-            createdAtUtc=row[4], finishedAtUtc=row[5], outboxErrorCode=row[6])
-        compose("kill", "-s", "SIGKILL", "replica-a")
-    finally:
-        try:
-            if trigger_created:
-                sql("DROP TRIGGER IF EXISTS m1_fence_publish;")
-        finally:
-            if broker_stopped:
-                start_service("broker")
-            start_service("replica-b")
-
-    until(lambda: ready(args.http_b))
-    ws_b, b_meta = connect(http("POST", "/realtime/tickets", body={"channel": "chat"}, account=peer,
-                                root=args.http_b)[0]["ticket"], args.ws_b)
-    try:
-        # The relay publishes the claimed event once its 30-second lease expires.
-        ws_b.settimeout(50)
-        chat_message(ws_b, b_meta, stored, False, "b")
-        until(lambda: any("outbox.broker_ack" in line and event_id in line
-                          for line in compose("logs", "--no-color", "replica-b").splitlines()), seconds=15)
-        published = until(lambda: sql(f"SELECT event_id,status,payload_json IS NULL FROM outbox_event "
-                                      f"WHERE event_id='{event_id}' AND status='PUBLISHED';"), seconds=15)
-        row = outbox_row(stored, payload["clientMessageId"], event_id)
-        assert published.split("\t") == [event_id, "PUBLISHED", "1"] and row[3:] == ["86400", "1", "1", "1"]
-        replay = http("POST", path + "/messages", body=payload, account=actor, root=args.http_b)[0]["message"]
-        assert replay["messageId"] == stored["messageId"] and replay["seq"] == stored["seq"]
-        log(scenario=scenario, boundary="takeover", podUid="b", outboxEventId=event_id,
-            sqlPublished=published.split("\t"), receiptSeconds=int(row[3]), singleRows=row[4:])
-    finally:
-        ws_b.close()
-        start_service("replica-a")
-        until(lambda: ready(args.http_a))
+def check_receipt(message, client_id, replica):
+    actor = message["senderId"]
+    key = f"aichat:v2:send:{actor}:{client_id}"
+    receipt = json.loads(compose("exec", "-T", "redis", "redis-cli", "--raw", "GET", key))
+    assert receipt["state"] == "COMMITTED" and "body" not in receipt
+    assert receipt["messageId"] == message["messageId"]
+    assert 0 < int(compose("exec", "-T", "redis", "redis-cli", "TTL", key)) <= 86400
+    room_id = receipt["roomId"]
+    assert room_id.startswith("r_") and "'" not in room_id
+    assert sql(f"""SELECT
+        (SELECT COUNT(*) FROM chat_message WHERE room_id='{room_id}'),
+        (SELECT COUNT(*) FROM client_send_receipt WHERE room_id='{room_id}'),
+        (SELECT COUNT(*) FROM outbox_event WHERE tag='chat.message.committed' AND sharding_key='{room_id}')"""
+               ).split() == ["0", "0", "0"]
+    assert any("chat.broker_ack" in line and f"messageId={message['messageId']} " in line
+               for line in compose("logs", "--no-color", "replica-" + replica).splitlines())
 
 
 credentials = {}
@@ -370,7 +292,7 @@ with ThreadPoolExecutor(max_workers=2) as pool:
                             (args.http_a, args.http_b)))
 first = results[0][0]
 assert first == results[1][0]
-# The dedicated 201 response is the transaction that also signalled the Outbox.
+# Only the first acceptance publishes a broker snapshot.
 assert sorted(meta.sample_status for _, meta in results) == [200, 201]
 first_replica = next(meta["X-Aichat-Instance"] for _, meta in results if meta.sample_status == 201)
 
@@ -386,13 +308,16 @@ ws_b.close()
 for number in range(2, 56):
     http("POST", path + "/messages", 201, {**payload, "clientMessageId": str(uuid.uuid4()),
                                           "body": {"text": f"M1 sequence {number:02}"}}, a1)
-latest = http("GET", path + "/messages?limit=50", account=a2)[0]
+latest = http("GET", path + "/messages?limit=5", account=a2)[0]
 earliest = http("GET", path + "/messages?beforeSeq=" + latest["messages"][0]["seq"], account=a2)[0]
 assert latest["hasMore"] and not earliest["hasMore"]
 history = earliest["messages"] + latest["messages"]
-assert len(latest["messages"]) == 50 and len(earliest["messages"]) == 5
-assert [entry["seq"] for entry in history] == [str(index) for index in range(1, 56)]
-assert len({entry["messageId"] for entry in history if isinstance(entry["messageId"], str)}) == 55
+assert len(latest["messages"]) == 5 and 10 <= len(history) <= 12
+assert [entry["seq"] for entry in history] == [str(index) for index in range(56 - len(history), 56)]
+assert len({entry["messageId"] for entry in history}) == len(history)
+assert latest["historyStartSeq"] == "51" and earliest["historyStartSeq"] == history[0]["seq"]
+evicted = http("POST", path + "/messages", body=payload, account=a1)[0]
+assert evicted["message"] is None and evicted["receipt"] == first["receipt"]
 assert all("clientMessageId" not in entry for entry in history)
 for requested, actual in [("42", "42"), ("3", "42"), ("999", "55")]:
     assert http("PUT", path + "/read-position", body={"throughSeq": requested, "memberEpoch": "1"},
@@ -495,11 +420,7 @@ if remaining > 0:
     time.sleep(remaining)
 connect(expiry_ticket, args.ws_a, expected=False)
 if args.compose_project:
-    event = until(lambda: committed_event("replica-" + first_replica, first["message"]["messageId"]))
-    first_row = outbox_row(first["message"], payload["clientMessageId"], event)
-    assert first_row == [event, "PUBLISHED", "1", "86400", "1", "1", "1"]
-    log(outboxEventId=event, messageId=first["message"]["messageId"], sqlReceipt=first_row)
-    # Dedicated B room keeps A's pagination window at exactly 55.
+    check_receipt(first["message"], payload["clientMessageId"], first_replica)
     b2 = http("POST", "/auth/login", body={**credentials["b2"], "clientType": "WINDOWS"})[0]
     _, racer = make_account("race-sender")
     _, peer_a = make_account("race-peer-a")
@@ -520,12 +441,10 @@ if args.compose_project:
     assert next(result["error"]["code"] for result, meta in race if meta.sample_status == 409) == "SEND_KEY_CONFLICT"
     winning = next(result["message"] for result, meta in race if meta.sample_status == 201)
     winning_replica = next(meta["X-Aichat-Instance"] for _, meta in race if meta.sample_status == 201)
-    event = until(lambda: committed_event("replica-" + winning_replica, winning["messageId"]))
-    row = until(lambda: outbox_row(winning, race_key, event))
-    assert row[3:] == ["86400", "1", "1", "1"]
+    check_receipt(winning, race_key, winning_replica)
     assert sum(len(http("GET", "/rooms/" + room_id + "/messages", account=racer)[0]["messages"])
                for room_id in race_rooms) == 1
-    log(scenario="cross_room_send_race", outboxEventId=event, messageId=winning["messageId"], sqlReceipt=row)
+    log(scenario="cross_room_send_race", messageId=winning["messageId"])
     for root in (args.http_a, args.edge):
         fake_ip = "198.51.100.73"
         http("POST", "/auth/login", body={**credentials["b1"], "clientType": "WINDOWS"}, root=root,
@@ -559,9 +478,9 @@ if args.compose_project:
     compose("stop", "redis")
     try:
         down_payload = {**payload, "clientMessageId": str(uuid.uuid4()), "body": {"text": "M1 Redis outage"}}
-        down = http("POST", path_b + "/messages", 201, down_payload, b1)[0]["message"]
-        assert down["messageId"] in {message["messageId"] for message in
-                                     http("GET", path_b + "/messages", account=b2)[0]["messages"]}
+        assert http("POST", path_b + "/messages", 503, down_payload, b1)[0]["error"]["code"] == "MESSAGE_CACHE_UNAVAILABLE"
+        for endpoint in ("/rooms", path_b + "/messages"):
+            assert http("GET", endpoint, 503, account=b2)[0]["error"]["code"] == "MESSAGE_CACHE_UNAVAILABLE"
         assert http("POST", "/realtime/tickets", 503, {"channel": "chat"}, b1)[0]["error"]["code"] == "ROUTE_UNCERTAIN"
         outage_sock.send(json.dumps({"v": 2, "type": "ws.ping", "payload": {}}))
         fault = json.loads(outage_sock.recv())
@@ -574,10 +493,8 @@ if args.compose_project:
         start_service("redis")
     until(lambda: compose("exec", "-T", "redis", "redis-cli", "PING").strip() == "PONG")
     until(lambda: compose("exec", "-T", "redis", "redis-cli", "EXISTS", "aichat:v2:pod:a").strip() == "1")
-    outage_event = until(lambda: committed_event("replica-a", down["messageId"]))
-    log(scenario="redis_outage", outboxEventId=outage_event, messageId=down["messageId"], seq=down["seq"])
-    fault_case(False, path_b, b1, b2)
-    fault_case(True, path_b, b1, b2)
+    down = http("POST", path_b + "/messages", 201, down_payload, b1)[0]["message"]
+    log(scenario="redis_recovery", messageId=down["messageId"], seq=down["seq"])
     sock, meta = connect(ticket(a2), args.ws_a, client_type="ANDROID")
     # Hold Redis writes briefly so readiness can be observed while the pod route is being withdrawn.
     compose("exec", "-T", "redis", "redis-cli", "CLIENT", "PAUSE", "1800", "WRITE")

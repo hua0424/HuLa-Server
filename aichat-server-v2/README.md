@@ -2,6 +2,14 @@
 
 对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536)和 [huaaichat/aichatoverview#537](https://github.com/huaaichat/aichatoverview/issues/537)。设计来源为伞仓 `master` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/plugin` 共用每个副本的 Netty 监听器。
 
+## Redis 聊天窗口（#578）
+
+消息存储和发布遵循 [ADR-0014](https://github.com/huaaichat/aichatoverview/blob/74f6283e031d4b81ee4f0ae52b2cdf72cc1798ee/docs/adr/0014-redis-chat-history.md)。单机 Redis 中每条消息独立保留最多 1800 秒，每房超过 12 条时裁至 10 条。按发送人和 clientMessageId 保存 86400 秒的无正文回执。隔离测试可通过 Spring 属性 `aichat.chat.message-seconds`、`aichat.chat.receipt-seconds` 缩短时间，`aichat.chat.trim-trigger`、`aichat.chat.keep-count` 调整裁剪阈值。两个副本配置须一致。
+
+HTTP 201 表示受理。仅 `chat.broker_ack` 的 SEND_OK 表示 Broker 确认，未确认的普通消息不补发。控制事件继续走 SQL Outbox。历史页的 `historyStartSeq` 标明从本页上界起连续扫描的下界，无法证明时显式返回 null。Redis 故障不回查旧表。首次成功回复需要窗口可写，已提交结果重放和无气泡终态不依赖该窗口。
+
+切换前停止写入，排空正文发布积压，核对有效回执、附件及任务，确认兼容客户端后统一切换。V3 新列允许旧写入。若旧任务没有发送键，须在切换前核实其身份，未核实期间同房间、触发者、成员代次和目标的任务拒绝重新启动。回退保留高水位、任务和剩余回执期限，不能直接切回省略覆盖字段的旧读接口。
+
 ## 本地启动
 
 在本目录运行。复制示例后填写独立的开发密码、内部 RPC 密钥和边缘代理密钥。
@@ -59,7 +67,7 @@ MinIO 冒烟复用同一个存储适配器。将 `AICHAT_STORAGE_ENDPOINT` 指�
 scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 ```
 
-使用空白 Compose 项目和独立端口时，通过脚本的 `--edge`、`--http-a`、`--http-b`、`--ws-a` 和 `--ws-b` 指定入口。故障验收可附加 `--compose-project v2-537-verify --compose-env /临时目录/v2-verify.env`。该模式仅用于一次性环境。它会停止并恢复 Redis 和 Broker、终止并恢复副本，并短暂安装 MySQL trigger 以保留故障时的领取状态。服务端日志和脚本标准输出记录关联标识。凭据单独保存在样本文件中。
+使用空白 Compose 项目和独立端口时，通过脚本的 `--edge`、`--http-a`、`--http-b`、`--ws-a` 和 `--ws-b` 指定入口。故障验收可附加 `--compose-project v2-537-verify --compose-env /临时目录/v2-verify.env`。该模式仅用于一次性环境。它会核对 Redis 回执、两张旧表零新增及 Broker 确认，停止并恢复 Redis，再验证副本排空和重连。服务端日志和脚本标准输出记录关联标识。凭据单独保存在样本文件中。
 
 ## H5 同源模板
 
@@ -74,6 +82,8 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 在一次性 Compose 项目启动两个 all 副本，使用独立端口、网络、数据库、MQ topic/group 和对象桶。默认保留通知裸 ID 输出。仅在 A/B 均能读取两种游标后，将两个副本的 `V2_NOTIFICATIONS_V2_ENABLED` 设为 `true`，再运行 `scripts/v2-m2-sample.py`。该脚本只接受带端口的环回地址，创建新账号并测试群事件、会员代次、游标兼容、附件绑定、Range 和两层 413。传入 `--enabled-aiclaw`、`--disabled-aiclaw` 可验证预先放入一次性数据库的实例样本。脚本使用与 M1 样本相同的 Python `websocket-client`。
 
 `M2MaintenanceDatabaseTest` 仅在提供 `V2_M2_DISPOSABLE_JDBC_URL`、`V2_M2_DISPOSABLE_JDBC_USER` 和 `V2_M2_DISPOSABLE_JDBC_PASSWORD` 的一次性已迁移 MySQL 5.7 上启用。该测试写入和清除专用记录，要求单独的样本身份。它用同一批固定 DB UTC 时间验证精确边界和清理重试。
+
+`AcceptedGroupTaskDatabaseTest` 还需要 `V2_DISPOSABLE_REDIS_PORT` 指向同一隔离项目映射到 127.0.0.1 的 Redis 端口。配置以上变量及 MinIO 测试变量后执行 `mvn -B -ntp test` 并检查跳过数。完成后在该项目执行 `docker compose -p <项目名> -f docker-compose.dev.yml down -v`。
 
 对象存储应用身份只在 `attachments/` 下列举。要求存储端回收进程退出后留下的未完成 multipart。完整对象由应用按同一前缀分批回收，上传和登记的限时短于孤儿宽限。
 
