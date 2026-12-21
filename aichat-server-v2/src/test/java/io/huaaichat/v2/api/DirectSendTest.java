@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class DirectSendTest {
+    private final AiclawPolicy policy = new AiclawPolicy("ALL");
     private final JdbcTemplate db = mock(JdbcTemplate.class);
     private final HumanSession sessions = mock(HumanSession.class);
     private final ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
@@ -28,7 +29,7 @@ class DirectSendTest {
     private final MessageWindow window = mock(MessageWindow.class);
     private final SendReceipts receipts = mock(SendReceipts.class);
     private final DirectRoomsController rooms = new DirectRoomsController(db, sessions,
-            new Outbox(db, json, events, "events"), transactions, window, receipts);
+            new Outbox(db, json, events, "events"), transactions, window, receipts, policy);
     private final MockHttpServletRequest request = new MockHttpServletRequest();
     private static final String CLIENT_ID = "caf60d38-af77-4799-b16a-198c594c51bb";
 

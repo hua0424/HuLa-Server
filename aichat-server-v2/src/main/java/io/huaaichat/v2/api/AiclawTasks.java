@@ -21,6 +21,7 @@ import static io.huaaichat.v2.api.ChatApi.*;
 class AiclawTasks {
     private static final Set<String> RESULTS = Set.of("COMPLETED", "FAILED", "NO_REPLY", "CANCELLED");
     private static final Set<String> RUNNING = Set.of("QUEUED", "RUNNING", "UNKNOWN_AFTER_RESTART");
+    private final AiclawPolicy policy;
     private final JdbcTemplate db;
     private final ChatRoutes routes;
     private final HumanSession humans;
@@ -30,7 +31,8 @@ class AiclawTasks {
     private final MessageWindow window;
 
     AiclawTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, AiclawInstances instances,
-                Outbox outbox, StringRedisTemplate redis, MessageWindow window) {
+                Outbox outbox, StringRedisTemplate redis, MessageWindow window, AiclawPolicy policy) {
+        this.policy = policy;
         this.window = window;
         this.db = db;
         this.routes = routes;
@@ -83,6 +85,7 @@ class AiclawTasks {
                 SELECT * FROM aiclaw_task WHERE message_id=? AND state='PENDING_HANDOVER'
                   AND handover_deadline>=UTC_TIMESTAMP(3)
                 """, message.path("messageId").asText())) {
+            if (!admitted(task)) continue;
             String actor = str(task, "target_aiclaw_id");
             var instance = instances.row(actor, false);
             String expected = str(task, "expected_connection_epoch");
@@ -115,6 +118,7 @@ class AiclawTasks {
                 || !conn.epoch().equals(base.get("expected_connection_epoch"))) return receipt(delivery, null);
         lockRoom(str(base, "room_id"));
         var task = find("delivery_id", delivery, true);
+        if (!admitted(task)) return receipt(delivery, null);
         if (!canExecute(task)) {
             reject(task);
             return receipt(delivery, null);
@@ -148,7 +152,20 @@ class AiclawTasks {
         return allowed(task, true);
     }
 
+    // After first ACK, execution and access continue under the original permission checks.
+    private boolean admitted(Map<String, Object> task) {
+        if (task.get("run_id") != null || policy.mode() == AiclawMode.ALL) return true;
+        if (policy.mode() == AiclawMode.OFF) return false;
+        // The task ledger predates kind. Attachment bindings survive message-window eviction.
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM room r WHERE r.id=? AND r.room_type='DIRECT'
+                    AND NOT EXISTS(SELECT 1 FROM attachment a
+                        WHERE a.room_id=r.id AND a.message_id=? AND a.message_seq=?))
+                """, Boolean.class, task.get("room_id"), task.get("message_id"), task.get("message_seq")));
+    }
+
     boolean canReadInput(Map<String, Object> task) {
+        if (!admitted(task)) return false;
         String state = str(task, "state");
         boolean pending = "PENDING_HANDOVER".equals(state) && Boolean.TRUE.equals(db.queryForObject(
                 "SELECT handover_deadline>=UTC_TIMESTAMP(3) FROM aiclaw_task WHERE delivery_id=?",

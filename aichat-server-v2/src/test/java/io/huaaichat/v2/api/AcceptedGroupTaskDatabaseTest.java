@@ -39,6 +39,7 @@ import static org.mockito.Mockito.*;
 @EnabledIfEnvironmentVariable(named = "V2_M2_DISPOSABLE_JDBC_URL", matches = ".+")
 @EnabledIfEnvironmentVariable(named = "V2_DISPOSABLE_REDIS_PORT", matches = "[0-9]+")
 class AcceptedGroupTaskDatabaseTest {
+    private final AiclawPolicy policy = new AiclawPolicy("ALL");
     private static final org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory factory =
             new org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory(
                     "127.0.0.1", Integer.parseInt(System.getenv("V2_DISPOSABLE_REDIS_PORT")));
@@ -65,9 +66,9 @@ class AcceptedGroupTaskDatabaseTest {
             new org.springframework.beans.factory.support.StaticListableBeanFactory(Map.of("broker", broker))
                     .getBeanProvider(OutboxRelayJob.class), 1800, 12, 10));
     private final SendReceipts receipts = spy(new SendReceipts(redis, outbox, 86400));
-    private final AiclawTasks tasks = new AiclawTasks(db, routes, humans, instances, outbox, redis, window);
-    private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts);
-    private final GroupRoomsController groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null);
+    private final AiclawTasks tasks = new AiclawTasks(db, routes, humans, instances, outbox, redis, window, policy);
+    private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy);
+    private final GroupRoomsController groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy);
     private JsonNode message, ack;
     private String delivery;
 
@@ -182,7 +183,7 @@ class AcceptedGroupTaskDatabaseTest {
 
     @Test void acceptedFileIsReadableByPluginUntilCompletionAfterSenderRemoval() throws IOException {
         var storage = mock(ObjectStoragePort.class);
-        var files = new AttachmentsController(db, humans, storage, manager, "3600");
+        var files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
         ReflectionTestUtils.setField(files, "instances", instances);
         ReflectionTestUtils.setField(files, "tasks", tasks);
         String file = id("att_");
@@ -561,7 +562,7 @@ class AcceptedGroupTaskDatabaseTest {
     class TaskStatusAudience {
         private final String observer = id("u_");
         private final ChatRoutes online = new ChatRoutes(redis, humans, outbox, json, "fixture", "", "");
-        private final AiclawTasks consumer = new AiclawTasks(db, online, humans, instances, outbox, redis, window);
+        private final AiclawTasks consumer = new AiclawTasks(db, online, humans, instances, outbox, redis, window, policy);
         private final Map<String, List<Map<String, Object>>> batches = new HashMap<>();
 
         private void connect(String actor, String epoch) {

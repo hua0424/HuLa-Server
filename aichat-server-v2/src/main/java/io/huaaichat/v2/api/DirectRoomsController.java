@@ -28,6 +28,7 @@ import static io.huaaichat.v2.api.ChatApi.*;
 @RestController
 @RequestMapping("/api/v2/rooms")
 class DirectRoomsController {
+    private final AiclawPolicy policy;
     private final MessageWindow window;
     private final SendReceipts receipts;
     private final JdbcTemplate db;
@@ -36,7 +37,8 @@ class DirectRoomsController {
     private final TransactionTemplate sends;
 
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
-                          MessageWindow window, SendReceipts receipts) {
+                          MessageWindow window, SendReceipts receipts, AiclawPolicy policy) {
+        this.policy = policy;
         this.window = window;
         this.receipts = receipts;
         this.db = db;
@@ -140,7 +142,7 @@ class DirectRoomsController {
             var last = page.getLast();
             next = (bool(last.get("pinned")) ? "1" : "0") + "," + time(last.get("updated_at")) + "," + last.get("id");
         }
-        return fields("items", items, "nextCursor", next);
+        return fields("items", items, "nextCursor", next, "aiclawMode", policy.mode().name());
     }
 
     @PatchMapping("/{room}/preferences")
@@ -266,9 +268,10 @@ class DirectRoomsController {
         boolean directInstanceLocked = candidate.aiclawPeer() && !db.queryForList("""
                 SELECT aiclaw_id FROM aiclaw_instance WHERE aiclaw_id=? FOR UPDATE
                 """, candidate.peer()).isEmpty();
+        boolean mentionsAiclaw = false;
         if (candidate.peer() == null) {
             for (String target : targets.stream().sorted().toList()) {
-                GroupChanges.lockAiclaw(db, target, false);
+                mentionsAiclaw |= GroupChanges.lockAiclaw(db, target, false);
             }
         }
         Access access = access(room, actor, true, true);
@@ -282,7 +285,11 @@ class DirectRoomsController {
             if (!directInstanceLocked) throw problem(503, "ROUTE_UNCERTAIN");
         }
 
-        var claim = receipts.acquire(actor, clientId, pending.digest);
+        // A denied new send must still replay old keys, without ever reserving a new one.
+        boolean policyDenied = access.aiclawPeer() && !policy.allowsDirect("TEXT".equals(pending.kind))
+                || mentionsAiclaw && !policy.allowsGroup();
+        var claim = policyDenied ? receipts.probe(actor, clientId, pending.digest)
+                : receipts.acquire(actor, clientId, pending.digest);
         if (claim.receipt() != null) {
             var prior = claim.receipt();
             return replay(room, actor, access, clientId, prior.path("messageId").asText(),
@@ -297,9 +304,14 @@ class DirectRoomsController {
             var old = prior.getFirst();
             if (prior.size() != 1 || !pending.digest.equals(old.get("trigger_request_digest"))
                     || old.get("trigger_committed_at") == null) throw problem(409, "SEND_KEY_CONFLICT");
-            receipts.release(claim);
+            if (claim.owner() != null) receipts.release(claim);
             return replay(room, actor, access, clientId, old.get("message_id").toString(),
                     old.get("message_seq").toString(), time(old.get("trigger_committed_at")));
+        }
+
+        if (policyDenied) {
+            validateMentions(room, actor, pending.mentions);
+            throw AiclawPolicy.denied();
         }
 
         BigInteger seq = access.last.add(BigInteger.ONE);
@@ -313,7 +325,23 @@ class DirectRoomsController {
                     .noneMatch(m -> pending.reply.equals(m.path("messageId").asText())
                             && !denied.contains(m.path("senderId").asText()))) throw problem(400, "INVALID_ARGUMENT");
         }
-        for (String mentioned : pending.mentions) {
+        validateMentions(room, actor, pending.mentions);
+        Timestamp committed = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
+        var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
+                "kind", pending.kind, "body", payload, "mentions", pending.mentions, "inReplyTo", pending.reply,
+                "committedAt", time(committed), "clientMessageId", clientId);
+        // Synchronizations run in registration order: finalize the receipt before publishing.
+        receipts.onCommit(claim, room, epoch.toString(), messageId, seq.toString(), time(committed));
+        window.stage(room, seq, message, null, access.aiclawPeer());
+        db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, committed, room);
+        if (tasks != null && !targets.isEmpty()) {
+            tasks.enqueue(room, actor, epoch, messageId, seq, targets, clientId, pending.digest, committed);
+        }
+        return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message, actor));
+    }
+
+    private void validateMentions(String room, String actor, List<String> mentions) {
+        for (String mentioned : mentions) {
             if (!Boolean.TRUE.equals(db.queryForObject("""
                     SELECT EXISTS(SELECT 1 FROM room_member m
                     JOIN room r ON r.id=m.room_id AND r.room_type='GROUP'
@@ -328,18 +356,6 @@ class DirectRoomsController {
                 throw problem(400, "INVALID_ARGUMENT");
             }
         }
-        Timestamp committed = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
-        var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
-                "kind", pending.kind, "body", payload, "mentions", pending.mentions, "inReplyTo", pending.reply,
-                "committedAt", time(committed), "clientMessageId", clientId);
-        // Synchronizations run in registration order: finalize the receipt before publishing.
-        receipts.onCommit(claim, room, epoch.toString(), messageId, seq.toString(), time(committed));
-        window.stage(room, seq, message, null, access.aiclawPeer());
-        db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, committed, room);
-        if (tasks != null && !targets.isEmpty()) {
-            tasks.enqueue(room, actor, epoch, messageId, seq, targets, clientId, pending.digest, committed);
-        }
-        return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message, actor));
     }
 
     private Map<String, Object> result(String messageId, String seq, String clientId, String committed,
