@@ -94,7 +94,7 @@ class MessageWindow {
             @Override public void afterCommit() {
                 try {
                     trim(room, seq);
-                } catch (DataAccessException failure) {
+                } catch (RuntimeException failure) {
                     LOG.warn("chat.trim deferred room={} seq={}", room, seq);
                 }
                 var publisher = relay.getIfAvailable();

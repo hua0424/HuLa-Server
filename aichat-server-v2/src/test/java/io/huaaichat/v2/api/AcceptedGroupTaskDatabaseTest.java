@@ -62,7 +62,7 @@ class AcceptedGroupTaskDatabaseTest {
     private final MessageWindow window = spy(new MessageWindow(redis, outbox,
             new org.springframework.beans.factory.support.StaticListableBeanFactory(Map.of("broker", broker))
                     .getBeanProvider(OutboxRelayJob.class), 1800, 12, 10));
-    private final SendReceipts receipts = new SendReceipts(redis, outbox, 86400);
+    private final SendReceipts receipts = spy(new SendReceipts(redis, outbox, 86400));
     private final AiclawTasks tasks = new AiclawTasks(db, routes, humans, instances, outbox, redis, window);
     private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts);
     private final GroupRoomsController groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null);
@@ -382,6 +382,83 @@ class AcceptedGroupTaskDatabaseTest {
         verifyNoInteractions(window);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"finishZero", "redisFailure", "trimFailure"})
+    void postCommitFailuresPreserveAcceptanceAndPublication(String failure) {
+        var input = textMessage();
+        clearInvocations(window, broker, receipts);
+        if (failure.equals("trimFailure")) {
+            doThrow(new IllegalStateException("fixture")).when(window).trim(room, java.math.BigInteger.TWO);
+        } else {
+            // Inject only after the SQL commit and ownership check, then run the real FINISH path.
+            doAnswer(call -> {
+                if (failure.equals("finishZero")) {
+                    assertTrue(redis.delete(key(input)));
+                } else {
+                    ReflectionTestUtils.setField(receipts, "redis", mock(StringRedisTemplate.class, invocation -> {
+                        throw new org.springframework.data.redis.RedisConnectionFailureException("fixture");
+                    }));
+                }
+                return call.callRealMethod();
+            }).when(receipts).complete(any(), anyString(), anyString(), anyString(), anyString(), anyString());
+        }
+        var response = rooms.send(room, input, member);
+        assertEquals(201, response.getStatusCode().value());
+        JsonNode accepted = json.valueToTree(response.getBody());
+        String id = accepted.at("/receipt/messageId").asText();
+        assertFalse(id.isBlank());
+        assertEquals(id, accepted.at("/message/messageId").asText());
+        assertEquals("2", accepted.at("/receipt/seq").asText());
+        assertEquals("2", history().path("roomLastSeq").asText());
+        verify(receipts).complete(any(), eq(room), eq("1"), eq(id), eq("2"), anyString());
+        verify(window).trim(room, java.math.BigInteger.TWO);
+        verify(broker).publish(eq(room), argThat(payload -> id.equals(payload.get("messageId"))), eq(false));
+    }
+
+    private void legacyTask(String state) {
+        db.update("""
+                UPDATE aiclaw_task SET trigger_client_message_id=NULL,trigger_request_digest=NULL,
+                  trigger_committed_at=NULL,state=? WHERE delivery_id=?
+                """, state, delivery);
+    }
+
+    private void assertNewTask(JsonNode input) {
+        assertEquals(201, rooms.send(room, input, member).getStatusCode().value());
+        assertEquals("2", json.<JsonNode>valueToTree(rooms.messages(room, null, 50, member)).path("roomLastSeq").asText());
+        assertEquals(1, db.queryForObject("""
+                SELECT COUNT(*) FROM aiclaw_task WHERE room_id=? AND trigger_client_message_id=?
+                  AND target_aiclaw_id=? AND trigger_member_epoch=1 AND message_seq=2
+                """, Integer.class, room, input.path("clientMessageId").asText(), target));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"COMPLETED", "FAILED", "NO_REPLY", "CANCELLED", "OFFLINE",
+            "ROUTE_UNCERTAIN", "DELIVERY_EXPIRED", "REJECTED_PERMISSION"})
+    void terminalLegacyTaskAllowsNewDirectMessage(String state) {
+        legacyTask(state);
+        db.update("UPDATE room_member SET active=0 WHERE room_id=? AND user_id=?", room, owner);
+        db.update("UPDATE room SET room_type='DIRECT' WHERE id=?", room);
+        var input = (com.fasterxml.jackson.databind.node.ObjectNode) textMessage();
+        input.remove("mentions");
+        assertNewTask(input);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PENDING_HANDOVER", "QUEUED", "RUNNING", "UNKNOWN_AFTER_RESTART"})
+    void inFlightLegacyTaskBlocksOnlyUntilTerminal(String state) {
+        legacyTask(state);
+        var input = textMessage();
+        var failure = assertThrows(Problem.class, () -> rooms.send(room, input, member));
+        assertEquals(503, failure.status);
+        assertEquals("SEND_IN_PROGRESS", failure.getMessage());
+        assertEquals("1", history().path("roomLastSeq").asText());
+        assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM aiclaw_task WHERE room_id=?", Integer.class, room));
+        assertFalse(redis.hasKey(slot(2)));
+        assertFalse(redis.hasKey(key(input)));
+        legacyTask("COMPLETED");
+        assertNewTask(input);
+    }
+
     @Test void originalSchemaInsertsRemainValidAndIncompleteIdentityCannotReplay() {
         db.update("""
                 INSERT INTO aiclaw_task(delivery_id,room_id,message_id,message_seq,trigger_user_id,
@@ -389,7 +466,6 @@ class AcceptedGroupTaskDatabaseTest {
                 VALUES (?,?,?,1,?,1,?,1,'OFFLINE',NOW(3),NOW(3))
                 """, id("d_"), room, id("m_"), sender, target);
         var input = textMessage();
-        assertEquals("SEND_KEY_CONFLICT", assertThrows(Problem.class, () -> rooms.send(room, input, member)).getMessage());
         db.update("UPDATE aiclaw_task SET trigger_client_message_id=? WHERE room_id=? AND trigger_client_message_id IS NULL",
                 input.path("clientMessageId").asText(), room);
         assertEquals("SEND_KEY_CONFLICT", assertThrows(Problem.class, () -> rooms.send(room, input, member)).getMessage());

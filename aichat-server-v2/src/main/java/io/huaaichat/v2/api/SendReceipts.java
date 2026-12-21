@@ -89,7 +89,15 @@ class SendReceipts {
                 }
             }
             @Override public void afterCommit() {
-                complete(claim, room, epoch, messageId, seq, committedAt);
+                try {
+                    complete(claim, room, epoch, messageId, seq, committedAt);
+                } catch (RuntimeException failure) {
+                    // SQL has committed. Let the window synchronization publish the accepted message.
+                    org.slf4j.LoggerFactory.getLogger(SendReceipts.class).warn(
+                            "chat.receipt_upgrade_unconfirmed roomId={} messageId={} seq={} error={}",
+                            hash(room).substring(0, 12), hash(messageId).substring(0, 12), seq,
+                            failure instanceof Problem ? "MESSAGE_CACHE_UNAVAILABLE" : failure.getClass().getSimpleName());
+                }
             }
         });
     }

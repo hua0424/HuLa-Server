@@ -45,12 +45,12 @@ class AiclawTasks {
         for (String actor : mentions) {
             var instance = instances.row(actor, false);
             if (!AiclawInstances.enabled(instance)) continue;
-            // A legacy delivery has no client key. Never guess a match or start a second
-            // execution in that same sender/room/epoch/target scope before reconciliation.
+            // A keyless legacy task cannot identify a retry. Wait only while it is in flight.
             if (!db.queryForList("""
                     SELECT delivery_id FROM aiclaw_task WHERE trigger_user_id=? AND trigger_client_message_id IS NULL
-                      AND room_id=? AND trigger_member_epoch=? AND target_aiclaw_id=? LIMIT 1
-                    """, sender, room, senderEpoch, actor).isEmpty()) throw problem(409, "SEND_KEY_CONFLICT");
+                      AND room_id=? AND trigger_member_epoch=? AND target_aiclaw_id=?
+                      AND state IN ('PENDING_HANDOVER','QUEUED','RUNNING','UNKNOWN_AFTER_RESTART') LIMIT 1
+                    """, sender, room, senderEpoch, actor).isEmpty()) throw problem(503, "SEND_IN_PROGRESS");
             String epoch = (String) instance.get("active_connection_epoch");
             String state = "OFFLINE";
             try {
