@@ -47,6 +47,7 @@ import static io.huaaichat.v2.attachment.ObjectStoragePort.Area.ATTACHMENTS;
 @RestController
 @RequestMapping("/api/v2")
 class AttachmentsController {
+    private final AiclawPolicy policy;
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(AttachmentsController.class);
     static final long MAX_BYTES = 50L * 1024 * 1024;
     private static final long MAX_REQUEST_BYTES = MAX_BYTES + 2L * 1024 * 1024;
@@ -60,7 +61,8 @@ class AttachmentsController {
 
     AttachmentsController(JdbcTemplate db, HumanSession sessions, ObjectStoragePort storage,
                           PlatformTransactionManager manager,
-                          @Value("${aichat.attachment.ttl-seconds}") String ttlSeconds) {
+                          @Value("${aichat.attachment.ttl-seconds}") String ttlSeconds, AiclawPolicy policy) {
+        this.policy = policy;
         try {
             attachmentTtlSeconds = Integer.parseInt(ttlSeconds);
         } catch (NumberFormatException invalid) {
@@ -81,6 +83,7 @@ class AttachmentsController {
     ResponseEntity<?> upload(@PathVariable String room, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
         var access = DirectRoomsController.access(db, identifier(room), actor, false, true);
+        if (access.aiclawPeer() && !policy.allowsDirect(false)) throw AiclawPolicy.denied();
         if (!uploads.tryAcquire()) throw problem(429, "RATE_LIMITED");
         try {
             return streamUpload(room, actor, access.epoch(), request);

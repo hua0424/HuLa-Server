@@ -43,19 +43,29 @@ class SendReceipts {
         this.seconds = seconds;
     }
 
+    Claim probe(String actor, String client, String digest) {
+        return lookup(actor, client, digest, null);
+    }
+
     Claim acquire(String actor, String client, String digest) {
+        return lookup(actor, client, digest, id(""));
+    }
+
+    private Claim lookup(String actor, String client, String digest, String owner) {
         String key = "aichat:v2:send:" + actor + ":" + client;
-        String owner = id("");
-        String pending = codec.encode(fields("state", "PENDING", "ownerToken", owner, "digest", digest));
+        String pending = owner == null ? null
+                : codec.encode(fields("state", "PENDING", "ownerToken", owner, "digest", digest));
         long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
         do {
-            String raw = MessageWindow.cached(() -> redis.execute(CLAIM, List.of(key), pending));
+            String raw = MessageWindow.cached(() -> owner == null
+                    ? redis.opsForValue().get(key) : redis.execute(CLAIM, List.of(key), pending));
+            if (owner == null && raw == null) return new Claim(key, null, digest, null);
             var item = codec.parse(raw);
             if ("COMMITTED".equals(item.path("state").asText())) {
                 if (!digest.equals(item.path("digest").asText())) throw problem(409, "SEND_KEY_CONFLICT");
                 return new Claim(key, null, digest, item);
             }
-            if (owner.equals(item.path("ownerToken").asText())) {
+            if (owner != null && owner.equals(item.path("ownerToken").asText())) {
                 var claim = new Claim(key, owner, digest, null);
                 TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                     @Override public void afterCompletion(int status) {

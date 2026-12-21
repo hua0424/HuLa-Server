@@ -19,12 +19,15 @@ import static io.huaaichat.v2.api.DirectRoomsController.bool;
 @RequestMapping("/api/v2")
 @Transactional(isolation = Isolation.READ_COMMITTED)
 class GroupRoomsController {
+    private final AiclawPolicy policy;
     private final JdbcTemplate db;
     private final HumanSession sessions;
     private final GroupChanges changes;
     private final AvatarController avatars;
 
-    GroupRoomsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes, AvatarController avatars) {
+    GroupRoomsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
+                         AvatarController avatars, AiclawPolicy policy) {
+        this.policy = policy;
         this.db = db;
         this.sessions = sessions;
         this.changes = changes;
@@ -119,6 +122,7 @@ class GroupRoomsController {
         if (!actor.equals(target) && ContactsController.blocked(db, ContactsController.Pair.of(actor, target))) {
             throw problem(403, "USER_BLOCKED");
         }
+        if (aiclaw && !policy.allowsGroup()) throw AiclawPolicy.denied();
         if (active(room, target)) {
             return ResponseEntity.ok(fields("roomId", room, "targetUserId", target, "status", "ALREADY_MEMBER"));
         }
