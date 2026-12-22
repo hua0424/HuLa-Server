@@ -1,0 +1,6 @@
+.git
+.agents/
+target/
+.env
+.env.*
+h5-dist/

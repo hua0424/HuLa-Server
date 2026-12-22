@@ -1,87 +1,48 @@
 # CLAUDE.md
 
-本文件说明 server 构建、架构与协议。跨组件质量判据见伞仓 `../docs/agents/verification.md`；部署示例是操作参考，不代表已取得目标环境写入授权。
+本文件说明 `HuLa-Server` 的根目录构建、架构与协议约定。跨组件质量判据见伞仓 `aichatoverview` 的 `docs/agents/verification.md`；部署与运维示例是操作参考，不代表已取得目标环境写入授权。
 
 ## Overview
 
-HuLa-Server (`com.luohuo.flex`) is the IM + AI backend for HuLa, built on Spring Cloud 2024 / Spring Boot 3 / Java 21, with Netty, MyBatis-Plus, RocketMQ, Redis, and MySQL. It is a Maven multi-module microservices system. The framework parts (modeled on lamp-cloud) are split out into a separately-versioned starter library.
+`HuLa-Server`（Java 根包 `io.huaaichat`）是 Aichat 服务端工程，基于 Spring Boot 3.4 / Java 21、Netty、MySQL（JDBC + Flyway）、Redis、RocketMQ 4.9.4 与 MinIO 对象存储构建，采用单仓根目录结构打包单个 `all` 可执行镜像。
 
-## Two top-level Maven projects (build order matters)
+## Repository Layout
 
-This repo contains **two independent Maven reactors**, not one:
+- `pom.xml` — 单模块 Maven 工程（`groupId=io.huaaichat`，`artifactId=aichat-server-v2`，`finalName=aichat-server-v2`，输出制品 `target/aichat-server-v2.jar`）。
+- `Dockerfile` — 两阶段构建（Maven + Temurin 21 JRE），保留 `ARG VCS_REF` / `org.opencontainers.image.revision` 标签、运行用户 `10001:10001`、端口 `8080`（HTTP）与 `8081`（Netty WS）。
+- `src/main/java/io/huaaichat/` — 入口类 `AichatApplication` 以及 `api/`、`attachment/`、`ws/` 模块。
+- `src/main/resources/` — `application.properties`、Flyway 迁移脚本 `db/migration/V1..V3*.sql`（已上线迁移严禁改动原名原文）、Redis Lua 脚本 `redis/*.lua`。
+- `src/test/java/io/huaaichat/` — 单元测试与可选隔离数据库/MinIO 集成测试。
+- `docker-compose.dev.yml`、`nginx/`、`env/`、`scripts/` — 本地隔离双副本开发/验收编排、边缘 Nginx 模板、示例环境变量与验证脚本。
 
-1. **`luohuo-util/`** — the framework/starter library (version `3.0.6`, artifacts under `com.luohuo`). Provides `luohuo-core`, `luohuo-databases`, `luohuo-uid`, `luohuo-tenant`, and the `*-starter` modules (cache, captcha, cloud, echo, log, mq, scan, swagger2, transaction, validator, xss). It is **not** part of the `luohuo-cloud` reactor — it must be `mvn install`ed to the local repo **first**, because `luohuo-cloud` depends on its published artifacts.
-
-2. **`luohuo-cloud/`** — the actual microservices application (version `3.0.6`), which consumes the `luohuo-util` artifacts.
-
-### Build commands
+## Build & Test Commands
 
 ```bash
-# 1. Install the framework library to the local Maven repo (REQUIRED first):
-cd luohuo-util
-mvn clean install -Dmaven.javadoc.skip=true -Dgpg.skip=true -Dmaven.source.skip=true -f pom.xml
+# 全量编译、测试与打包（制品：target/aichat-server-v2.jar）
+mvn -B -ntp clean package
 
-# 2. Install the microservices reactor. The `install` (not just `package`) step is REQUIRED:
-#    src/main/filters/*.properties values are filtered into target/ during install — bootstrap.yml
-#    placeholders like @nacos.ip@, @profile.active@, @database.type@ are resolved at this step.
-cd ../luohuo-cloud
-mvn clean install
+# 仅执行自动化测试
+mvn -B -ntp test
 
-# Bump version across a reactor:
-mvn versions:set -DnewVersion="3.0.7" -DskipTests -DgenerateBackupPoms=false
+# 构建根目录 Docker 镜像（注入 revision）
+docker build --build-arg VCS_REF="$(git rev-parse HEAD)" -t aichat-v2:dev .
 ```
 
-测试范围以当前源码、POM 和实际运行输出为准。部署配方可能跳过测试，仅证明构建，不能报告为单测通过；运行正确性需要对应版本的实际服务行为与端到端证据，构建成功不能代替。 Production deploy uses `luohuo-cloud/src/main/bin/*.sh` (Jenkins) — `run.sh <module> <dir> <profile> {start|stop|restart|status}`, plus per-service `restart-luohuo-*.sh` and `all-start.sh` / `all-stop.sh`.
+测试范围以当前源码、POM 与实际运行输出为准：
+- 默认 `mvn test` 运行离线单测；依赖一次性隔离 MySQL / Redis / MinIO 的测试类（`ObjectStorageTest`、`M2MaintenanceDatabaseTest`、`AcceptedGroupTaskDatabaseTest`、`AiclawAdmissionDatabaseTest`）在未提供对应隔离环境变量时自动跳过。
+- 构建成功不能替代运行时探针、双副本联调与 Flyway 迁移实测。
 
-## Required infrastructure (must be running before any service)
+## Runtime Contract & Ports
 
-Nacos (dev: `3.0.2`, web port `8080`; older `8848`), RocketMQ, MySQL, Redis. Optional: Seata, Sentinel dashboard. See `luohuo-cloud/开发必看.md` for the local bring-up steps and `docs/install/docker/` for one-click component deployment. Import schemas from `docs/sql/` (`luohuo_dev.sql`, `luohuo_im_01.sql`).
+- **HTTP 端口**：默认 `8080`（`SERVER_PORT`），提供 `/api/v2/**`、`/health/live`、`/health/ready`。
+- **WebSocket 端口**：默认 `8081`（`AICHAT_WS_PORT`），单 Netty 监听器同时承载 `/ws/chat` 与 `/ws/plugin`（协议 `v:2`）。
+- **边缘代理与内部通信**：
+  - 可信边缘代理（Nginx）通过 `AICHAT_PROXY_SECRET` 认证并透传 `X-Aichat-Client-IP`；应用强制 `server.forward-headers-strategy=none`。
+  - 双副本通过 `AICHAT_INSTANCE_ID`、`AICHAT_INTERNAL_ENDPOINT`、`AICHAT_INTERNAL_SECRET` 及 Redis 路由表与 RocketMQ 协同投递。
+- **消息窗口与回执**：聊天窗口与 24h 发送回执保存在 Redis（`aichat:v2:` 前缀），控制事件继续走 SQL Outbox；详见 [README.md](README.md)。
+- **AI 能力（aiclaw）**：通过 `AICHAT_AICLAW_MODE`（默认 `DIRECT_ONLY`）与 `AiclawPolicy` 控制准入，经 `/ws/plugin` 与插件端通信，不引入服务端直连 LLM。
+- **Flyway 迁移**：`src/main/resources/db/migration/` 下的既有迁移文件（`V1__init_aichat_v2.sql`、`V2__index_message_receipt.sql`、`V3__aiclaw_task_trigger_dedup.sql`）必须保持原名原文与校验和不变；生产/隔离环境可设 `SPRING_FLYWAY_ENABLED=false` 由单次迁移任务先执行。
 
-## Configuration lives in Nacos, not in the jars
+## Local Isolated Compose
 
-Each `*-server` ships only a thin `bootstrap.yml` (filtered placeholders) + `bootstrap-dev.yml` (switches logback config). **All real config is pulled from Nacos** via `shared-configs`: `common.yml`, `redis.yml`, the datasource config (`@database.type@`), and `rocketmq.yml`. The seed copies of every Nacos config live in `luohuo-support/luohuo-boot-server/src/main/resources/config/{dev,prod}/` (`mysql.yml`, `redis.yml`, `rocketmq.yml`, `sa-token.yml`, `oss.yml`, `gateway-server.yml`, per-service `*-server.yml`, …). **Edit config there and re-publish to Nacos** — editing a running service's classpath does nothing.
-
-## Module anatomy
-
-`luohuo-cloud` aggregates these reactors (see root `pom.xml`): `luohuo-dependencies-parent` (BOM / version management), `luohuo-public` (shared SDKs), `luohuo-base`, `luohuo-oauth`, `luohuo-ws`, `luohuo-im`, `luohuo-gateway`, `luohuo-support`, `luohuo-system`. (The upstream `luohuo-ai` direct-LLM module and `luohuo-generator` scaffolding tool were retired wholesale in aichatoverview#168 — AI capability lives exclusively on the aiclaw path via `plugins`, see below.)
-
-Each business service follows the same **five-layer split** (e.g. `luohuo-im/`):
-
-- `*-entity` — domain entities, DTOs, enums
-- `*-facade` — Feign client interfaces + DTOs exposed to **other** services (inter-service contract)
-- `*-biz` — business logic, mappers, services (the bulk of the code)
-- `*-controller` — REST controllers
-- `*-server` — the Spring Boot entry point (`*ServerApplication.java`) + `bootstrap.yml`; this is the deployable
-
-`luohuo-public` holds cross-service building blocks: `luohuo-common`, `luohuo-model`, `luohuo-router`, `luohuo-config-sdk`, `luohuo-file-sdk`, `luohuo-data-scope-sdk`, `luohuo-database-mode`, `luohuo-login-user-facade`, `luohuo-sa-token-ext`.
-
-## Service topology & gateway routing
-
-The gateway (`luohuo-gateway`) is the single entry. It has a virtual `context-path: /api` that `ContextPathFilter` strips, then routes by path prefix (config in `.../config/dev/gateway-server.yml`), each with `StripPrefix=1`:
-
-| Path prefix | Service | Role |
-|---|---|---|
-| `/oauth/**` | luohuo-oauth-server | login (password / SMS / email / QR-scan), token issuance |
-| `/im/**` | luohuo-im-server | messages, groups, friends, conversations (persistence + dispatch) |
-| `/ws/**` | luohuo-ws-server | WebFlux+Netty long connections, push, WebRTC P2P (SRS) |
-| `/base/**` | luohuo-base-server | multi-tenant, org/role/RBAC, application registry |
-| `/system/**` | luohuo-system-server | admin/config, stats, content audit |
-
-(`/ai/**` → luohuo-ai-server was removed in aichatoverview#168; a 404 on `/api/ai/**` is expected.)
-
-`spring.application.path` in each `bootstrap.yml` (e.g. `/im`) must match its gateway prefix — `luohuo-scan-starter` uses it to register endpoint URIs for permission scanning.
-
-## IM message dispatch (the core flow)
-
-Single/group message path: **client → gateway → luohuo-im (persist) → `PushService` → query routing table for the target user's WS node → resolve node-device-user mapping → publish to that WS node's dedicated RocketMQ topic → WS node consumes → look up local session (fingerprint) map → push to client → client ACK → mark delivered**. This "precise routing" (vs. broadcast) is what keeps push O(k) instead of O(N) across nodes — do not reintroduce all-node broadcast. RocketMQ is also used for transactional/ordered messaging in IM.
-
-## AI capability (aiclaw only — `luohuo-ai` is retired)
-
-All AI goes through the **aiclaw** path inside `luohuo-im`: client → `/im/aiclaw/*` + message dispatch → `plugins` (aichat-node) → openclaw gateway → the user's own agent. The upstream direct-LLM module `luohuo-ai` (Spring AI, 20+ providers, image/TTS/video/music) was deleted wholesale with its `ai_*` tables, gateway route, and deploy scripts in aichatoverview#168 — do not reintroduce it or route AI features through server-side LLM calls.
-
-## Conventions
-
-- Auth/permissions: **SA-Token** (`1.42.0`), config in Nacos `sa-token.yml`; gateway does JWT verification + permission checks.
-- Persistence: **MyBatis-Plus** (`3.5.11`) + `mybatis-plus-join`, **Dynamic Datasource** for multi-tenant sharding.
-- Logging path is set in `bootstrap.yml` (absolute path, intentionally — see the comment there); never move logging config out of `bootstrap.yml` or it creates `log.path_IS_UNDEFINED` dirs.
-- `gray_version` metadata in Nacos discovery is used for gray-release routing.
+参考 [README.md](README.md) 使用独立 Compose project name 与空闲回环端口启动双副本和 MySQL/Redis/RocketMQ/MinIO 依赖。本地测试完成后务必停止并清理本次新建的临时容器、卷与网络，严禁触碰共享环境或他人容器。
