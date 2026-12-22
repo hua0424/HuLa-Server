@@ -32,9 +32,12 @@ build/
 ### VS Code ###
 .vscode/
 
-docker/logs/**
-docker/namesrv/**
-docker/store/**
-docker/console/**
-docker/minio/**
-docker/redis/**
+### Local runtime & secrets ###
+.env
+.env.*
+!.env.example
+/h5-dist/
+
+### Machine-local agent skill (never commit) ###
+.agents/skills/server-compile-deploy
+.agents/skills/server-compile-deploy/

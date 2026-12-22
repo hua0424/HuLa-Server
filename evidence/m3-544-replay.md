@@ -13,16 +13,16 @@ set -a
 source "$V2_M3_ENV"
 set +a
 export V2_BUILD_SHA="$(git rev-parse HEAD)"
-docker compose --env-file "$V2_M3_ENV" -p v2-m3-544 -f aichat-server-v2/docker-compose.dev.yml up -d --build --wait --wait-timeout 360
+docker compose --env-file "$V2_M3_ENV" -p v2-m3-544 -f docker-compose.dev.yml up -d --build --wait --wait-timeout 360
 (cd "$V2_M3_MOCK" && npm ci && npm test)
 python3 -m venv /tmp/v2-m3-python
 /tmp/v2-m3-python/bin/pip install 'PyMySQL==1.1.2' 'websockets==16.0' requests redis websocket-client
-/tmp/v2-m3-python/bin/python -u aichat-server-v2/scripts/v2-m3-sample.py > m3-replay.jsonl
+/tmp/v2-m3-python/bin/python -u scripts/v2-m3-sample.py > m3-replay.jsonl
 ```
 
 重放经固定 mock 的 `npm start` 入口。测试代理通过公开控制 API 注入 ACK、回执和快照丢帧，日志仅记录合成样本的 HTTP 状态、帧类型、代次、请求 ID、启动次数和数据库终态计数。重放会停止并恢复隔离的 replica-b，并通过 Docker bridge IP 检查任务账本和 Redis 心跳。4 小时长任务和 2 小时撤权测试使用 mock 时钟。180 秒待确认和 72 小时附件到期分别通过隔离的 Redis 心跳时间及附件到期时间测试准入边界。
 
-M1/M2 回归使用仓库的 `scripts/v2-m1-sample.py`、`scripts/v2-m2-sample.py`，将 `--edge`、`--http-a`、`--http-b`、`--ws-a`、`--ws-b` 指向上述五个入口，其中 WebSocket URL 追加 `/ws/chat`。M1 使用 `--development-http`。Java 测试使用 JDK 21 和 `mvn -B -ntp -f aichat-server-v2/pom.xml test`。启用现有 MySQL 与 MinIO 测试时，将 `V2_M2_DISPOSABLE_JDBC_*` 和 `AICHAT_STORAGE_*` 指向同一套隔离依赖。
+M1/M2 回归使用仓库的 `scripts/v2-m1-sample.py`、`scripts/v2-m2-sample.py`，将 `--edge`、`--http-a`、`--http-b`、`--ws-a`、`--ws-b` 指向上述五个入口，其中 WebSocket URL 追加 `/ws/chat`。M1 使用 `--development-http`。Java 测试使用 JDK 21 和 `mvn -B -ntp -f pom.xml test`。启用现有 MySQL 与 MinIO 测试时，将 `V2_M2_DISPOSABLE_JDBC_*` 和 `AICHAT_STORAGE_*` 指向同一套隔离依赖。
 
 ## 权限差集
 

@@ -1,6 +1,6 @@
 # Aichat V2 服务端
 
-对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536)和 [huaaichat/aichatoverview#537](https://github.com/huaaichat/aichatoverview/issues/537)。设计来源为伞仓 `master` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/plugin` 共用每个副本的 Netty 监听器。
+对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536)和 [huaaichat/aichatoverview#537](https://github.com/huaaichat/aichatoverview/issues/537)。设计来源为伞仓 `master` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本仓库根目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像（Maven 制品路径保持 `target/aichat-server-v2.jar`）。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/plugin` 共用每个副本的 Netty 监听器。
 
 ## Redis 聊天窗口（#578）
 

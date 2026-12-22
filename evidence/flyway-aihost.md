@@ -15,7 +15,7 @@ GRANT SELECT, INSERT, CREATE ON `aichat_v2`.*
 
 ## 命令
 
-从 PR 中的 `aichat-server-v2/` 目录执行。设 `V2_NETWORK` 为隔离 Compose 网络名。准备两个权限为 0600 的文件，路径分别放入 `FLYWAY_ENV_FILE`、`MYSQL_ENV_FILE`。前者含 `FLYWAY_URL`、`FLYWAY_USER`、`FLYWAY_PASSWORD`，后者含 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_USER`、`MYSQL_PWD`。`FLYWAY_URL` 使用 `jdbc:mysql://<network-mysql-dns>:3306/aichat_v2?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true`，两个文件指向同一目标。使用 Bash 运行下列命令，将终端结果按前、后两段归档。
+从仓库根目录执行（原 `aichat-server-v2/` 目录已上移至根）。设 `V2_NETWORK` 为隔离 Compose 网络名。准备两个权限为 0600 的文件，路径分别放入 `FLYWAY_ENV_FILE`、`MYSQL_ENV_FILE`。前者含 `FLYWAY_URL`、`FLYWAY_USER`、`FLYWAY_PASSWORD`，后者含 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_USER`、`MYSQL_PWD`。`FLYWAY_URL` 使用 `jdbc:mysql://<network-mysql-dns>:3306/aichat_v2?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true`，两个文件指向同一目标。使用 Bash 运行下列命令，将终端结果按前、后两段归档。
 
 ```bash
 set -euo pipefail
