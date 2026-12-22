@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-本文件说明 `HuLa-Server` 的根目录构建、架构与协议约定。跨组件质量判据见伞仓 `../docs/agents/verification.md`；部署与运维示例是操作参考，不代表已取得目标环境写入授权。
+本文件说明 `HuLa-Server` 的根目录构建、架构与协议约定。跨组件质量判据见伞仓 `aichatoverview` 的 `docs/agents/verification.md`；部署与运维示例是操作参考，不代表已取得目标环境写入授权。
 
 ## Overview
 
@@ -13,7 +13,7 @@
 - `src/main/java/io/huaaichat/` — 入口类 `AichatApplication` 以及 `api/`、`attachment/`、`ws/` 模块。
 - `src/main/resources/` — `application.properties`、Flyway 迁移脚本 `db/migration/V1..V3*.sql`（已上线迁移严禁改动原名原文）、Redis Lua 脚本 `redis/*.lua`。
 - `src/test/java/io/huaaichat/` — 单元测试与可选隔离数据库/MinIO 集成测试。
-- `docker-compose.dev.yml`、`nginx/`、`env/`、`scripts/`、`evidence/` — 本地隔离双副本开发/验收编排、边缘 Nginx 模板、示例环境变量、验证脚本与留痕文档。
+- `docker-compose.dev.yml`、`nginx/`、`env/`、`scripts/` — 本地隔离双副本开发/验收编排、边缘 Nginx 模板、示例环境变量与验证脚本。
 
 ## Build & Test Commands
 

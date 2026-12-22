@@ -1,6 +1,6 @@
 # Aichat V2 服务端
 
-对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536)和 [huaaichat/aichatoverview#537](https://github.com/huaaichat/aichatoverview/issues/537)。设计来源为伞仓 `master` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本仓库根目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像（Maven 制品路径保持 `target/aichat-server-v2.jar`）。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/plugin` 共用每个副本的 Netty 监听器。
+对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536) 和 [huaaichat/aichatoverview#537](https://github.com/huaaichat/aichatoverview/issues/537)。设计来源为伞仓固定提交 `d422c931` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本仓库根目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像（Maven 制品路径保持 `target/aichat-server-v2.jar`）。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/plugin` 共用每个副本的 Netty 监听器。
 
 ## Redis 聊天窗口（#578）
 
@@ -37,7 +37,7 @@ Compose 使用独立的 `aichat-v2-dev` 项目、桥接网络与命名卷。MySQ
 
 ## 后端验收
 
-`GET /health/live` 与 `GET /health/ready` 返回 HTTP 200 和 `{"status":"UP"}`。探针未通过时返回 503 和 `{"status":"DOWN"}`。就绪检查覆盖应用状态、Netty 监听与 MySQL 连通。API 前缀的路由检查用未注册路径验证 404、错误结构及请求 ID。路径冒烟覆盖两个 WS 路由的 HTTP 101。在 M1 私聊路径中，`/ws/chat` 升级后须发送 `ws.auth`，服务端核销 REST 签发的单次票据。
+`GET /health/live` 与 `GET /health/ready` 返回 HTTP 200 和 `{"status":"UP"}`。探针未通过（例如 MySQL 不可达）时 `/health/ready` 返回 503 和 `{"status":"DOWN"}`，`/health/live` 保持 200。就绪检查覆盖应用状态、Netty 监听与 MySQL 连通。API 前缀的路由检查用未注册路径验证 404、错误结构及请求 ID。路径冒烟覆盖两个 WS 路由的 HTTP 101。在 M1 私聊路径中，`/ws/chat` 升级后须发送 `ws.auth`，服务端核销 REST 签发的单次票据。
 
 在空库启动两个副本后，Flyway 通过数据库锁串行执行同一迁移。以下查询验收表数与记录。
 
@@ -53,7 +53,36 @@ SQL
 
 MinIO 冒烟复用同一个存储适配器。将 `AICHAT_STORAGE_ENDPOINT` 指向本机 MinIO 冒烟端口，通过环境注入该桶的应用访问密钥及桶名，然后运行 `mvn -B -ntp -Dtest=ObjectStorageTest test`。测试在两个前缀下以同一对象 ID 分别上传并读取不同内容，再清理对象。运行 `scripts/v2-minio-policy-check.sh` 验证应用账号无法写入前缀外路径，并验证匿名请求无法读取私有对象。
 
-实测记录见 [后端 Compose 验收](evidence/compose-verification.md)。aihost 采用[单次迁移操作](evidence/flyway-aihost.md)，应用副本启动时关闭 Flyway。
+### 单次独立 Flyway 迁移（应用关闭 Flyway 场景）
+
+联调或受控环境可先由独立迁移账号单次执行 Flyway，再以 `SPRING_FLYWAY_ENABLED=false`（本仓 Compose 对应 `V2_FLYWAY_ENABLED=false`）启动应用双副本。最小建表迁移权限需要目标库 `SELECT, INSERT, CREATE`（如涉及现有表结构变更迁移还需对应 `ALTER`/`INDEX` 权限）。在仓库根目录执行（需提前准备权限 `0600` 的 `FLYWAY_ENV_FILE` 含 `FLYWAY_URL`/`FLYWAY_USER`/`FLYWAY_PASSWORD` 与 `MYSQL_ENV_FILE` 含 `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_USER`/`MYSQL_PWD`，且双副本保持停止直至后置核验通过）：
+
+```bash
+set -euo pipefail
+: "${V2_NETWORK:?}" "${FLYWAY_ENV_FILE:?}" "${MYSQL_ENV_FILE:?}"
+sql() {
+  docker run --rm -i --network "$V2_NETWORK" --env-file "$MYSQL_ENV_FILE" mysql:5.7.41 \
+    sh -c 'mysql --batch --skip-column-names -h"$MYSQL_HOST" -P"$MYSQL_PORT" -u"$MYSQL_USER" aichat_v2'
+}
+
+sql <<'SQL'
+SELECT VERSION(), DATABASE(), COUNT(*) FROM information_schema.tables
+ WHERE table_schema=DATABASE();
+SQL
+
+# Flyway CLI 校验镜像摘要：sha256:88dfed741ab3f5604140e8106ad837579e0ff2efe53bf60a78b79ba6a851a658
+docker run --rm --network "$V2_NETWORK" --env-file "$FLYWAY_ENV_FILE" \
+  --mount "type=bind,src=$PWD/src/main/resources/db/migration,dst=/flyway/sql,readonly" \
+  flyway/flyway:10.20.1 -connectRetries=6 -createSchemas=false -cleanDisabled=true migrate
+
+sql <<'SQL'
+SELECT COUNT(*) AS business_tables FROM information_schema.tables
+ WHERE table_schema=DATABASE() AND table_name <> 'flyway_schema_history';
+SELECT installed_rank, version, script, checksum, success FROM flyway_schema_history ORDER BY installed_rank;
+SQL
+```
+
+迁移退出非零或后置表数/历史记录不符时暂停启动应用副本；凭据或密码哈希不得进入迁移日志摘录、PR 或 Issue。历史 #536 阶段验收记录见文末固定基线归档。
 
 ## M1 真人私聊与双副本验证
 
@@ -71,7 +100,7 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 
 ## H5 同源模板
 
-前端构建使用相对 base `./` 和 Hash 路由。将外部前端构建目录通过 `V2_H5_DIR` 挂载。目录使用各自的 `index.html`，缺失静态路径返回 404。浏览器使用同源根路径 `/api/v2`、`/ws/chat`、`/ws/plugin`，Nginx 保留客户端 Origin。运行检查脚本时可用 `V2_ORIGIN` 指定实际入口 Origin。模板日志在 [evidence](evidence/) 中单列，来自运维交接时的模拟上游。真实镜像验收覆盖后端路由和探针。
+前端构建使用相对 base `./` 和 Hash 路由。将外部前端构建目录通过 `V2_H5_DIR` 挂载。目录使用各自的 `index.html`，缺失静态路径返回 404。浏览器使用同源根路径 `/api/v2`、`/ws/chat`、`/ws/plugin`，Nginx 保留客户端 Origin。运行检查脚本时可用 `V2_ORIGIN` 指定实际入口 Origin。早期运维交接的模拟上游模板日志已归档至基线提交 `cba1bd4a`（见文末固定基线归档）。真实镜像验收覆盖后端路由和探针。
 
 ## 停止
 
@@ -90,3 +119,39 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 ### 附件有效期验收
 
 从本目录运行 `scripts/v2-attachment-ttl-check.py <本机候选镜像>`。使用 Python 3.9+ 和支持 `!override` 的 Docker Compose 2.24.4+，预先准备本文件所用 Compose 的 MySQL、Redis、RocketMQ 和 MinIO 镜像。脚本创建随机项目和环回端口，退出时移除本次项目及卷。JSON 日志记录 A/B 默认、300 秒和恢复默认三段的上传及原到期时间、自然等待到期后的双副本读取、头像对照和非法配置的启动退出。MySQL 只读查询单独验证已存到期值的前 1ms 与等号判定。
+
+## M3 与 R1 隔离重放
+
+从仓库根目录运行。准备独立的 `v2-m3-544` Compose 项目与独立的 MySQL、Redis、RocketMQ、MinIO 卷及凭据；参考 `env/aichat-v2.env.example` 生成权限为 `0600` 的环境文件，配置 `V2_REPLICA_A_PORT=30480`、`V2_REPLICA_B_PORT=30481`、`V2_REPLICA_A_WS_PORT=30482`、`V2_REPLICA_B_WS_PORT=30483`、`V2_EDGE_PORT=30486`、`V2_MINIO_PORT=30490`、`V2_H5_ORIGINS=http://127.0.0.1:30486`、`V2_H5_COOKIE_SECURE=false`（M2 回归另设 `V2_NOTIFICATIONS_V2_ENABLED=true`；`30484`/`30485` 留给本地夹具 HTTP/WS 代理）。
+
+```sh
+export V2_M3_ENV=/absolute/path/to/isolated.env
+export V2_M3_MOCK=/absolute/path/to/fixed/tools/plugins-mock
+set -a
+source "$V2_M3_ENV"
+set +a
+export V2_BUILD_SHA="$(git rev-parse HEAD)"
+docker compose --env-file "$V2_M3_ENV" -p v2-m3-544 -f docker-compose.dev.yml up -d --build --wait --wait-timeout 360
+(cd "$V2_M3_MOCK" && npm ci && npm test)
+python3 -m venv /tmp/v2-m3-python
+/tmp/v2-m3-python/bin/pip install 'PyMySQL==1.1.2' 'websockets==16.0' requests redis websocket-client
+/tmp/v2-m3-python/bin/python -u scripts/v2-m3-sample.py > m3-replay.jsonl
+```
+
+R1 定向重放使用同一入口并追加 `--direct-only`（验证在线/离线 aiclaw 私聊、发送回执、终态幂等、屏蔽/停用/软删拒发及普通真人私聊/群 `@` 回归）。M1/M2 回归可继续使用 `scripts/v2-m1-sample.py`（加 `--development-http`）和 `scripts/v2-m2-sample.py` 指向上述五个入口。Java 全量测试在仓库根目录执行 `mvn -B -ntp test`（注入 `V2_M2_DISPOSABLE_JDBC_*`、`V2_DISPOSABLE_REDIS_PORT` 与 `AICHAT_STORAGE_*` 指向同一套隔离依赖）。
+
+M3 运行账户相对早期基础权限的表级用途增量：
+- `aiclaw_instance`：新增 `INSERT`，沿用读取与行锁并增加实例资料、密钥、启用状态与路由代次的 `UPDATE`。
+- `aiclaw_task`：新增 `SELECT`、`INSERT`、`UPDATE`。
+- `account`、`login_session`、`room`、`chat_message`、`outbox_event`：沿用已有表级操作权限。
+
+## 历史验收归档
+
+早期阶段验收记录与模拟上游模板日志保留在迁移前固定基线提交 `cba1bd4ab278572d879f1b68ba04537f4c46ef61`：
+
+- [#536 后端 Compose 验收](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/compose-verification.md)
+- [#536 aihost 单次 Flyway 操作记录](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/flyway-aihost.md)
+- [#537 M1 阶段验收 V2-M1-20261211-04](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/V2-M1-20261211-04.md)
+- [#537 M1 复审回归 V2-M1-20261211-06](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/V2-M1-20261211-06.md)
+- [#544 M3 后端隔离验证记录](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/m3-544-replay.md)
+- 模拟上游模板日志（[#536/#538 运维交接](https://github.com/hua0424/HuLa-Server/tree/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence)）：[`template-check.log`](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/template-check.log)、[`template-h5.log`](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/template-h5.log)、[`template-origin.log`](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/template-origin.log)、[`template-split.log`](https://github.com/hua0424/HuLa-Server/blob/cba1bd4ab278572d879f1b68ba04537f4c46ef61/aichat-server-v2/evidence/template-split.log)
