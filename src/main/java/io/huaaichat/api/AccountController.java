@@ -60,6 +60,7 @@ public class AccountController {
         if (!registrationEnabled) throw problem(403, "REGISTRATION_DISABLED");
         sessions.rate("register", sessions.clientAddress(request), 20);
         String username = username(body);
+        if (username.startsWith("ac_") || username.startsWith("u_")) throw problem(400, "INVALID_ARGUMENT");
         String displayName = text(body, "displayName", 100, true);
         if (displayName.isBlank()) throw problem(400, "INVALID_ARGUMENT");
         String userId = id("u_");
@@ -187,9 +188,10 @@ public class AccountController {
         if (q.isBlank() || q.length() > 100) throw problem(400, "INVALID_ARGUMENT");
         String pattern = "%" + q.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
         var rows = db.queryForList("SELECT " + PUBLIC_FIELDS + """
-                 FROM account WHERE status='ACTIVE' AND account_type='HUMAN' AND id>? AND id<>?
-                  AND (username LIKE ? ESCAPE '!' OR display_name LIKE ? ESCAPE '!') ORDER BY id LIMIT ?
-                """, cursor.isEmpty() ? "" : identifier(cursor), session.userId(), pattern, pattern, limit + 1);
+                 FROM account WHERE status='ACTIVE' AND id>? AND id<>?
+                  AND (id=CAST(? AS BINARY) OR display_name LIKE ? ESCAPE '!'
+                       OR (account_type='HUMAN' AND username LIKE ? ESCAPE '!')) ORDER BY id LIMIT ?
+                """, cursor.isEmpty() ? "" : identifier(cursor), session.userId(), q, pattern, pattern, limit + 1);
         var page = rows.subList(0, Math.min(limit, rows.size()));
         return fields("items", page.stream().map(AccountController::publicUser).toList(),
                 "nextCursor", rows.size() > limit ? page.getLast().get("id") : null);
