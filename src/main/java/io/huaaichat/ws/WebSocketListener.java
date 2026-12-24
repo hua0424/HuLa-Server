@@ -30,37 +30,76 @@ import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.SmartLifecycle;
 import org.springframework.boot.availability.AvailabilityChangeEvent;
 import org.springframework.boot.availability.ReadinessState;
-import org.springframework.context.event.ContextClosedEvent;
-import org.springframework.context.event.EventListener;
-import org.springframework.core.annotation.Order;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
-import java.util.concurrent.TimeUnit;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
 public class WebSocketListener implements SmartLifecycle {
     private static final Logger LOG = LoggerFactory.getLogger(WebSocketListener.class);
+    // Must stop before Spring Boot 3.4 WebServerGracefulShutdownLifecycle (DEFAULT_PHASE - 1024 = 2147482623)
+    // and before LettuceConnectionFactory (phase = 0) so readiness, /internal/v2/ws/deliver-batch, and Redis DEL remain available.
+    static final int SHUTDOWN_PHASE = SmartLifecycle.DEFAULT_PHASE;
+    static final long DEFAULT_DRAIN_POLL_INTERVAL_MS = 500L;
+
     private final int port;
     private final ChatRoutes routes;
     private final ObjectMapper json;
+    private final PodLeaseHeartbeat podLeaseHeartbeat;
+    private final ApplicationEventPublisher events;
+    private final long preWaitMs;
+    private final long drainMaxMs;
+    private final long pollIntervalMs;
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
     private DefaultEventExecutorGroup authWorkers;
     private EventLoopGroup acceptors;
     private EventLoopGroup connections;
     private volatile Channel listener;
 
-    WebSocketListener(@Value("${aichat.ws.port}") int port, ChatRoutes routes, ObjectMapper json) {
+    @Autowired
+    WebSocketListener(@Value("${aichat.ws.port}") int port,
+                      ChatRoutes routes,
+                      ObjectMapper json,
+                      PodLeaseHeartbeat podLeaseHeartbeat,
+                      ApplicationEventPublisher events,
+                      @Value("${aichat.ws.drain.pre-wait-ms:5000}") long preWaitMs,
+                      @Value("${aichat.ws.drain.max-ms:15000}") long drainMaxMs) {
+        this(port, routes, json, podLeaseHeartbeat, events, preWaitMs, drainMaxMs, DEFAULT_DRAIN_POLL_INTERVAL_MS);
+    }
+
+    public WebSocketListener(int port, ChatRoutes routes, ObjectMapper json,
+                             PodLeaseHeartbeat podLeaseHeartbeat, ApplicationEventPublisher events,
+                             long preWaitMs, long drainMaxMs, long pollIntervalMs) {
         this.port = port;
         this.routes = routes;
         this.json = json;
+        this.podLeaseHeartbeat = podLeaseHeartbeat;
+        this.events = events;
+        this.preWaitMs = Math.max(0L, preWaitMs);
+        this.drainMaxMs = Math.max(0L, drainMaxMs);
+        this.pollIntervalMs = Math.max(1L, pollIntervalMs);
+    }
+
+    WebSocketListener(int port, ChatRoutes routes, ObjectMapper json) {
+        this(port, routes, json, null, null, 0L, 0L, DEFAULT_DRAIN_POLL_INTERVAL_MS);
+    }
+
+    @Override
+    public int getPhase() {
+        return SHUTDOWN_PHASE;
     }
 
     @Override
     public void start() {
+        stopped.set(false);
         routes.start();
         authWorkers = new DefaultEventExecutorGroup(4);
         acceptors = new NioEventLoopGroup(1);
@@ -78,33 +117,110 @@ public class WebSocketListener implements SmartLifecycle {
                     })
                     .bind(port).syncUninterruptibly().channel();
             LOG.info("Netty WebSocket listener bound on port {}", port);
+            if (podLeaseHeartbeat != null) {
+                podLeaseHeartbeat.start();
+            }
         } catch (RuntimeException failure) {
-            stop();
+            if (podLeaseHeartbeat != null) {
+                podLeaseHeartbeat.stopRenewal();
+            }
+            closeNetty();
             throw failure;
         }
     }
 
-    @EventListener
-    @Order(0)
-    public void stopAdmission(ContextClosedEvent event) {
-        AvailabilityChangeEvent.publish(event.getApplicationContext(), ReadinessState.REFUSING_TRAFFIC);
-        routes.drain();
-    }
-
     @Override
     public void stop() {
+        if (!stopped.compareAndSet(false, true)) return;
+        boolean interrupted = false;
+        try {
+            if (events != null) {
+                AvailabilityChangeEvent.publish(events, this, ReadinessState.REFUSING_TRAFFIC);
+            }
+            routes.beginDrain();
+            if (podLeaseHeartbeat != null) {
+                podLeaseHeartbeat.stopRenewal();
+            }
+            int initialConnections = routes.activeConnectionCount();
+            LOG.info("WS graceful drain started: readiness=REFUSING_TRAFFIC draining=true activeConnections={} preWaitMs={} drainMaxMs={}",
+                    initialConnections, preWaitMs, drainMaxMs);
+
+            if (preWaitMs > 0 && !sleepQuietly(preWaitMs)) {
+                interrupted = true;
+            }
+
+            int notified = routes.broadcastDrainingReconnect();
+            LOG.info("WS graceful drain broadcasted ws.reconnect(SERVER_DRAINING) notifiedConnections={}", notified);
+
+            long drainStartNanos = System.nanoTime();
+            long deadlineNanos = drainStartNanos + TimeUnit.MILLISECONDS.toNanos(drainMaxMs);
+            int remaining = routes.activeConnectionCount();
+            while (remaining > 0 && !interrupted) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    break;
+                }
+                long waitMs = Math.min(pollIntervalMs, Math.max(1L, (remainingNanos + 999_999L) / 1_000_000L));
+                if (!sleepQuietly(waitMs)) {
+                    interrupted = true;
+                    break;
+                }
+                remaining = routes.activeConnectionCount();
+            }
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - drainStartNanos);
+
+            if (remaining > 0) {
+                int forceClosed = routes.forceCloseRemainingConnections();
+                LOG.info("WS graceful drain timeout: force-closed remaining connections with 1001 count={} elapsedMs={}",
+                        forceClosed, elapsedMs);
+            } else {
+                LOG.info("WS graceful drain completed early: activeConnections=0 elapsedMs={}", elapsedMs);
+            }
+
+            if (podLeaseHeartbeat != null) {
+                podLeaseHeartbeat.deleteLease();
+            }
+            closeNetty();
+            LOG.info("WS graceful drain finished: Netty closed");
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void closeNetty() {
         Channel channel = listener;
         listener = null;
         if (channel != null) {
             channel.close().syncUninterruptibly();
         }
-        routes.drain();
-        connections.forEach(loop -> loop.submit(() -> {}).syncUninterruptibly());
-        var acceptingStopped = acceptors.shutdownGracefully(0, 2, TimeUnit.SECONDS);
-        var connectionsStopped = connections.shutdownGracefully(0, 2, TimeUnit.SECONDS);
-        acceptingStopped.syncUninterruptibly();
-        connectionsStopped.syncUninterruptibly();
-        authWorkers.shutdownGracefully(0, 3, TimeUnit.SECONDS).syncUninterruptibly();
+        if (connections != null) {
+            connections.forEach(loop -> loop.submit(() -> {}).syncUninterruptibly());
+        }
+        var acceptingStopped = acceptors != null ? acceptors.shutdownGracefully(0, 2, TimeUnit.SECONDS) : null;
+        var connectionsStopped = connections != null ? connections.shutdownGracefully(0, 2, TimeUnit.SECONDS) : null;
+        if (acceptingStopped != null) {
+            acceptingStopped.syncUninterruptibly();
+        }
+        if (connectionsStopped != null) {
+            connectionsStopped.syncUninterruptibly();
+        }
+        if (authWorkers != null) {
+            authWorkers.shutdownGracefully(0, 3, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+        acceptors = null;
+        connections = null;
+        authWorkers = null;
+    }
+
+    private static boolean sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException interrupted) {
+            return false;
+        }
     }
 
     @Override
@@ -115,6 +231,12 @@ public class WebSocketListener implements SmartLifecycle {
 
     public boolean acceptsConnections() {
         return isRunning() && !routes.isDraining();
+    }
+
+    public int boundPort() {
+        Channel channel = listener;
+        return channel != null && channel.localAddress() instanceof java.net.InetSocketAddress address
+                ? address.getPort() : -1;
     }
 
     private class UpgradeRoute extends SimpleChannelInboundHandler<FullHttpRequest> {

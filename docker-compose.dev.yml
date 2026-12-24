@@ -2,6 +2,7 @@ name: aichat-v2-dev
 
 x-v2-replica: &v2-replica
   image: ${V2_IMAGE:-aichat-v2:dev}
+  stop_grace_period: 40s
   build:
     context: .
     args:

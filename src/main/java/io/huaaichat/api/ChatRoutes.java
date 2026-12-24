@@ -28,6 +28,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 
 import static io.huaaichat.api.ChatApi.*;
 
@@ -42,7 +43,6 @@ public class ChatRoutes {
     private final Outbox outbox;
     private final ObjectMapper json;
     private final String pod;
-    private final String endpoint;
     private final String secret;
     private final Map<String, Connection> local = new ConcurrentHashMap<>();
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
@@ -62,17 +62,21 @@ public class ChatRoutes {
         this.transactions = new TransactionTemplate(manager);
     }
 
+    @Autowired
     ChatRoutes(StringRedisTemplate redis, HumanSession sessions, Outbox outbox, ObjectMapper json,
                @Value("${aichat.instance.id}") String pod,
-               @Value("${aichat.internal.endpoint:http://127.0.0.1:8080}") String endpoint,
                @Value("${aichat.internal.secret:}") String secret) {
         this.redis = redis;
         this.sessions = sessions;
         this.outbox = outbox;
         this.json = json;
         this.pod = pod;
-        this.endpoint = endpoint;
         this.secret = secret;
+    }
+
+    ChatRoutes(StringRedisTemplate redis, HumanSession sessions, Outbox outbox, ObjectMapper json,
+               String pod, String ignoredEndpoint, String secret) {
+        this(redis, sessions, outbox, json, pod, secret);
     }
 
     @PostMapping("/api/v2/realtime/tickets")
@@ -266,10 +270,8 @@ public class ChatRoutes {
         }
     }
 
-    synchronized void publishPod() {
-        if (!draining) redis.opsForValue().set(PREFIX + "pod:" + pod, outbox.encode(fields("endpoint", endpoint)),
-                Duration.ofSeconds(30));
-    }
+    public static final int DRAIN_RETRY_MIN_MS = 250;
+    public static final int DRAIN_RETRY_MAX_MS = 1500;
 
     public void start() {
         draining = false;
@@ -279,15 +281,62 @@ public class ChatRoutes {
         return draining;
     }
 
-    public synchronized void drain() {
-        if (draining) return;
+    public synchronized void beginDrain() {
         draining = true;
-        try {
-            redis.delete(PREFIX + "pod:" + pod);
-        } catch (org.springframework.dao.DataAccessException unavailable) {
-            LOG.warn("Pod route expired by TTL, podUid={}", pod);
+    }
+
+    public int activeConnectionCount() {
+        int count = 0;
+        for (Connection conn : local.values()) {
+            if (conn.channel().isActive()) {
+                count++;
+            }
         }
-        local.values().forEach(conn -> reconnect(conn, "SERVER_DRAINING"));
+        return count;
+    }
+
+    public int broadcastDrainingReconnect() {
+        int notified = 0;
+        for (Connection conn : List.copyOf(local.values())) {
+            Channel channel = conn.channel();
+            if (!channel.isActive()) continue;
+            int retryAfterMs = ThreadLocalRandom.current().nextInt(DRAIN_RETRY_MIN_MS, DRAIN_RETRY_MAX_MS + 1);
+            notified++;
+            runOnEventLoop(channel, () -> {
+                if (!channel.isActive()) return;
+                if (channel.isWritable()) {
+                    write(channel, "ws.reconnect", fields("reason", "SERVER_DRAINING", "retryAfterMs", retryAfterMs));
+                }
+                LOG.info("ws.reconnect podUid={} actorId={} clientType={} connectionEpoch={} reason=SERVER_DRAINING retryAfterMs={}",
+                        pod, conn.actor(), conn.clientType(), conn.epoch(), retryAfterMs);
+            });
+        }
+        return notified;
+    }
+
+    public int forceCloseRemainingConnections() {
+        int closed = 0;
+        for (Connection conn : List.copyOf(local.values())) {
+            Channel channel = conn.channel();
+            if (!channel.isActive()) continue;
+            closed++;
+            runOnEventLoop(channel, () -> {
+                if (!channel.isActive()) return;
+                LOG.info("ws.force_close podUid={} actorId={} clientType={} connectionEpoch={} reason=SERVER_DRAINING closeCode=1001",
+                        pod, conn.actor(), conn.clientType(), conn.epoch());
+                channel.writeAndFlush(new CloseWebSocketFrame(1001, "SERVER_DRAINING"))
+                        .addListener(ChannelFutureListener.CLOSE);
+            });
+        }
+        return closed;
+    }
+
+    private static void runOnEventLoop(Channel channel, Runnable task) {
+        if (channel.eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            channel.eventLoop().execute(task);
+        }
     }
 
     public void ready(Connection conn) {

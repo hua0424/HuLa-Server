@@ -13,6 +13,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.web.context.WebServerGracefulShutdownLifecycle;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -86,7 +87,6 @@ class OutboxRelayJob implements SmartLifecycle {
         if (running) return;
         try {
             producer.start();
-            routes.publishPod();
             consumer.start();
         } catch (Exception failure) {
             producer.shutdown();
@@ -114,6 +114,13 @@ class OutboxRelayJob implements SmartLifecycle {
     }
 
     @Override
+    public int getPhase() {
+        // Shutdown order: WebSocketListener (2147483647) > WebServerGracefulShutdownLifecycle (2147482623)
+        // > OutboxRelayJob (2147482622) > WebServerStartStopLifecycle (2147481599) > LettuceConnectionFactory (0).
+        return WebServerGracefulShutdownLifecycle.SMART_LIFECYCLE_PHASE - 1;
+    }
+
+    @Override
     public boolean isRunning() {
         return running;
     }
@@ -126,13 +133,8 @@ class OutboxRelayJob implements SmartLifecycle {
     }
 
     private void run() {
-        long nextLease = 0;
         while (running) {
             try {
-                if (System.nanoTime() >= nextLease) {
-                    routes.publishPod();
-                    nextLease = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                }
                 if (!relay()) signal.tryAcquire(1, TimeUnit.SECONDS);
             } catch (InterruptedException stop) {
                 Thread.currentThread().interrupt();
