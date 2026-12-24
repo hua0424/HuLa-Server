@@ -1,9 +1,12 @@
 package io.huaaichat.api;
 
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 @Component
+@ConditionalOnRole(AichatRole.CORE)
 final class BotPolicy {
     private final BotMode mode;
 

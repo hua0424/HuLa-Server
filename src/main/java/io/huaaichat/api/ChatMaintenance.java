@@ -1,5 +1,7 @@
 package io.huaaichat.api;
 
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import io.huaaichat.attachment.ObjectStoragePort;
 import org.slf4j.LoggerFactory;
 import java.io.IOException;
@@ -11,6 +13,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
+@ConditionalOnRole(AichatRole.CORE)
 @EnableScheduling
 class ChatMaintenance {
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(ChatMaintenance.class);

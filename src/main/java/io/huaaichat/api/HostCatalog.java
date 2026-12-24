@@ -1,5 +1,7 @@
 package io.huaaichat.api;
 
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.*;
 
@@ -9,6 +11,7 @@ import java.util.Map;
 import static io.huaaichat.api.ChatApi.*;
 
 @RestController
+@ConditionalOnRole(AichatRole.CORE)
 @RequestMapping("/api/v2/hosts/{hostId}")
 record HostCatalog(Hosts hosts, HumanSession humans, ChatRoutes routes, Outbox outbox) {
     @PostMapping("/scan")

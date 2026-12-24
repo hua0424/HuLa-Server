@@ -1,7 +1,11 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -18,6 +22,7 @@ import java.util.*;
 import static io.huaaichat.api.ChatApi.*;
 
 @RestController
+@ConditionalOnRole(AichatRole.CORE)
 class BotTasks {
     private static final Set<String> RESULTS = Set.of("COMPLETED", "FAILED", "NO_REPLY", "CANCELLED");
     private static final Set<String> RUNNING = Set.of("QUEUED", "RUNNING", "UNKNOWN_AFTER_RESTART");
@@ -29,9 +34,18 @@ class BotTasks {
     private final Outbox outbox;
     private final StringRedisTemplate redis;
     private final MessageWindow window;
+    private final RoomMembersCache roomMembers;
 
     BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy) {
+        this(db, routes, humans, hosts, outbox, redis, window, policy,
+                new RoomMembersCache(db, redis, new ObjectMapper()));
+    }
+
+    @Autowired
+    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+                Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
+                RoomMembersCache roomMembers) {
         this.policy = policy;
         this.window = window;
         this.db = db;
@@ -40,6 +54,7 @@ class BotTasks {
         this.hosts = hosts;
         this.outbox = outbox;
         this.redis = redis;
+        this.roomMembers = roomMembers;
     }
 
     private Map<String,Object> bot(String id, boolean lock) {
@@ -49,8 +64,8 @@ class BotTasks {
 
     private boolean lockTarget(Map<String,Object> task, String host, String target) {
         if (!host.equals(task.get("host_id")) || !target.equals(task.get("target_bot_id"))) return false;
-        hosts.route(host, true);
-        return host.equals(bot(target, true).get("host_id"));
+        var row = hosts.route(host, true);
+        return Hosts.enabled(row) && host.equals(bot(target, true).get("host_id"));
     }
 
     void enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq, List<String> mentions,
@@ -421,28 +436,28 @@ class BotTasks {
     }
 
     void deliverStatus(String eventId, JsonNode event, Map<String, List<Map<String, Object>>> batches) {
-        var task = find("delivery_id", event.path("deliveryId").asText(), false);
+        var task = db.queryForList("""
+                SELECT t.*,r.room_type FROM bot_task t JOIN room r ON r.id=t.room_id WHERE t.delivery_id=?
+                """, event.path("deliveryId").asText()).stream().findFirst().orElseGet(Map::of);
         if (task.isEmpty()) return;
         String room = str(task, "room_id");
+        String roomType = str(task, "room_type");
         String sender = str(task, "trigger_user_id");
         String target = str(task, "target_bot_id");
+        BigInteger messageSeq = sequence(task.get("message_seq").toString());
         boolean allowed = allowed(task);
         String state = event.path("status").textValue();
-        for (var row : db.queryForList("""
-                SELECT m.user_id,m.member_epoch,r.room_type FROM room_member m
-                JOIN room r ON r.id=m.room_id JOIN account a ON a.id=m.user_id
-                WHERE m.room_id=? AND m.active=1 AND m.join_after_seq<? AND a.status='ACTIVE' AND a.account_type='HUMAN'
-                  AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
-                    (b.blocker_id=m.user_id AND b.blocked_id IN (?,?)) OR
-                    (b.blocked_id=m.user_id AND b.blocker_id IN (?,?)))
-                """, room, task.get("message_seq"), sender, target, sender, target)) {
-            String actor = str(row, "user_id");
-            String epoch = row.get("member_epoch").toString();
+        var blocked = roomMembers.blockedWithEither(sender, target);
+        for (var member : roomMembers.activeHumans(room)) {
+            if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
+            String actor = member.userId();
+            if (blocked.contains(actor)) continue;
+            String epoch = member.memberEpoch();
             if (actor.equals(sender) && allowed) {
                 routes.deliver(eventId, actor, null, "chat.task.updated", outbox.parse(outbox.encode(
                         fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"), "task", view(task)))), batches);
             }
-            if ("GROUP".equals(row.get("room_type")) && !actor.equals(sender)
+            if ("GROUP".equals(roomType) && !actor.equals(sender)
                     && state != null && (allowed || "DONE".equals(state))
                     && (!"BUSY".equals(state) || RUNNING.contains(str(task, "state")))) {
                 routes.deliver(eventId, actor, null, "chat.run.status", outbox.parse(outbox.encode(

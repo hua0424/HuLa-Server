@@ -1,5 +1,7 @@
 package io.huaaichat.api;
 
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
@@ -20,6 +22,7 @@ import java.util.Set;
 import static io.huaaichat.api.ChatApi.*;
 
 @Service
+@ConditionalOnRole(AichatRole.CORE)
 public class HumanSession {
     static final String COOKIE = "aichat_v2_session";
     static final Duration LIFETIME = Duration.ofDays(30);

@@ -1,6 +1,8 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -12,6 +14,7 @@ import java.util.Map;
 import static io.huaaichat.api.ChatApi.*;
 
 @RestController
+@ConditionalOnRole(AichatRole.CORE)
 @RequestMapping("/api/v2")
 class ContactsController {
     private final JdbcTemplate db;

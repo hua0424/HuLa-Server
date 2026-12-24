@@ -1,5 +1,7 @@
 package io.huaaichat.api;
 
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -18,6 +20,7 @@ import java.util.regex.Pattern;
 import static io.huaaichat.api.ChatApi.*;
 
 @RestController
+@ConditionalOnRole(AichatRole.CORE)
 @RequestMapping("/api/v2/notifications")
 class NotificationsController {
     private static final Pattern NOTICE_ID = Pattern.compile("n_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");

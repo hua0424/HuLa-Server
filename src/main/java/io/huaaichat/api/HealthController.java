@@ -1,9 +1,14 @@
 package io.huaaichat.api;
 
+import io.huaaichat.AichatRole;
 import io.huaaichat.ws.WebSocketListener;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.availability.ApplicationAvailability;
 import org.springframework.boot.availability.LivenessState;
 import org.springframework.boot.availability.ReadinessState;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -16,13 +21,22 @@ import java.sql.SQLException;
 @RestController
 class HealthController {
     private final ApplicationAvailability availability;
-    private final DataSource dataSource;
-    private final WebSocketListener webSocket;
+    private final AichatRole role;
+    private final ObjectProvider<DataSource> dataSource;
+    private final ObjectProvider<WebSocketListener> webSocket;
+    private final ObjectProvider<StringRedisTemplate> redis;
 
-    HealthController(ApplicationAvailability availability, DataSource dataSource, WebSocketListener webSocket) {
+    @Autowired
+    HealthController(ApplicationAvailability availability,
+                     AichatRole role,
+                     ObjectProvider<DataSource> dataSource,
+                     ObjectProvider<WebSocketListener> webSocket,
+                     ObjectProvider<StringRedisTemplate> redis) {
         this.availability = availability;
+        this.role = role;
         this.dataSource = dataSource;
         this.webSocket = webSocket;
+        this.redis = redis;
     }
 
     @GetMapping("/health/live")
@@ -32,14 +46,43 @@ class HealthController {
 
     @GetMapping("/health/ready")
     ResponseEntity<Health> ready() {
-        return health(availability.getReadinessState() == ReadinessState.ACCEPTING_TRAFFIC
-                && webSocket.acceptsConnections() && databaseAvailable());
+        if (availability.getReadinessState() != ReadinessState.ACCEPTING_TRAFFIC) {
+            return health(false);
+        }
+        boolean up = switch (role) {
+            case CORE -> databaseAvailable();
+            case GATEWAY -> webSocketAvailable() && redisAvailable();
+            case ALL -> databaseAvailable() && webSocketAvailable() && redisAvailable();
+        };
+        return health(up);
     }
 
     private boolean databaseAvailable() {
-        try (Connection connection = dataSource.getConnection()) {
+        DataSource ds = dataSource.getIfAvailable();
+        if (ds == null) {
+            return false;
+        }
+        try (Connection connection = ds.getConnection()) {
             return connection.isValid(1);
         } catch (SQLException unavailable) {
+            return false;
+        }
+    }
+
+    private boolean webSocketAvailable() {
+        WebSocketListener listener = webSocket.getIfAvailable();
+        return listener != null && listener.acceptsConnections();
+    }
+
+    private boolean redisAvailable() {
+        StringRedisTemplate template = redis.getIfAvailable();
+        if (template == null) {
+            return false;
+        }
+        try {
+            String pong = template.execute((RedisCallback<String>) connection -> connection.ping());
+            return "PONG".equalsIgnoreCase(pong);
+        } catch (RuntimeException unavailable) {
             return false;
         }
     }

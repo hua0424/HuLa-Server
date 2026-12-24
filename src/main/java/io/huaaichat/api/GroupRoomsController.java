@@ -1,7 +1,10 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -16,6 +19,7 @@ import static io.huaaichat.api.ChatApi.*;
 import static io.huaaichat.api.DirectRoomsController.bool;
 
 @RestController
+@ConditionalOnRole(AichatRole.CORE)
 @RequestMapping("/api/v2")
 @Transactional(isolation = Isolation.READ_COMMITTED)
 class GroupRoomsController {
@@ -24,14 +28,22 @@ class GroupRoomsController {
     private final HumanSession sessions;
     private final GroupChanges changes;
     private final AvatarController avatars;
+    private final RoomMembersCache roomMembers;
 
     GroupRoomsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
                          AvatarController avatars, BotPolicy policy) {
+        this(db, sessions, changes, avatars, policy, null);
+    }
+
+    @Autowired
+    GroupRoomsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
+                         AvatarController avatars, BotPolicy policy, RoomMembersCache roomMembers) {
         this.policy = policy;
         this.db = db;
         this.sessions = sessions;
         this.changes = changes;
         this.avatars = avatars;
+        this.roomMembers = roomMembers;
     }
 
     @PostMapping("/rooms/groups")
@@ -240,6 +252,7 @@ class GroupRoomsController {
                   join_after_seq=VALUES(join_after_seq),read_seq=VALUES(read_seq),pinned=0,muted=0,
                   nickname_in_room=NULL,joined_at=VALUES(joined_at),left_at=NULL,updated_at=VALUES(updated_at)
                 """, room, actor, role, seq, seq);
+        if (roomMembers != null) roomMembers.evictAfterCommit(room);
         return db.queryForObject("SELECT member_epoch FROM room_member WHERE room_id=? AND user_id=?",
                 String.class, room, actor);
     }
@@ -249,6 +262,7 @@ class GroupRoomsController {
                 UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
                 WHERE room_id=? AND user_id=?
                 """, room, actor);
+        if (roomMembers != null) roomMembers.evictAfterCommit(room);
         changes.expireInvites("room_id=? AND inviter_id=?", room, actor);
         return changed(room, reason, actor);
     }
@@ -266,6 +280,7 @@ class GroupRoomsController {
 }
 
 @Component
+@ConditionalOnRole(AichatRole.CORE)
 class GroupChanges {
     private final JdbcTemplate db;
     private final Outbox outbox;

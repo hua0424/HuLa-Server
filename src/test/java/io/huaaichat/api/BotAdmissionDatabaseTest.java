@@ -71,10 +71,11 @@ class BotAdmissionDatabaseTest {
 
     private void mode(BotMode mode) {
         var policy = new BotPolicy(mode.name());
-        tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy);
+        var roomMembers = new RoomMembersCache(db, redis, json);
+        tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy, roomMembers);
         ReflectionTestUtils.setField(tasks, "transactions", manager);
-        rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy);
-        groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy);
+        rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers);
+        groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy, roomMembers);
         files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
         ReflectionTestUtils.setField(files, "hosts", instances);
         ReflectionTestUtils.setField(files, "tasks", tasks);
@@ -112,6 +113,7 @@ class BotAdmissionDatabaseTest {
     }
 
     @AfterEach void removeFixture() {
+        redis.delete(RoomMembersCache.key(room));
         tx.executeWithoutResult(status -> {
             db.update("DELETE FROM outbox_event WHERE sharding_key=?", room);
             db.update("DELETE FROM user_block WHERE blocker_id IN (?,?)", target, sender);

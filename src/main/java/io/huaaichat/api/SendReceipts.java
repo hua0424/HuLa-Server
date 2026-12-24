@@ -1,6 +1,8 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -15,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import static io.huaaichat.api.ChatApi.*;
 
 @Component
+@ConditionalOnRole(AichatRole.CORE)
 class SendReceipts {
     private static final RedisScript<String> CLAIM = RedisScript.of("""
             if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', 30000) then return ARGV[1] end

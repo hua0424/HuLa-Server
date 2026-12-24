@@ -1,5 +1,7 @@
 package io.huaaichat.api;
 
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import io.huaaichat.attachment.ObjectStoragePort;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.tomcat.util.http.fileupload.FileUpload;
@@ -45,6 +47,7 @@ import static io.huaaichat.api.ChatApi.*;
 import static io.huaaichat.attachment.ObjectStoragePort.Area.ATTACHMENTS;
 
 @RestController
+@ConditionalOnRole(AichatRole.CORE)
 @RequestMapping("/api/v2")
 class AttachmentsController {
     private final BotPolicy policy;
@@ -461,6 +464,7 @@ class AttachmentsController {
 }
 
 @Configuration(proxyBeanMethods = false)
+@ConditionalOnRole(AichatRole.CORE)
 class StreamingMultipartConfiguration {
     @Bean
     StandardServletMultipartResolver multipartResolver() {

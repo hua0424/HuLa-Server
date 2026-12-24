@@ -3,6 +3,8 @@ package io.huaaichat.api;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
@@ -14,6 +16,7 @@ import java.util.Map;
 import static io.huaaichat.api.ChatApi.*;
 
 @Component
+@ConditionalOnRole(AichatRole.CORE)
 class Outbox {
     private final JdbcTemplate db;
     private final ObjectMapper json;

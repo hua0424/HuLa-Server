@@ -1,7 +1,10 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Isolation;
@@ -26,6 +29,7 @@ import java.util.UUID;
 import static io.huaaichat.api.ChatApi.*;
 
 @RestController
+@ConditionalOnRole(AichatRole.CORE)
 @RequestMapping("/api/v2/rooms")
 class DirectRoomsController {
     private final BotPolicy policy;
@@ -35,15 +39,23 @@ class DirectRoomsController {
     private final HumanSession sessions;
     private final Outbox outbox;
     private final TransactionTemplate sends;
+    private final RoomMembersCache roomMembers;
 
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
                           MessageWindow window, SendReceipts receipts, BotPolicy policy) {
+        this(db, sessions, outbox, transactions, window, receipts, policy, null);
+    }
+
+    @Autowired
+    DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
+                          MessageWindow window, SendReceipts receipts, BotPolicy policy, RoomMembersCache roomMembers) {
         this.policy = policy;
         this.window = window;
         this.receipts = receipts;
         this.db = db;
         this.sessions = sessions;
         this.outbox = outbox;
+        this.roomMembers = roomMembers;
         sends = new TransactionTemplate(transactions);
         sends.setTimeout(20);
         sends.setIsolationLevel(Isolation.READ_COMMITTED.value());
@@ -72,6 +84,7 @@ class DirectRoomsController {
                         VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                         """, room, member, member.startsWith("bot_") ? "BOT" : "MEMBER");
             }
+            if (roomMembers != null) roomMembers.evictAfterCommit(room);
         }
         Access access = access(room, actor, false);
         return ResponseEntity.status(newRoom ? 201 : 200).body(fields("roomId", room, "roomType", "DIRECT",
