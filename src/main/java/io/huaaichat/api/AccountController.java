@@ -60,7 +60,7 @@ public class AccountController {
         if (!registrationEnabled) throw problem(403, "REGISTRATION_DISABLED");
         sessions.rate("register", sessions.clientAddress(request), 20);
         String username = username(body);
-        if (username.startsWith("ac_") || username.startsWith("u_")) throw problem(400, "INVALID_ARGUMENT");
+        if (username.startsWith("h_") || username.startsWith("bot_") || username.startsWith("u_")) throw problem(400, "INVALID_ARGUMENT");
         String displayName = text(body, "displayName", 100, true);
         if (displayName.isBlank()) throw problem(400, "INVALID_ARGUMENT");
         String userId = id("u_");

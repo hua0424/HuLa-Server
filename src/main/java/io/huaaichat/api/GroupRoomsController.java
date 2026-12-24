@@ -19,14 +19,14 @@ import static io.huaaichat.api.DirectRoomsController.bool;
 @RequestMapping("/api/v2")
 @Transactional(isolation = Isolation.READ_COMMITTED)
 class GroupRoomsController {
-    private final AiclawPolicy policy;
+    private final BotPolicy policy;
     private final JdbcTemplate db;
     private final HumanSession sessions;
     private final GroupChanges changes;
     private final AvatarController avatars;
 
     GroupRoomsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
-                         AvatarController avatars, AiclawPolicy policy) {
+                         AvatarController avatars, BotPolicy policy) {
         this.policy = policy;
         this.db = db;
         this.sessions = sessions;
@@ -114,20 +114,20 @@ class GroupRoomsController {
         String target = identifier(input, "targetUserId");
         group(room, false);
         member(room, actor);
-        boolean aiclaw = GroupChanges.lockAiclaw(db, target);
+        boolean bot = GroupChanges.lockBot(db, target);
         var group = group(room, true);
         member(room, actor);
-        if (aiclaw) GroupChanges.lockHuman(db, actor);
+        if (bot) GroupChanges.lockHuman(db, actor);
         else if (!actor.equals(target)) ContactsController.lockHumanPair(db, ContactsController.Pair.of(actor, target));
         if (!actor.equals(target) && ContactsController.blocked(db, ContactsController.Pair.of(actor, target))) {
             throw problem(403, "USER_BLOCKED");
         }
-        if (aiclaw && !policy.allowsGroup()) throw AiclawPolicy.denied();
+        if (bot && !policy.allowsGroup()) throw BotPolicy.denied();
         if (active(room, target)) {
             return ResponseEntity.ok(fields("roomId", room, "targetUserId", target, "status", "ALREADY_MEMBER"));
         }
-        if (aiclaw) {
-            String epoch = join(room, target, "AICLAW", group.get("last_seq").toString());
+        if (bot) {
+            String epoch = join(room, target, "BOT", group.get("last_seq").toString());
             return ResponseEntity.ok(fields("roomId", room, "targetUserId", target, "status", "JOINED",
                     "memberEpoch", epoch, "membershipVersion", changed(room, "MEMBER_JOINED", null)));
         }
@@ -198,7 +198,7 @@ class GroupRoomsController {
         String actor = sessions.require(request).userId();
         identifier(target);
         owner(group(room, false), actor);
-        if (!target.equals(actor)) GroupChanges.lockAiclaw(db, target, false);
+        if (!target.equals(actor)) GroupChanges.lockBot(db, target, false);
         var group = group(room, true);
         owner(group, actor);
         if (actor.equals(target)) throw problem(409, "GROUP_OWNER_CANNOT_LEAVE");
@@ -275,15 +275,15 @@ class GroupChanges {
         this.outbox = outbox;
     }
 
-    static boolean lockAiclaw(JdbcTemplate db, String target) {
-        return lockAiclaw(db, target, true);
+    static boolean lockBot(JdbcTemplate db, String target) {
+        return lockBot(db, target, true);
     }
 
-    static boolean lockAiclaw(JdbcTemplate db, String target, boolean requireAvailable) {
+    static boolean lockBot(JdbcTemplate db, String target, boolean requireAvailable) {
         var types = db.queryForList("SELECT account_type FROM account WHERE id=?", String.class, target);
-        if (types.isEmpty() || !"AICLAW".equals(types.getFirst())) return false;
+        if (types.isEmpty() || !"BOT".equals(types.getFirst())) return false;
         var instance = db.queryForList("""
-                SELECT enabled,deleted_at FROM aiclaw_instance WHERE aiclaw_id=? FOR UPDATE
+                SELECT enabled,deleted_at FROM bot WHERE bot_id=? FOR UPDATE
                 """, target);
         if (requireAvailable && (instance.isEmpty() || !bool(instance.getFirst().get("enabled"))
                 || instance.getFirst().get("deleted_at") != null

@@ -36,7 +36,7 @@ class OutboxRelayJob implements SmartLifecycle {
     private final ChatRoutes routes;
 
     @org.springframework.beans.factory.annotation.Autowired
-    private AiclawTasks tasks;
+    private BotTasks tasks;
     private final Outbox outbox;
     private final DefaultMQProducer producer;
     private final DefaultMQPushConsumer consumer;
@@ -159,7 +159,7 @@ class OutboxRelayJob implements SmartLifecycle {
         if (expired > 0) LOG.warn("Outbox delivery expired podUid={} count={}", pod, expired);
         var candidate = db.queryForList("""
                 SELECT id FROM outbox_event WHERE tag IN ('rooms.changed','notifications.changed','chat.read.updated',
-                  'aiclaw.task.changed','aiclaw.config.updated') AND deliver_until>UTC_TIMESTAMP(3)
+                  'bot.task.changed') AND deliver_until>UTC_TIMESTAMP(3)
                   AND ((status='PENDING' AND next_retry_at<=UTC_TIMESTAMP(3))
                     OR (status='CLAIMED' AND lease_until<=UTC_TIMESTAMP(3)))
                 ORDER BY id LIMIT 1
@@ -259,10 +259,7 @@ class OutboxRelayJob implements SmartLifecycle {
             if (tasks != null && (event.path("hasTasks").asBoolean() || data.path("mentions").size() > 0)) {
                 tasks.triggers(eventId, data, batches);
             }
-        } else if (tag.equals("aiclaw.config.updated")) {
-            routes.deliverPlugin(eventId, event.path("aiclawId").asText(), null, tag,
-                    fields("aiclawId", event.path("aiclawId").asText(), "configVersion", event.path("configVersion").asText()), batches);
-        } else if (tag.equals("aiclaw.task.changed") && tasks != null) {
+        } else if (tag.equals("bot.task.changed") && tasks != null) {
             tasks.deliverStatus(eventId, event, batches);
         } else if (tag.equals("chat.read.updated") || tag.equals("rooms.changed") || tag.equals("notifications.changed")) {
             routes.deliver(eventId, event.path("actorId").asText(), event.path("sessionId").textValue(),

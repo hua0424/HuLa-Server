@@ -64,7 +64,7 @@ class ContactsController {
         String actor = sessions.require(request).userId();
         String target = identifier(input, "targetUserId");
         Pair pair = Pair.of(actor, target);
-        if (GroupChanges.lockAiclaw(db, target)) {
+        if (GroupChanges.lockBot(db, target)) {
             GroupChanges.lockHuman(db, actor);
             text(input, "greeting", 256, false);
             if (blocked(db, pair)) throw problem(403, "USER_BLOCKED");
@@ -176,7 +176,7 @@ class ContactsController {
         Pair pair = Pair.of(actor, identifier(peer));
         if (!input.path("blocked").isBoolean()) throw problem(400, "INVALID_ARGUMENT");
         boolean blocked = input.path("blocked").booleanValue();
-        boolean aiclaw = GroupChanges.lockAiclaw(db, peer, false);
+        boolean bot = GroupChanges.lockBot(db, peer, false);
         var matchingRooms = db.queryForList("""
                 SELECT r.id FROM room r
                 WHERE r.direct_pair_key=? OR (r.room_type='GROUP' AND EXISTS (
@@ -188,7 +188,7 @@ class ContactsController {
         for (String room : matchingRooms) {
             rooms.add(db.queryForMap("SELECT id,membership_version FROM room WHERE id=? FOR UPDATE", room));
         }
-        if (aiclaw) GroupChanges.lockHuman(db, actor);
+        if (bot) GroupChanges.lockHuman(db, actor);
         else lockPair(pair);
         if (blocked) {
             db.update("""
@@ -202,7 +202,7 @@ class ContactsController {
         }
         for (var room : rooms) {
             String roomId = room.get("id").toString();
-            for (String target : aiclaw ? java.util.List.of(actor) : java.util.List.of(actor, peer)) {
+            for (String target : bot ? java.util.List.of(actor) : java.util.List.of(actor, peer)) {
                 outbox.append("rooms.changed", roomId, fields("actorId", target,
                         "frame", fields("roomId", roomId, "reason", blocked ? "USER_BLOCKED" : "USER_UNBLOCKED",
                                 "membershipVersion", room.get("membership_version").toString())));

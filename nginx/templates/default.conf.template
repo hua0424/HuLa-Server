@@ -61,7 +61,7 @@ server {
         proxy_request_buffering off;
     }
 
-    location ~ ^/ws/(chat|plugin)$ {
+    location ~ ^/ws/(chat|host)$ {
         proxy_pass http://v2_ws;
         proxy_read_timeout 70s;
         add_header X-Request-Id $v2_request_id always;

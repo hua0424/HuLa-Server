@@ -28,7 +28,7 @@ import static io.huaaichat.api.ChatApi.*;
 @RestController
 @RequestMapping("/api/v2/rooms")
 class DirectRoomsController {
-    private final AiclawPolicy policy;
+    private final BotPolicy policy;
     private final MessageWindow window;
     private final SendReceipts receipts;
     private final JdbcTemplate db;
@@ -37,7 +37,7 @@ class DirectRoomsController {
     private final TransactionTemplate sends;
 
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
-                          MessageWindow window, SendReceipts receipts, AiclawPolicy policy) {
+                          MessageWindow window, SendReceipts receipts, BotPolicy policy) {
         this.policy = policy;
         this.window = window;
         this.receipts = receipts;
@@ -69,8 +69,8 @@ class DirectRoomsController {
             for (String member : List.of(pair.low(), pair.high())) {
                 db.update("""
                         INSERT INTO room_member(room_id,user_id,role,joined_at,updated_at)
-                        VALUES (?,?,'MEMBER',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                        """, room, member);
+                        VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                        """, room, member, member.startsWith("bot_") ? "BOT" : "MEMBER");
             }
         }
         Access access = access(room, actor, false);
@@ -142,7 +142,7 @@ class DirectRoomsController {
             var last = page.getLast();
             next = (bool(last.get("pinned")) ? "1" : "0") + "," + time(last.get("updated_at")) + "," + last.get("id");
         }
-        return fields("items", items, "nextCursor", next, "aiclawMode", policy.mode().name());
+        return fields("items", items, "nextCursor", next, "botMode", policy.mode().name());
     }
 
     @PatchMapping("/{room}/preferences")
@@ -255,7 +255,7 @@ class DirectRoomsController {
     }
 
     @org.springframework.beans.factory.annotation.Autowired
-    private AiclawTasks tasks;
+    private BotTasks tasks;
 
     private record PendingMessage(String kind, Map<String, Object> payload, String attachment,
                                   List<String> mentions, String reply, String digest) {}
@@ -264,30 +264,38 @@ class DirectRoomsController {
                                          PendingMessage pending) {
         Access candidate = access(room, actor, false, true);
         List<String> targets = candidate.peer() == null ? pending.mentions()
-                : candidate.aiclawPeer() ? List.of(candidate.peer()) : List.of();
-        boolean directInstanceLocked = candidate.aiclawPeer() && !db.queryForList("""
-                SELECT aiclaw_id FROM aiclaw_instance WHERE aiclaw_id=? FOR UPDATE
+                : candidate.botPeer() ? List.of(candidate.peer()) : List.of();
+        // Lock every host before any bot, including multi-mention sends.
+        var hosts = new java.util.TreeSet<String>();
+        for (String target : targets) {
+            hosts.addAll(db.queryForList("SELECT host_id FROM bot WHERE bot_id=?", String.class, target));
+        }
+        for (String host : hosts) {
+            db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", host);
+        }
+        boolean directBotLocked = candidate.botPeer() && !db.queryForList("""
+                SELECT bot_id FROM bot WHERE bot_id=? FOR UPDATE
                 """, candidate.peer()).isEmpty();
-        boolean mentionsAiclaw = false;
+        boolean mentionsBot = false;
         if (candidate.peer() == null) {
             for (String target : targets.stream().sorted().toList()) {
-                mentionsAiclaw |= GroupChanges.lockAiclaw(db, target, false);
+                mentionsBot |= GroupChanges.lockBot(db, target, false);
             }
         }
         Access access = access(room, actor, true, true);
         if (!access.epoch.equals(epoch)) throw problem(409, "MEMBER_EPOCH_STALE");
-        // A changed peer must be resolved in a new transaction before taking any instance lock.
-        if (!java.util.Objects.equals(candidate.peer(), access.peer()) || candidate.aiclawPeer() != access.aiclawPeer()) {
+        // A changed peer must be resolved in a new transaction before taking any bot lock.
+        if (!java.util.Objects.equals(candidate.peer(), access.peer()) || candidate.botPeer() != access.botPeer()) {
             throw problem(503, "ROUTE_UNCERTAIN");
         }
-        if (access.aiclawPeer()) {
-            if (!access.aiclawAvailable()) throw problem(404, "USER_NOT_FOUND");
-            if (!directInstanceLocked) throw problem(503, "ROUTE_UNCERTAIN");
+        if (access.botPeer()) {
+            if (!access.botAvailable()) throw problem(404, "USER_NOT_FOUND");
+            if (!directBotLocked) throw problem(503, "ROUTE_UNCERTAIN");
         }
 
         // A denied new send must still replay old keys, without ever reserving a new one.
-        boolean policyDenied = access.aiclawPeer() && !policy.allowsDirect("TEXT".equals(pending.kind))
-                || mentionsAiclaw && !policy.allowsGroup();
+        boolean policyDenied = access.botPeer() && !policy.allowsDirect("TEXT".equals(pending.kind))
+                || mentionsBot && !policy.allowsGroup();
         var claim = policyDenied ? receipts.probe(actor, clientId, pending.digest)
                 : receipts.acquire(actor, clientId, pending.digest);
         if (claim.receipt() != null) {
@@ -298,7 +306,7 @@ class DirectRoomsController {
         // Even a plain TEXT sent to a different room may reuse a durable task key.
         var prior = db.queryForList("""
                 SELECT DISTINCT message_id,message_seq,trigger_request_digest,trigger_committed_at
-                FROM aiclaw_task WHERE trigger_user_id=? AND trigger_client_message_id=?
+                FROM bot_task WHERE trigger_user_id=? AND trigger_client_message_id=?
                 """, actor, clientId);
         if (!prior.isEmpty()) {
             var old = prior.getFirst();
@@ -311,7 +319,7 @@ class DirectRoomsController {
 
         if (policyDenied) {
             validateMentions(room, actor, pending.mentions);
-            throw AiclawPolicy.denied();
+            throw BotPolicy.denied();
         }
 
         BigInteger seq = access.last.add(BigInteger.ONE);
@@ -332,7 +340,7 @@ class DirectRoomsController {
                 "committedAt", time(committed), "clientMessageId", clientId);
         // Synchronizations run in registration order: finalize the receipt before publishing.
         receipts.onCommit(claim, room, epoch.toString(), messageId, seq.toString(), time(committed));
-        window.stage(room, seq, message, null, access.aiclawPeer());
+        window.stage(room, seq, message, null, access.botPeer());
         db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, committed, room);
         if (tasks != null && !targets.isEmpty()) {
             tasks.enqueue(room, actor, epoch, messageId, seq, targets, clientId, pending.digest, committed);
@@ -346,9 +354,9 @@ class DirectRoomsController {
                     SELECT EXISTS(SELECT 1 FROM room_member m
                     JOIN room r ON r.id=m.room_id AND r.room_type='GROUP'
                     JOIN account a ON a.id=m.user_id AND a.status='ACTIVE'
-                    LEFT JOIN aiclaw_instance i ON i.aiclaw_id=a.id AND i.enabled=1 AND i.deleted_at IS NULL
+                    LEFT JOIN bot i ON i.bot_id=a.id AND i.enabled=1 AND i.deleted_at IS NULL
                     WHERE m.room_id=? AND m.user_id=? AND m.active=1
-                    AND (a.account_type='HUMAN' OR i.aiclaw_id IS NOT NULL)
+                    AND (a.account_type='HUMAN' OR i.bot_id IS NOT NULL)
                     AND NOT EXISTS (SELECT 1 FROM user_block b
                         WHERE (b.blocker_id=? AND b.blocked_id=m.user_id)
                            OR (b.blocked_id=? AND b.blocker_id=m.user_id)))
@@ -428,9 +436,9 @@ class DirectRoomsController {
         }
         return db.query("""
                 SELECT r.last_seq,r.membership_version,m.member_epoch,m.join_after_seq,m.read_seq,
-                  peer.user_id AS direct_peer,peer_account.account_type='AICLAW' AS aiclaw_peer,
-                  (peer_account.status='ACTIVE' AND EXISTS (SELECT 1 FROM aiclaw_instance i
-                   WHERE i.aiclaw_id=peer.user_id AND i.enabled=1 AND i.deleted_at IS NULL)) AS aiclaw_available,
+                  peer.user_id AS direct_peer,peer_account.account_type='BOT' AS bot_peer,
+                  (peer_account.status='ACTIVE' AND EXISTS (SELECT 1 FROM bot i
+                   WHERE i.bot_id=peer.user_id AND i.enabled=1 AND i.deleted_at IS NULL)) AS bot_available,
                   EXISTS (SELECT 1 FROM user_block b WHERE
                    (b.blocker_id=m.user_id AND b.blocked_id=peer.user_id) OR
                    (b.blocked_id=m.user_id AND b.blocker_id=peer.user_id)) AS blocked
@@ -443,7 +451,7 @@ class DirectRoomsController {
             return new Access(new BigInteger(rs.getString("member_epoch")),
                     new BigInteger(rs.getString("join_after_seq")), new BigInteger(rs.getString("read_seq")),
                     new BigInteger(rs.getString("last_seq")), rs.getString("membership_version"),
-                    rs.getString("direct_peer"), rs.getBoolean("aiclaw_peer"), rs.getBoolean("aiclaw_available"));
+                    rs.getString("direct_peer"), rs.getBoolean("bot_peer"), rs.getBoolean("bot_available"));
         }, actor, room)
                 .stream().findFirst().orElseThrow(() -> problem(404, "ROOM_FORBIDDEN"));
     }
@@ -462,5 +470,5 @@ class DirectRoomsController {
     }
 
     record Access(BigInteger epoch, BigInteger joinAfter, BigInteger read, BigInteger last, String version,
-                  String peer, boolean aiclawPeer, boolean aiclawAvailable) {}
+                  String peer, boolean botPeer, boolean botAvailable) {}
 }

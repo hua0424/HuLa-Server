@@ -26,7 +26,9 @@ class AccountSearchAndRegisterDatabaseTest {
     private final HumanSession sessions = mock(HumanSession.class);
     private final AvatarController avatars = mock(AvatarController.class);
     private final AccountController accounts = new AccountController(db, sessions, null, avatars, true);
-    private final AiclawInstances instances = new AiclawInstances(db, sessions, avatars, null, null);
+    private final ChatRoutes routes = mock(ChatRoutes.class);
+    private final Hosts hosts = new Hosts(db, sessions, routes, null, new Outbox(db, json, null, "fixture"));
+    private final Bots instances = new Bots(db, sessions, avatars, hosts);
 
     private void inTransaction(Runnable test) {
         new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(status -> {
@@ -44,21 +46,25 @@ class AccountSearchAndRegisterDatabaseTest {
         return json.valueToTree(result.getBody()).path("account").get("id").asText();
     }
 
-    private String createClaw() {
-        return (String) instances.create(json.createObjectNode().put("displayName", "星河594"), request).get("aiclawId");
+    private String createBot() {
+        var input = json.createObjectNode().put("displayName", "星河594");
+        String host = json.valueToTree(hosts.create(input, request)).at("/host/hostId").asText();
+        db.update("UPDATE bot_host SET active_connection_epoch='online' WHERE host_id=?", host);
+        when(routes.hostRoute(host)).thenReturn(json.createObjectNode().put("connectionEpoch", "online"));
+        return json.valueToTree(instances.create(input.put("hostId", host), request)).at("/bot/botId").asText();
     }
 
     private List<String> search(String query) {
         return json.valueToTree(accounts.search(query, "", 100, request)).findValuesAsText("id");
     }
 
-    @Test void onlyFullIdsMatchHumansAndEnabledClaws() {
+    @Test void onlyFullIdsMatchHumansAndEnabledBots() {
         inTransaction(() -> {
             String human = register("pilot594");
-            String claw = createClaw();
+            String bot = createBot();
             assertEquals(List.of(human), search(human));
-            assertEquals(List.of(claw), search(claw));
-            assertFalse(search("a").contains(claw));
+            assertEquals(List.of(bot), search(bot));
+            assertFalse(search("a").contains(bot));
             assertFalse(search("u").contains(human));
         });
     }
@@ -66,11 +72,11 @@ class AccountSearchAndRegisterDatabaseTest {
     @Test void sharedDisplayNameOnlyFindsActiveAccounts() {
         inTransaction(() -> {
             String human = register("pilot594");
-            String claw = createClaw();
-            assertEquals(List.of(claw, human), search("星河"));
-            instances.patch(claw, json.createObjectNode().put("enabled", false), request);
+            String bot = createBot();
+            assertEquals(List.of(bot, human), search("星河"));
+            instances.patch(bot, json.createObjectNode().put("enabled", false), request);
             assertEquals(List.of(human), search("星河"));
-            String deleted = createClaw();
+            String deleted = createBot();
             instances.delete(deleted, request);
             assertEquals(List.of(human), search("星河"));
         });
@@ -78,12 +84,12 @@ class AccountSearchAndRegisterDatabaseTest {
 
     @Test void registrationReservesAccountIdPrefixesAfterNormalization() {
         inTransaction(() -> {
-            for (String username : List.of("ac_robot", "u_pilot", " AC_robot ", "U_pilot")) {
+            for (String username : List.of("bot_robot", "u_pilot", " BOT_robot ", "H_robot", "U_pilot")) {
                 var error = assertThrows(ChatApi.Problem.class, () -> register(username));
                 assertEquals(400, error.status);
                 assertEquals("INVALID_ARGUMENT", error.getMessage());
             }
-            assertTrue(register("pilot594").startsWith("u_"));
+            assertTrue(register("ac_robot").startsWith("u_"));
         });
     }
 }

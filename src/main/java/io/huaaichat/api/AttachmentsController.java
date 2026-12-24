@@ -47,7 +47,7 @@ import static io.huaaichat.attachment.ObjectStoragePort.Area.ATTACHMENTS;
 @RestController
 @RequestMapping("/api/v2")
 class AttachmentsController {
-    private final AiclawPolicy policy;
+    private final BotPolicy policy;
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(AttachmentsController.class);
     static final long MAX_BYTES = 50L * 1024 * 1024;
     private static final long MAX_REQUEST_BYTES = MAX_BYTES + 2L * 1024 * 1024;
@@ -61,7 +61,7 @@ class AttachmentsController {
 
     AttachmentsController(JdbcTemplate db, HumanSession sessions, ObjectStoragePort storage,
                           PlatformTransactionManager manager,
-                          @Value("${aichat.attachment.ttl-seconds}") String ttlSeconds, AiclawPolicy policy) {
+                          @Value("${aichat.attachment.ttl-seconds}") String ttlSeconds, BotPolicy policy) {
         this.policy = policy;
         try {
             attachmentTtlSeconds = Integer.parseInt(ttlSeconds);
@@ -83,7 +83,7 @@ class AttachmentsController {
     ResponseEntity<?> upload(@PathVariable String room, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
         var access = DirectRoomsController.access(db, identifier(room), actor, false, true);
-        if (access.aiclawPeer() && !policy.allowsDirect(false)) throw AiclawPolicy.denied();
+        if (access.botPeer() && !policy.allowsDirect(false)) throw BotPolicy.denied();
         if (!uploads.tryAcquire()) throw problem(429, "RATE_LIMITED");
         try {
             return streamUpload(room, actor, access.epoch(), request);
@@ -263,20 +263,20 @@ class AttachmentsController {
     }
 
     @org.springframework.beans.factory.annotation.Autowired
-    private AiclawInstances instances;
+    private Hosts hosts;
 
     @org.springframework.beans.factory.annotation.Autowired
-    private AiclawTasks tasks;
+    private BotTasks tasks;
 
-    @RequestMapping(path = "/plugin/deliveries/{delivery}/attachments/{attachment}/content",
+    @RequestMapping(path = "/host/deliveries/{delivery}/attachments/{attachment}/content",
             method = {RequestMethod.GET, RequestMethod.HEAD})
     @org.springframework.transaction.annotation.Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
-    ResponseEntity<StreamingResponseBody> pluginContent(@PathVariable String delivery, @PathVariable String attachment,
+    ResponseEntity<StreamingResponseBody> hostContent(@PathVariable String delivery, @PathVariable String attachment,
                                                         HttpServletRequest request) throws IOException {
         request.setAttribute("attachmentContent", true);
-        String actor = instances.require(request).actor();
+        String actor = hosts.require(request).actor();
         var task = tasks.findDelivery(identifier(delivery));
-        if (!actor.equals(task.get("target_aiclaw_id")) || !tasks.canReadInput(task)) {
+        if (!actor.equals(task.get("host_id")) || !tasks.canReadInput(task)) {
             throw problem(404, "ATTACHMENT_NOT_FOUND");
         }
         var row = db.queryForList("""

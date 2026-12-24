@@ -11,7 +11,7 @@
 - `pom.xml` — 单模块 Maven 工程（`groupId=io.huaaichat`，`artifactId=aichat-server-v2`，`finalName=aichat-server-v2`，输出制品 `target/aichat-server-v2.jar`）。
 - `Dockerfile` — 两阶段构建（Maven + Temurin 21 JRE），保留 `ARG VCS_REF` / `org.opencontainers.image.revision` 标签、运行用户 `10001:10001`、端口 `8080`（HTTP）与 `8081`（Netty WS）。
 - `src/main/java/io/huaaichat/` — 入口类 `AichatApplication` 以及 `api/`、`attachment/`、`ws/` 模块。
-- `src/main/resources/` — `application.properties`、Flyway 迁移脚本 `db/migration/V1..V3*.sql`（已上线迁移严禁改动原名原文）、Redis Lua 脚本 `redis/*.lua`。
+- `src/main/resources/` — `application.properties`、Flyway 迁移脚本 `db/migration/V1__init_aichat_v2.sql`、Redis Lua 脚本 `redis/*.lua`。
 - `src/test/java/io/huaaichat/` — 单元测试与可选隔离数据库/MinIO 集成测试。
 - `docker-compose.dev.yml`、`nginx/`、`env/`、`scripts/` — 本地隔离双副本开发/验收编排、边缘 Nginx 模板、示例环境变量与验证脚本。
 
@@ -29,19 +29,19 @@ docker build --build-arg VCS_REF="$(git rev-parse HEAD)" -t aichat-v2:dev .
 ```
 
 测试范围以当前源码、POM 与实际运行输出为准：
-- 默认 `mvn test` 运行离线单测；依赖一次性隔离 MySQL / Redis / MinIO 的测试类（`ObjectStorageTest`、`M2MaintenanceDatabaseTest`、`AcceptedGroupTaskDatabaseTest`、`AiclawAdmissionDatabaseTest`）在未提供对应隔离环境变量时自动跳过。
+- 默认 `mvn test` 运行离线单测；依赖一次性隔离 MySQL / Redis / MinIO 的测试类（`ObjectStorageTest`、`M2MaintenanceDatabaseTest`、`AcceptedGroupTaskDatabaseTest`、`BotAdmissionDatabaseTest`）在未提供对应隔离环境变量时自动跳过。
 - 构建成功不能替代运行时探针、双副本联调与 Flyway 迁移实测。
 
 ## Runtime Contract & Ports
 
 - **HTTP 端口**：默认 `8080`（`SERVER_PORT`），提供 `/api/v2/**`、`/health/live`、`/health/ready`。
-- **WebSocket 端口**：默认 `8081`（`AICHAT_WS_PORT`），单 Netty 监听器同时承载 `/ws/chat` 与 `/ws/plugin`（协议 `v:2`）。
+- **WebSocket 端口**：默认 `8081`（`AICHAT_WS_PORT`），单 Netty 监听器同时承载 `/ws/chat` 与 `/ws/host`（协议 `v:2`）。
 - **边缘代理与内部通信**：
   - 可信边缘代理（Nginx）通过 `AICHAT_PROXY_SECRET` 认证并透传 `X-Aichat-Client-IP`；应用强制 `server.forward-headers-strategy=none`。
   - 双副本通过 `AICHAT_INSTANCE_ID`、`AICHAT_INTERNAL_ENDPOINT`、`AICHAT_INTERNAL_SECRET` 及 Redis 路由表与 RocketMQ 协同投递。
 - **消息窗口与回执**：聊天窗口与 24h 发送回执保存在 Redis（`aichat:v2:` 前缀），控制事件继续走 SQL Outbox；详见 [README.md](README.md)。
-- **AI 能力（aiclaw）**：通过 `AICHAT_AICLAW_MODE`（默认 `DIRECT_ONLY`）与 `AiclawPolicy` 控制准入，经 `/ws/plugin` 与插件端通信，不引入服务端直连 LLM。
-- **Flyway 迁移**：`src/main/resources/db/migration/` 下的既有迁移文件（`V1__init_aichat_v2.sql`、`V2__index_message_receipt.sql`、`V3__aiclaw_task_trigger_dedup.sql`）必须保持原名原文与校验和不变；生产/隔离环境可设 `SPRING_FLYWAY_ENABLED=false` 由单次迁移任务先执行。
+- **AI 能力（Host 与 Bot）**：通过 `AICHAT_BOT_MODE`（默认 `DIRECT_ONLY`）与 `BotPolicy` 控制准入，经 `/ws/host` 与插件端通信，不引入服务端直连 LLM。
+- **Flyway 迁移**：`src/main/resources/db/migration/` 下的 `V1__init_aichat_v2.sql` 用于从空库初始化 Host 与 Bot 表。预上线切换时同步清空专用 Redis 业务命名空间。生产/隔离环境可设 `SPRING_FLYWAY_ENABLED=false` 由单次迁移任务先执行。
 
 ## Local Isolated Compose
 

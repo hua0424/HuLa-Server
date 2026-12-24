@@ -1,0 +1,46 @@
+package io.huaaichat.api;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.web.bind.annotation.*;
+
+import java.time.Instant;
+import java.util.Map;
+
+import static io.huaaichat.api.ChatApi.*;
+
+@RestController
+@RequestMapping("/api/v2/hosts/{hostId}")
+record HostCatalog(Hosts hosts, HumanSession humans, ChatRoutes routes, Outbox outbox) {
+    @PostMapping("/scan")
+    Map<String, Object> scan(@PathVariable String hostId, HttpServletRequest request) {
+        hosts.owned(hostId, humans.require(request).userId(), false);
+        var response = routes.hostRpc(hostId, "host.scan.request", fields("reason", "MANUAL_REFRESH"));
+        return hosts.report(hostId, response.epoch(), response.payload());
+    }
+
+    @GetMapping("/frameworks/{frameworkId}/models")
+    Map<String, Object> models(@PathVariable String hostId, @PathVariable String frameworkId,
+                              @RequestParam(defaultValue = "false") boolean refresh, HttpServletRequest request) {
+        identifier(frameworkId);
+        var host = hosts.owned(hostId, humans.require(request).userId(), false);
+        var cache = (String) host.get("models_cache_json");
+        if (!refresh && cache != null) {
+            var item = outbox.parse(cache).path(frameworkId);
+            if (item.isObject()) return fields("hostId", hostId, "frameworkId", frameworkId, "cached", true,
+                    "models", item.get("models"), "fetchedAt", item.path("fetchedAt").asText());
+        }
+        var response = routes.hostRpc(hostId, "host.models.request", fields("frameworkId", frameworkId));
+        var data = response.payload();
+        if (data.hasNonNull("error")) {
+            String code = data.path("error").path("code").asText("");
+            throw problem(503, code.matches("[A-Z0-9_]{1,64}") ? code : "FRAMEWORK_UNAVAILABLE");
+        }
+        if (!frameworkId.equals(data.path("frameworkId").textValue()) || !data.path("models").isArray()) {
+            throw problem(503, "FRAMEWORK_UNAVAILABLE");
+        }
+        var item = fields("hostId", hostId, "frameworkId", frameworkId, "models", data.get("models"),
+                "cached", false, "fetchedAt", HumanSession.time(Instant.now()));
+        hosts.cache(hostId, response.epoch(), host.get("catalog_version"), frameworkId, item);
+        return item;
+    }
+}

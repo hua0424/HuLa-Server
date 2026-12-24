@@ -45,7 +45,7 @@ for path in /api/v2 /api/v2/foundation-route-check; do
     printf '%s 404 requestId=%s instance=%s error=NOT_FOUND\n' "$path" "$id" "$(header x-aichat-instance)"
 done
 
-for route in chat plugin; do
+for route in chat host; do
     ws_exit=0
     # A healthy upgraded connection stays open. Inspect its header even if curl times out.
     curl --silent --http1.1 --max-time 2 --dump-header "$tmp/headers" --output /dev/null \

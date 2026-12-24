@@ -125,7 +125,7 @@ public class WebSocketListener implements SmartLifecycle {
                 return;
             }
             String path = request.uri();
-            if (!path.equals("/ws/chat") && !path.equals("/ws/plugin")) {
+            if (!path.equals("/ws/chat") && !path.equals("/ws/host")) {
                 reject(context, HttpResponseStatus.NOT_FOUND);
                 return;
             }
@@ -135,7 +135,7 @@ public class WebSocketListener implements SmartLifecycle {
                 return;
             }
             // Each channel installs only the protocol handler for the route it matched.
-            context.pipeline().addAfter(context.name(), "protocol", new WebSocketServerProtocolHandler(path, null, false, path.equals("/ws/plugin") ? 2_097_152 : 65_536));
+            context.pipeline().addAfter(context.name(), "protocol", new WebSocketServerProtocolHandler(path, null, false, path.equals("/ws/host") ? 2_097_152 : 65_536));
             context.pipeline().addLast(authWorkers, "authentication",
                     new Authentication(path, request.headers().get(HttpHeaderNames.ORIGIN)));
             context.fireChannelRead(request.retain());
@@ -186,7 +186,7 @@ public class WebSocketListener implements SmartLifecycle {
                 }
                 String ticket = envelope.path("payload").path("ticket").textValue();
                 connection = path.equals("/ws/chat") ? routes.authenticate(ticket, origin, context.channel())
-                        : routes.authenticate(ticket, origin, context.channel(), "plugin");
+                        : routes.authenticate(ticket, origin, context.channel(), "host");
                 if (connection == null || failed || System.nanoTime() >= deadline) {
                     fail(context);
                     return;
@@ -209,7 +209,7 @@ public class WebSocketListener implements SmartLifecycle {
         private void onAuthenticatedFrame(ChannelHandlerContext context, WebSocketFrame frame) {
             try {
                 var envelope = decode(frame);
-                if (path.equals("/ws/plugin") && routes.pluginFrame(connection, envelope)) return;
+                if (path.equals("/ws/host") && routes.hostFrame(connection, envelope)) return;
                 if (!"ws.ping".equals(envelope.path("type").textValue()) || !envelope.path("payload").isObject()) {
                     closeFrame(context, "INVALID_ARGUMENT", 1008);
                     return;
