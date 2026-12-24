@@ -16,23 +16,23 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-class AiclawPolicyTest {
+class BotPolicyTest {
     private final ApplicationContextRunner context = new ApplicationContextRunner()
-            .withUserConfiguration(AiclawPolicy.class);
+            .withUserConfiguration(BotPolicy.class);
 
     @Test void defaultsToDirectOnly() throws IOException {
-        assertEquals("${AICHAT_AICLAW_MODE:DIRECT_ONLY}",
-                PropertiesLoaderUtils.loadAllProperties("application.properties").getProperty("aichat.aiclaw.mode"));
+        assertEquals("${AICHAT_BOT_MODE:DIRECT_ONLY}",
+                PropertiesLoaderUtils.loadAllProperties("application.properties").getProperty("aichat.bot.mode"));
     }
 
-    @ParameterizedTest @EnumSource(AiclawMode.class)
-    void acceptsConfiguredMode(AiclawMode mode) {
-        context.withPropertyValues("aichat.aiclaw.mode=" + mode)
-                .run(app -> assertEquals(mode, app.getBean(AiclawPolicy.class).mode()));
+    @ParameterizedTest @EnumSource(BotMode.class)
+    void acceptsConfiguredMode(BotMode mode) {
+        context.withPropertyValues("aichat.bot.mode=" + mode)
+                .run(app -> assertEquals(mode, app.getBean(BotPolicy.class).mode()));
     }
 
     @Test void unknownModeFailsAtStartup() {
-        context.withPropertyValues("aichat.aiclaw.mode=UNKNOWN")
+        context.withPropertyValues("aichat.bot.mode=UNKNOWN")
                 .run(app -> assertThat(app).hasFailed().getFailure().hasRootCauseInstanceOf(IllegalArgumentException.class));
     }
 

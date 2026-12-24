@@ -1,5 +1,5 @@
 package io.huaaichat.api;
 
-enum AiclawMode {
+enum BotMode {
     DIRECT_ONLY, OFF, ALL
 }

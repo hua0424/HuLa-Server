@@ -20,7 +20,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class DirectSendTest {
-    private final AiclawPolicy policy = new AiclawPolicy("ALL");
+    private final BotPolicy policy = new BotPolicy("ALL");
     private final JdbcTemplate db = mock(JdbcTemplate.class);
     private final HumanSession sessions = mock(HumanSession.class);
     private final ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
@@ -79,20 +79,21 @@ class DirectSendTest {
     }
     @SuppressWarnings("unchecked")
     @Test
-    void locksInstanceBeforeRoomAndRejectsUnavailableOrChangedPeerBeforeReceipt() throws Exception {
+    void locksHostAndBotBeforeRoomAndRejectsUnavailableOrChangedPeerBeforeReceipt() throws Exception {
         when(sessions.require(request)).thenReturn(new HumanSession.Session("s_1", "u_1", "WINDOWS", Instant.MAX, Map.of()));
         when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
         when(db.queryForList(contains("FROM room WHERE"), eq("r_1"))).thenReturn(List.of(Map.of("id", "r_1")));
-        when(db.queryForList(contains("FROM aiclaw_instance"), eq("ac_1"))).thenReturn(List.of(Map.of("aiclaw_id", "ac_1")));
+        when(db.queryForList(contains("SELECT host_id FROM bot WHERE"), eq(String.class), eq("bot_1"))).thenReturn(List.of("h_1"));
+        when(db.queryForList(contains("FROM bot"), eq("bot_1"))).thenReturn(List.of(Map.of("bot_id", "bot_1")));
 
-        var peer = new AtomicReference<>("ac_1");
+        var peer = new AtomicReference<>("bot_1");
         var blocked = new java.util.concurrent.atomic.AtomicBoolean();
         var queries = new java.util.concurrent.atomic.AtomicInteger();
         when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"))).thenAnswer(call -> {
             boolean recheck = queries.incrementAndGet() % 2 == 0;
             var result = mock(java.sql.ResultSet.class);
-            when(result.getString("direct_peer")).thenReturn(recheck ? peer.get() : "ac_1");
-            when(result.getBoolean("aiclaw_peer")).thenReturn(true);
+            when(result.getString("direct_peer")).thenReturn(recheck ? peer.get() : "bot_1");
+            when(result.getBoolean("bot_peer")).thenReturn(true);
             when(result.getBoolean("blocked")).thenReturn(recheck && blocked.get());
             when(result.getString("last_seq")).thenReturn("0");
             when(result.getString("membership_version")).thenReturn("1");
@@ -106,14 +107,15 @@ class DirectSendTest {
         assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("USER_NOT_FOUND");
         var ordered = inOrder(db);
         ordered.verify(db).query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"));
-        ordered.verify(db).queryForList(contains("FROM aiclaw_instance"), eq("ac_1"));
+        ordered.verify(db).queryForList(contains("FROM bot_host WHERE host_id=? FOR UPDATE"), eq("h_1"));
+        ordered.verify(db).queryForList(contains("FROM bot"), eq("bot_1"));
         ordered.verify(db).queryForList(contains("FROM room WHERE"), eq("r_1"));
         ordered.verify(db).query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"));
 
-        peer.set("ac_2");
+        peer.set("bot_2");
         assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("ROUTE_UNCERTAIN");
-        verify(db, never()).queryForList(contains("FROM aiclaw_instance"), eq("ac_2"));
-        peer.set("ac_1");
+        verify(db, never()).queryForList(contains("FROM bot"), eq("bot_2"));
+        peer.set("bot_1");
         body.put("memberEpoch", "2");
         assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("MEMBER_EPOCH_STALE");
         blocked.set(true);

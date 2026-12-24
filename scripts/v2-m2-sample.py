@@ -24,8 +24,8 @@ def endpoint(url):
 parser = argparse.ArgumentParser(description=__doc__)
 for name in ("edge", "http-a", "http-b", "ws-a", "ws-b"):
     parser.add_argument("--" + name, required=True, type=endpoint)
-parser.add_argument("--enabled-aiclaw", help="Active synthetic aiclaw account in the disposable DB")
-parser.add_argument("--disabled-aiclaw", help="Disabled synthetic aiclaw account in the disposable DB")
+parser.add_argument("--enabled-bot", help="Active synthetic bot account in the disposable DB")
+parser.add_argument("--disabled-bot", help="Disabled synthetic bot account in the disposable DB")
 args = parser.parse_args()
 batch = secrets.token_hex(6)
 
@@ -124,16 +124,16 @@ def main():
     assert group["membershipVersion"] == group["memberEpoch"] == "1"
     assert await_frame(alice_ws, "rooms.changed", "ROOM_CREATED")["roomId"] == group["roomId"]
     request("POST", room + "/leave", "409:GROUP_OWNER_CANNOT_LEAVE", alice, {"memberEpoch": "1"})
-    if args.enabled_aiclaw:
-        contact, _ = request("POST", "/contact-requests", 200, alice, {"targetUserId": args.enabled_aiclaw})
-        assert contact["autoAccepted"] and contact["contact"]["user"]["id"] == args.enabled_aiclaw
-        ai, _ = request("POST", room + "/invites", 200, alice, {"targetUserId": args.enabled_aiclaw})
+    if args.enabled_bot:
+        contact, _ = request("POST", "/contact-requests", 200, alice, {"targetUserId": args.enabled_bot})
+        assert contact["autoAccepted"] and contact["contact"]["user"]["id"] == args.enabled_bot
+        ai, _ = request("POST", room + "/invites", 200, alice, {"targetUserId": args.enabled_bot})
         assert ai["status"] == "JOINED" and ai["memberEpoch"] == "1"
-        repeated_ai, _ = request("POST", room + "/invites", 200, alice, {"targetUserId": args.enabled_aiclaw})
+        repeated_ai, _ = request("POST", room + "/invites", 200, alice, {"targetUserId": args.enabled_bot})
         assert repeated_ai["status"] == "ALREADY_MEMBER"
         assert await_frame(alice_ws, "rooms.changed", "MEMBER_JOINED")["membershipVersion"] == "2"
-    if args.disabled_aiclaw:
-        request("POST", room + "/invites", "404:USER_NOT_FOUND", alice, {"targetUserId": args.disabled_aiclaw})
+    if args.disabled_bot:
+        request("POST", room + "/invites", "404:USER_NOT_FOUND", alice, {"targetUserId": args.disabled_bot})
     request("DELETE", room + "/members/" + alice_id, "409:GROUP_OWNER_CANNOT_LEAVE", alice)
     first, _ = request("POST", room + "/invites", 201, alice, {"targetUserId": bob_id})
     retry, _ = request("POST", room + "/invites", 200, alice, {"targetUserId": bob_id}, root=args.http_b)
@@ -145,7 +145,7 @@ def main():
     decision = "/room-invites/" + first["inviteId"] + "/decision"
     request("PUT", decision, "404:INVITE_NOT_FOUND", outsider, {"decision": "accept"})
     request("PUT", decision, 200, bob, {"decision": "accept"}, root=args.http_b)
-    assert await_frame(alice_ws, "rooms.changed", "MEMBER_JOINED")["membershipVersion"] == ("3" if args.enabled_aiclaw else "2")
+    assert await_frame(alice_ws, "rooms.changed", "MEMBER_JOINED")["membershipVersion"] == ("3" if args.enabled_bot else "2")
     seen, _ = request("PUT", "/notifications/" + notice["notificationId"] + "/seen", 200, bob)
     assert seen["version"] == "3"
     seen_retry, _ = request("PUT", "/notifications/" + notice["notificationId"] + "/seen", 200, bob, root=args.http_b)

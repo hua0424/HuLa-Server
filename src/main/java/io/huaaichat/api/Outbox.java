@@ -28,8 +28,8 @@ class Outbox {
         this.topic = topic;
     }
 
-    private static final java.util.Set<String> CONTROL = java.util.Set.of("aiclaw.task.changed",
-            "aiclaw.config.updated", "rooms.changed", "notifications.changed", "chat.read.updated");
+    private static final java.util.Set<String> CONTROL = java.util.Set.of("bot.task.changed",
+            "rooms.changed", "notifications.changed", "chat.read.updated");
 
     static boolean control(String tag) {
         return CONTROL.contains(tag);

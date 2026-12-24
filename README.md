@@ -1,6 +1,6 @@
 # Aichat V2 服务端
 
-对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536) 和 [huaaichat/aichatoverview#537](https://github.com/huaaichat/aichatoverview/issues/537)。设计来源为伞仓固定提交 `d422c931` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本仓库根目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像（Maven 制品路径保持 `target/aichat-server-v2.jar`）。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/plugin` 共用每个副本的 Netty 监听器。
+对应 [huaaichat/aichatoverview#536](https://github.com/huaaichat/aichatoverview/issues/536) 和 [huaaichat/aichatoverview#537](https://github.com/huaaichat/aichatoverview/issues/537)。设计来源为伞仓固定提交 `d422c931` 上的 [V2 冻结设计](https://github.com/huaaichat/aichatoverview/tree/d422c931b29da7b8e0d0d1120bcbaefa426f7388/docs/design/aichat-v2-refactor)。本仓库根目录独立构建 Spring Boot 3.4 / Java 21 的 `all` 镜像（Maven 制品路径保持 `target/aichat-server-v2.jar`）。HTTP 与 Netty 分别监听，`/ws/chat` 和 `/ws/host` 共用每个副本的 Netty 监听器。
 
 ## Redis 聊天窗口（#578）
 
@@ -100,7 +100,7 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 
 ## H5 同源模板
 
-前端构建使用相对 base `./` 和 Hash 路由。将外部前端构建目录通过 `V2_H5_DIR` 挂载。目录使用各自的 `index.html`，缺失静态路径返回 404。浏览器使用同源根路径 `/api/v2`、`/ws/chat`、`/ws/plugin`，Nginx 保留客户端 Origin。运行检查脚本时可用 `V2_ORIGIN` 指定实际入口 Origin。早期运维交接的模拟上游模板日志已归档至基线提交 `cba1bd4a`（见文末固定基线归档）。真实镜像验收覆盖后端路由和探针。
+前端构建使用相对 base `./` 和 Hash 路由。将外部前端构建目录通过 `V2_H5_DIR` 挂载。目录使用各自的 `index.html`，缺失静态路径返回 404。浏览器使用同源根路径 `/api/v2`、`/ws/chat`、`/ws/host`，Nginx 保留客户端 Origin。运行检查脚本时可用 `V2_ORIGIN` 指定实际入口 Origin。早期运维交接的模拟上游模板日志已归档至基线提交 `cba1bd4a`（见文末固定基线归档）。真实镜像验收覆盖后端路由和探针。
 
 ## 停止
 
@@ -108,7 +108,7 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 
 ## M2 隔离验收
 
-在一次性 Compose 项目启动两个 all 副本，使用独立端口、网络、数据库、MQ topic/group 和对象桶。默认保留通知裸 ID 输出。仅在 A/B 均能读取两种游标后，将两个副本的 `V2_NOTIFICATIONS_V2_ENABLED` 设为 `true`，再运行 `scripts/v2-m2-sample.py`。该脚本只接受带端口的环回地址，创建新账号并测试群事件、会员代次、游标兼容、附件绑定、Range 和两层 413。传入 `--enabled-aiclaw`、`--disabled-aiclaw` 可验证预先放入一次性数据库的实例样本。脚本使用与 M1 样本相同的 Python `websocket-client`。
+在一次性 Compose 项目启动两个 all 副本，使用独立端口、网络、数据库、MQ topic/group 和对象桶。默认保留通知裸 ID 输出。仅在 A/B 均能读取两种游标后，将两个副本的 `V2_NOTIFICATIONS_V2_ENABLED` 设为 `true`，再运行 `scripts/v2-m2-sample.py`。该脚本只接受带端口的环回地址，创建新账号并测试群事件、会员代次、游标兼容、附件绑定、Range 和两层 413。传入 `--enabled-bot`、`--disabled-bot` 可验证预先放入一次性数据库的实例样本。脚本使用与 M1 样本相同的 Python `websocket-client`。
 
 `M2MaintenanceDatabaseTest` 仅在提供 `V2_M2_DISPOSABLE_JDBC_URL`、`V2_M2_DISPOSABLE_JDBC_USER` 和 `V2_M2_DISPOSABLE_JDBC_PASSWORD` 的一次性已迁移 MySQL 5.7 上启用。该测试写入和清除专用记录，要求单独的样本身份。它用同一批固定 DB UTC 时间验证精确边界和清理重试。
 
@@ -120,30 +120,15 @@ scripts/v2-m1-sample.py --development-http --fixtures /tmp/m1-fixture.json
 
 从本目录运行 `scripts/v2-attachment-ttl-check.py <本机候选镜像>`。使用 Python 3.9+ 和支持 `!override` 的 Docker Compose 2.24.4+，预先准备本文件所用 Compose 的 MySQL、Redis、RocketMQ 和 MinIO 镜像。脚本创建随机项目和环回端口，退出时移除本次项目及卷。JSON 日志记录 A/B 默认、300 秒和恢复默认三段的上传及原到期时间、自然等待到期后的双副本读取、头像对照和非法配置的启动退出。MySQL 只读查询单独验证已存到期值的前 1ms 与等号判定。
 
-## M3 与 R1 隔离重放
+## Host 与 Bot
 
-从仓库根目录运行。准备独立的 `v2-m3-544` Compose 项目与独立的 MySQL、Redis、RocketMQ、MinIO 卷及凭据；参考 `env/aichat-v2.env.example` 生成权限为 `0600` 的环境文件，配置 `V2_REPLICA_A_PORT=30480`、`V2_REPLICA_B_PORT=30481`、`V2_REPLICA_A_WS_PORT=30482`、`V2_REPLICA_B_WS_PORT=30483`、`V2_EDGE_PORT=30486`、`V2_MINIO_PORT=30490`、`V2_H5_ORIGINS=http://127.0.0.1:30486`、`V2_H5_COOKIE_SECURE=false`（M2 回归另设 `V2_NOTIFICATIONS_V2_ENABLED=true`；`30484`/`30485` 留给本地夹具 HTTP/WS 代理）。
+[方案 A](https://github.com/huaaichat/aichatoverview/issues/600) 将连接和密钥绑定到 Host。主人通过 `POST /api/v2/hosts` 创建 Host，保存仅返回一次的 `hostSecret`。插件用 `hostId` 和 `hostSecret` 调用 `POST /api/v2/host/session`，再用 Bearer 令牌申请 `channel=host` 的票据，连接 `/ws/host`。一条连接支持零到多个 Bot。
 
-```sh
-export V2_M3_ENV=/absolute/path/to/isolated.env
-export V2_M3_MOCK=/absolute/path/to/fixed/tools/plugins-mock
-set -a
-source "$V2_M3_ENV"
-set +a
-export V2_BUILD_SHA="$(git rev-parse HEAD)"
-docker compose --env-file "$V2_M3_ENV" -p v2-m3-544 -f docker-compose.dev.yml up -d --build --wait --wait-timeout 360
-(cd "$V2_M3_MOCK" && npm ci && npm test)
-python3 -m venv /tmp/v2-m3-python
-/tmp/v2-m3-python/bin/pip install 'PyMySQL==1.1.2' 'websockets==16.0' requests redis websocket-client
-/tmp/v2-m3-python/bin/python -u scripts/v2-m3-sample.py > m3-replay.jsonl
-```
+Host 在线后可通过 `POST /api/v2/bots` 创建账号，离线期间仍可编辑或删除。配置随每次 `bot.trigger` 下发。只有换框架会递增上下文代次。框架扫描和模型拉取最多等待 45 秒，历史和运行查询等待 8 秒。首次交接需在 60 秒内发送 `delivery.ack`，重发可取回同一运行 ID。仅通过 `POST /api/v2/host/runs/{runId}/result` 提交终态。
 
-R1 定向重放使用同一入口并追加 `--direct-only`（验证在线/离线 aiclaw 私聊、发送回执、终态幂等、屏蔽/停用/软删拒发及普通真人私聊/群 `@` 回归）。M1/M2 回归可继续使用 `scripts/v2-m1-sample.py`（加 `--development-http`）和 `scripts/v2-m2-sample.py` 指向上述五个入口。Java 全量测试在仓库根目录执行 `mvn -B -ntp test`（注入 `V2_M2_DISPOSABLE_JDBC_*`、`V2_DISPOSABLE_REDIS_PORT` 与 `AICHAT_STORAGE_*` 指向同一套隔离依赖）。
+两个副本统一设置 `AICHAT_BOT_MODE`，默认 `DIRECT_ONLY`，另可选 `OFF` 或 `ALL`。入群与附件测试使用 `ALL`。切换版本前须停旧副本，在专用测试环境清空数据库和 Redis 业务命名空间，使用新的 V1 从空库初始化。核对 16 张业务表和一条成功的 Flyway 记录。运行账号需要对 `bot_host`、`bot` 和 `bot_task` 的查询、插入及更新权限。
 
-M3 运行账户相对早期基础权限的表级用途增量：
-- `aiclaw_instance`：新增 `INSERT`，沿用读取与行锁并增加实例资料、密钥、启用状态与路由代次的 `UPDATE`。
-- `aiclaw_task`：新增 `SELECT`、`INSERT`、`UPDATE`。
-- `account`、`login_session`、`room`、`chat_message`、`outbox_event`：沿用已有表级操作权限。
+旧 M3 回放依赖已退役的单实例协议，与当时的代码一同保留在 [971afcc1](https://github.com/hua0424/HuLa-Server/tree/971afcc18e844befcf440309e6db2fe1aaf69320)。当前主路径用例见 `BotAdmissionDatabaseTest`、`AccountSearchAndRegisterDatabaseTest` 和 `AcceptedGroupTaskDatabaseTest`。
 
 ## 历史验收归档
 

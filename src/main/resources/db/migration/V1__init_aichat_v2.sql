@@ -2,29 +2,29 @@ SET NAMES utf8mb4;
 SET time_zone = '+00:00';
 
 -- ============================================================================
--- 1. 身份、会话与 aiclaw 实例（account / login_session / aiclaw_instance）
+-- 1. 身份、会话与 bot 实例（account / login_session / bot）
 -- ============================================================================
 
 CREATE TABLE `account` (
-  `id`              VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL COMMENT '账号ID，u_xxx 或 ac_xxx',
+  `id`              VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL COMMENT '账号ID，u_xxx 或 bot_xxx',
   `username`        VARCHAR(64)  NOT NULL COMMENT '规范化登录名（小写唯一）',
   `display_name`    VARCHAR(100) NOT NULL COMMENT '展示昵称',
   `avatar_url`      VARCHAR(512) NULL     COMMENT '持久头像资源URL',
-  `account_type`    VARCHAR(16)  NOT NULL COMMENT 'HUMAN / AICLAW',
-  `password_hash`   VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NULL     COMMENT 'BCrypt/Argon2哈希，AICLAW为NULL',
+  `account_type`    VARCHAR(16)  NOT NULL COMMENT 'HUMAN / BOT',
+  `password_hash`   VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NULL     COMMENT 'BCrypt/Argon2哈希，BOT为NULL',
   `status`          VARCHAR(16)  NOT NULL DEFAULT 'ACTIVE' COMMENT 'ACTIVE / DISABLED',
   `created_at`      DATETIME(3)  NOT NULL,
   `updated_at`      DATETIME(3)  NOT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_account_username` (`username`),
   KEY `idx_account_type_status` (`account_type`, `status`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='统一账号表（人类与aiclaw）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='统一账号表（人类与bot）';
 
 CREATE TABLE `login_session` (
   `id`              VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL COMMENT '会话ID',
   `account_id`      VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
   `token_hash`      CHAR(64) CHARACTER SET ascii COLLATE ascii_bin     NOT NULL COMMENT 'accessToken或Cookie会话凭据的SHA-256',
-  `client_type`     VARCHAR(16)  NOT NULL COMMENT 'WINDOWS / ANDROID / H5 / PLUGIN',
+  `client_type`     VARCHAR(16)  NOT NULL COMMENT 'WINDOWS / ANDROID / H5 / HOST',
   `device_label`    VARCHAR(128) NULL     COMMENT '设备标识',
   `expires_at`      DATETIME(3)  NOT NULL,
   `revoked_at`      DATETIME(3)  NULL,
@@ -36,25 +36,50 @@ CREATE TABLE `login_session` (
   KEY `idx_session_expires` (`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='登录与插件短期会话表';
 
-CREATE TABLE `aiclaw_instance` (
-  `aiclaw_id`                VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL COMMENT '等同于 account.id (ac_xxx)',
-  `owner_id`                 VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL COMMENT '主人人类账号ID',
-  `display_name`             VARCHAR(100) NOT NULL,
-  `avatar_url`               VARCHAR(512) NULL     COMMENT '持久头像资源URL',
-  `persona`                  TEXT         NULL     COMMENT '客户端配置的人设 System Prompt',
-  `config_version`           BIGINT UNSIGNED NOT NULL DEFAULT 1 COMMENT 'display_name/avatar/persona 变更递增',
-  `secret_hash`              VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '实例密钥哈希（轮换即覆盖）',
+CREATE TABLE `bot_host` (
+  `host_id`                  VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '宿主ID，h_xxx（不入account表）',
+  `owner_id`                 VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '所属真人账号ID',
+  `display_name`             VARCHAR(100) NOT NULL COMMENT 'Host展示名称',
+  `secret_hash`              VARCHAR(255) NOT NULL COMMENT 'Host密钥哈希（轮换覆盖）',
   `secret_version`           INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '密钥版本号',
-  `runtime_hint`             VARCHAR(64)  NULL     COMMENT '运行框架提示如 oar/openclaw/codex',
-  `active_connection_epoch`  VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NULL COMMENT '最新已认证插件连接代次（接管/首次ACK/到期统一锁此行）',
+  `active_connection_epoch`  VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL COMMENT '最新已认证/ws/host连接代次',
   `route_version`            BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '接管/注销/吊销递增',
+  `os_platform`              VARCHAR(32)  NULL COMMENT '最近上报OS，如 win32 / darwin / linux',
+  `os_arch`                  VARCHAR(32)  NULL COMMENT '最近上报架构，如 x64 / arm64',
+  `frameworks_json`          MEDIUMTEXT   NULL COMMENT '最近扫描框架列表快照JSON（含安装态/版本/登录态）',
+  `models_cache_json`        MEDIUMTEXT   NULL COMMENT '按frameworkId索引的模型与思考强度缓存JSON',
+  `catalog_version`          BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '框架快照上报递增',
   `enabled`                  TINYINT(1)   NOT NULL DEFAULT 1 COMMENT '1=启用 0=停用',
+  `last_seen_at`             DATETIME(3)  NULL COMMENT '最近在线/心跳时间',
   `deleted_at`               DATETIME(3)  NULL,
   `created_at`               DATETIME(3)  NOT NULL,
   `updated_at`               DATETIME(3)  NOT NULL,
-  PRIMARY KEY (`aiclaw_id`),
-  KEY `idx_aiclaw_owner` (`owner_id`, `deleted_at`, `aiclaw_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='自管aiclaw实例与人设配置表';
+  PRIMARY KEY (`host_id`),
+  KEY `idx_host_owner` (`owner_id`, `deleted_at`, `host_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户宿主进程表（1 Host -> N Bots）';
+
+CREATE TABLE `bot` (
+  `bot_id`              VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '等同于 account.id (bot_xxx)',
+  `host_id`             VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '所属 bot_host.host_id',
+  `owner_id`            VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '冗余所属真人账号ID，须与bot_host.owner_id一致',
+  `display_name`        VARCHAR(100) NOT NULL COMMENT '展示昵称（与account.display_name同步）',
+  `avatar_url`          VARCHAR(512) NULL COMMENT '持久头像URL（与account.avatar_url同步）',
+  `persona`             TEXT         NULL COMMENT 'Bot人设 System Prompt',
+  `framework_id`        VARCHAR(64)  NULL COMMENT '当前所选Agent框架ID，如 claude / codex / opencode',
+  `model_id`            VARCHAR(128) NULL COMMENT '当前所选默认模型ID，NULL表示使用框架默认',
+  `reasoning_effort`    VARCHAR(32)  NULL COMMENT '思考强度，如 low / medium / high / xhigh，NULL表示默认',
+  `config_version`      BIGINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '任意资料/模型/思考强度/人设/框架变更递增',
+  `context_generation`  BIGINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '仅framework_id变更时递增，驱动插件清空上下文重开',
+  `enabled`             TINYINT(1)   NOT NULL DEFAULT 1 COMMENT '1=启用 0=停用（同步account.status）',
+  `deleted_at`          DATETIME(3)  NULL,
+  `created_at`          DATETIME(3)  NOT NULL,
+  `updated_at`          DATETIME(3)  NOT NULL,
+  PRIMARY KEY (`bot_id`),
+  CONSTRAINT fk_bot_host FOREIGN KEY (host_id) REFERENCES bot_host(host_id),
+  KEY `idx_bot_host` (`host_id`, `deleted_at`, `bot_id`),
+  KEY `idx_bot_owner` (`owner_id`, `deleted_at`, `bot_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Host下创建的Bot聊天账号与模型配置表';
+
 
 -- ============================================================================
 -- 2. 联系人与屏蔽（contact_request / friendship / user_block）
@@ -121,7 +146,7 @@ CREATE TABLE `room` (
 CREATE TABLE `room_member` (
   `room_id`           VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
   `user_id`           VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
-  `role`              VARCHAR(16)     NOT NULL COMMENT 'OWNER / MEMBER / AICLAW',
+  `role`              VARCHAR(16)     NOT NULL COMMENT 'OWNER / MEMBER / BOT',
   `active`            TINYINT(1)      NOT NULL DEFAULT 1 COMMENT '1=当前活跃成员 0=已退出或被踢',
   `member_epoch`      BIGINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '每次入群/重入递增',
   `join_after_seq`    BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本次入群时的room.last_seq，仅可见seq>join_after_seq',
@@ -151,7 +176,7 @@ CREATE TABLE `room_invite` (
   UNIQUE KEY `uk_room_invite_active` (`active_key`),
   KEY `idx_room_invite_invitee` (`invitee_id`, `status`, `created_at`),
   KEY `idx_room_invite_cleanup` (`status`, `decided_at`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='群邀请表（仅真人需确认，合法aiclaw直接入群）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='群邀请表（仅真人需确认，合法bot直接入群）';
 
 -- ============================================================================
 -- 4. 聊天消息、幂等回执与单一 Outbox（chat_message / client_send_receipt / outbox_event）
@@ -162,12 +187,12 @@ CREATE TABLE `chat_message` (
   `room_id`         VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
   `seq`             BIGINT UNSIGNED NOT NULL,
   `sender_id`       VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
-  `sender_type`     VARCHAR(16)     NOT NULL COMMENT 'HUMAN / AICLAW',
+  `sender_type`     VARCHAR(16)     NOT NULL COMMENT 'HUMAN / BOT',
   `kind`            VARCHAR(16)     NOT NULL COMMENT 'TEXT / IMAGE / FILE',
   `body_json`       MEDIUMTEXT      NOT NULL COMMENT 'TEXT正文(真人<=32768字符/agent<=256KiB)或IMAGE/FILE附件元数据',
-  `mentions_json`   TEXT            NULL COMMENT 'JSON字符串数组，如 ["ac_1","u_2"]',
+  `mentions_json`   TEXT            NULL COMMENT 'JSON字符串数组，如 ["bot_1","u_2"]',
   `in_reply_to`     VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NULL COMMENT '被回复的messageId',
-  `source_run_id`   VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NULL COMMENT 'aiclaw任务最终回复绑定唯一runId防并发双写',
+  `source_run_id`   VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NULL COMMENT 'bot任务最终回复绑定唯一runId防并发双写',
   `committed_at`    DATETIME(3)     NOT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_msg_room_seq` (`room_id`, `seq`),
@@ -186,6 +211,7 @@ CREATE TABLE `client_send_receipt` (
   `committed_at`      DATETIME(3)     NOT NULL,
   `expires_at`        DATETIME(3)     NOT NULL COMMENT '默认 committed_at + 24h',
   PRIMARY KEY (`actor_id`, `client_message_id`),
+  KEY idx_receipt_actor_message (actor_id, message_id),
   KEY `idx_receipt_expires` (`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='24小时发送幂等回执表';
 
@@ -213,10 +239,10 @@ CREATE TABLE `outbox_event` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='单一路径可靠发件箱（本地信号唤醒+1s跨Pod兜底）';
 
 -- ============================================================================
--- 5. 统一 aiclaw 投递与长任务表（aiclaw_task，合并原 delivery + task_run）
+-- 5. 统一 bot 投递与长任务表（bot_task，合并原 delivery + task_run）
 -- ============================================================================
 
-CREATE TABLE `aiclaw_task` (
+CREATE TABLE `bot_task` (
   `delivery_id`                VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL COMMENT '首次投递ID（主键）',
   `run_id`                     VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NULL COMMENT '首次有效ACK后生成的唯一任务ID',
   `room_id`                    VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
@@ -224,7 +250,11 @@ CREATE TABLE `aiclaw_task` (
   `message_seq`                BIGINT UNSIGNED NOT NULL,
   `trigger_user_id`            VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
   `trigger_member_epoch`       BIGINT UNSIGNED NOT NULL,
-  `target_aiclaw_id`           VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
+  host_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '受理时绑定的所属Host ID',
+  trigger_client_message_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  trigger_request_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  trigger_committed_at DATETIME(3) NULL,
+  `target_bot_id`           VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NOT NULL,
   `target_member_epoch`        BIGINT UNSIGNED NOT NULL,
   `expected_connection_epoch`  VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin  NULL COMMENT '发送时锁定的插件连接代次',
   `handover_deadline`          DATETIME(3)     NULL COMMENT '首次在线交接截止（+60s）',
@@ -241,13 +271,15 @@ CREATE TABLE `aiclaw_task` (
   `created_at`                 DATETIME(3)     NOT NULL,
   `updated_at`                 DATETIME(3)     NOT NULL,
   PRIMARY KEY (`delivery_id`),
-  UNIQUE KEY `uk_task_msg_target` (`message_id`, `target_aiclaw_id`),
+  KEY idx_task_trigger_client (trigger_user_id, trigger_client_message_id),
+  UNIQUE KEY uk_task_trigger_client_target (trigger_user_id, trigger_client_message_id, target_bot_id),
+  UNIQUE KEY `uk_task_msg_target` (`message_id`, `target_bot_id`),
   UNIQUE KEY `uk_task_run_id` (`run_id`),
   KEY `idx_task_room_state` (`room_id`, `state`),
   KEY `idx_task_room_trigger` (`room_id`, `trigger_user_id`, `message_id`),
-  KEY `idx_task_aiclaw_state` (`target_aiclaw_id`, `state`),
+  KEY `idx_task_bot_state` (`target_bot_id`, `state`),
   KEY `idx_task_handover_expire` (`state`, `handover_deadline`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='aiclaw首次交接与长任务统一账本表（不存原文与框架输出）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='bot首次交接与长任务统一账本表（不存原文与框架输出）';
 
 -- ============================================================================
 -- 6. 附件与系统通知（attachment / notification）
