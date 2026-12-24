@@ -86,7 +86,6 @@ class OutboxRelayJob implements SmartLifecycle {
         if (running) return;
         try {
             producer.start();
-            routes.publishPod();
             consumer.start();
         } catch (Exception failure) {
             producer.shutdown();
@@ -126,13 +125,8 @@ class OutboxRelayJob implements SmartLifecycle {
     }
 
     private void run() {
-        long nextLease = 0;
         while (running) {
             try {
-                if (System.nanoTime() >= nextLease) {
-                    routes.publishPod();
-                    nextLease = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                }
                 if (!relay()) signal.tryAcquire(1, TimeUnit.SECONDS);
             } catch (InterruptedException stop) {
                 Thread.currentThread().interrupt();
