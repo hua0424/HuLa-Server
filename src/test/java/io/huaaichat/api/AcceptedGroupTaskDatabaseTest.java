@@ -618,6 +618,25 @@ class AcceptedGroupTaskDatabaseTest {
         assertEquals("1013", limited.getFirst().path("seq").asText());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"kickedBot", "disabledBotAccount", "blockedBot"})
+    void progressBlocksKickedDisabledOrBlockedBotInSingleReadOnlyQuery(String reason) {
+        String run = acknowledge();
+        var progressFrame = json.valueToTree(fields("runId", run, "chunkSeq", 1, "text", "working..."));
+        clearInvocations(routes);
+        tasks.progress(conn, progressFrame);
+        verify(routes, times(1)).dispatch(anyMap());
+
+        clearInvocations(routes);
+        switch (reason) {
+            case "kickedBot" -> tx.executeWithoutResult(status -> groups.kick(room, target, admin));
+            case "disabledBotAccount" -> db.update("UPDATE account SET status='DISABLED' WHERE id=?", target);
+            case "blockedBot" -> db.update("INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,NOW(3))", sender, target);
+        }
+        tasks.progress(conn, json.valueToTree(fields("runId", run, "chunkSeq", 2, "text", "should be blocked")));
+        verify(routes, never()).dispatch(anyMap());
+    }
+
     @Nested
     class TaskStatusAudience {
         private final String observer = id("u_");

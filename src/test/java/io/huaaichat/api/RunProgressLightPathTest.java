@@ -125,19 +125,34 @@ class RunProgressLightPathTest {
         assertThat(deliveredText).startsWith("...").endsWith("TAIL_MARKER_END");
         assertThat(deliveredText.getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(16_384);
 
-        // Four-No principle & zero write transaction:
+        // Four-No principle, zero write transaction, and single read-only query checks account.status + room_member + user_block:
         // 1. No seq allocation; 2. No MessageWindow write; 3. No SQL writes / FOR UPDATE / Outbox append; 4. No Bot-Bot deliverHost.
         verifyNoInteractions(roomSequence, window);
         verify(db, never()).update(anyString(), any(Object[].class));
         verify(outbox, never()).append(anyString(), anyString(), anyMap());
         verify(routes, never()).deliverHost(any(), any(), any(), any(), any(), any());
-        assertThat(mockingDetails(db).getInvocations()).allSatisfy(inv ->
-                assertThat(inv.getArgument(0, String.class)).doesNotContainIgnoringCase("FOR UPDATE"));
+        var sqlCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(db, times(1)).queryForList(sqlCaptor.capture(), eq("run_1"));
+        assertThat(sqlCaptor.getValue())
+                .contains("JOIN account pa")
+                .contains("pa.status = 'ACTIVE'")
+                .contains("JOIN room_member pm")
+                .contains("pm.active = 1")
+                .contains("pm.member_epoch = t.target_member_epoch")
+                .contains("pm.join_after_seq < t.message_seq")
+                .contains("NOT EXISTS")
+                .contains("FROM user_block")
+                .doesNotContainIgnoringCase("FOR UPDATE");
 
-        // Terminal task or wrong host is ignored cleanly without broadcasting.
+        // Kicked / disabled / blocked bot (empty query result) or terminal task is ignored without broadcasting.
         clearInvocations(routes);
+        when(db.queryForList(contains("FROM bot_task t"), eq("run_1"))).thenReturn(List.of());
+        tasks.progress(hostConn, json.valueToTree(fields("runId", "run_1", "chunkSeq", 4, "text", "blocked bot")));
+        verify(routes, never()).dispatch(anyMap());
+
+        when(db.queryForList(contains("FROM bot_task t"), eq("run_1"))).thenReturn(List.of(activeTask));
         activeTask.put("state", "COMPLETED");
-        tasks.progress(hostConn, json.valueToTree(fields("runId", "run_1", "chunkSeq", 4, "text", "late")));
+        tasks.progress(hostConn, json.valueToTree(fields("runId", "run_1", "chunkSeq", 5, "text", "late")));
         verify(routes, never()).dispatch(anyMap());
     }
 

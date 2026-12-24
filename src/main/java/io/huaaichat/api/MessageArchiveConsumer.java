@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.context.WebServerGracefulShutdownLifecycle;
 import org.springframework.context.SmartLifecycle;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -49,7 +50,7 @@ class MessageArchiveConsumer implements SmartLifecycle {
     private final long flushIntervalMs;
     private final int batchSize;
     private final List<ArchiveRecord> buffer = new ArrayList<>();
-    private long windowStartMs;
+    private volatile long windowStartMs;
     private volatile boolean running;
     private Thread worker;
 
@@ -174,20 +175,7 @@ class MessageArchiveConsumer implements SmartLifecycle {
     private void pollLoop() {
         while (running) {
             try {
-                long now = System.currentTimeMillis();
-                long waitMs = buffer.isEmpty()
-                        ? Math.min(1000L, flushIntervalMs)
-                        : Math.max(50L, Math.min(1000L, flushIntervalMs - (now - windowStartMs)));
-                List<MessageExt> polled = consumer.poll(waitMs);
-                if (polled != null && !polled.isEmpty()) {
-                    for (MessageExt ext : polled) {
-                        JsonNode event = codec.parse(new String(ext.getBody(), StandardCharsets.UTF_8));
-                        enqueue(event);
-                    }
-                }
-                if (shouldFlush(System.currentTimeMillis())) {
-                    flushBufferedAndCommit();
-                }
+                pollOnce();
             } catch (RuntimeException failure) {
                 LOG.warn("Archive poll/flush failed podUid={} group={} buffered={} error={}",
                         pod, group, bufferedCount(), failure.getClass().getSimpleName());
@@ -200,12 +188,39 @@ class MessageArchiveConsumer implements SmartLifecycle {
                 }
             }
         }
-        try {
+    }
+
+    void pollOnce() {
+        long now = System.currentTimeMillis();
+        // Backpressure: do not poll more messages while a full or overdue batch is waiting to flush.
+        if (shouldFlush(now)) {
             flushBufferedAndCommit();
-        } catch (RuntimeException failure) {
-            LOG.error("Archive loop exit flush failed podUid={} group={} error={}",
-                    pod, group, failure.getClass().getSimpleName(), failure);
+            return;
         }
+        long waitMs = pollWaitMs(now);
+        List<MessageExt> polled = consumer.poll(waitMs);
+        if (polled != null && !polled.isEmpty()) {
+            for (MessageExt ext : polled) {
+                try {
+                    JsonNode event = codec.parse(new String(ext.getBody(), StandardCharsets.UTF_8));
+                    enqueue(event);
+                } catch (RuntimeException poison) {
+                    LOG.error("Archive poison message skipped podUid={} group={} msgId={} queueId={} offset={} error={}",
+                            pod, group, ext.getMsgId(), ext.getQueueId(), ext.getQueueOffset(),
+                            poison.getClass().getSimpleName());
+                }
+            }
+        }
+        if (shouldFlush(System.currentTimeMillis())) {
+            flushBufferedAndCommit();
+        }
+    }
+
+    private synchronized long pollWaitMs(long now) {
+        if (buffer.isEmpty()) {
+            return Math.min(1000L, flushIntervalMs);
+        }
+        return Math.max(50L, Math.min(1000L, flushIntervalMs - (now - windowStartMs)));
     }
 
     synchronized boolean enqueue(JsonNode event) {
@@ -272,10 +287,34 @@ class MessageArchiveConsumer implements SmartLifecycle {
 
     void flushBatch(List<ArchiveRecord> records) {
         if (records == null || records.isEmpty()) return;
-        tx.executeWithoutResult(status -> {
-            insertMessages(records);
-            advanceRoomWatermarks(records);
-        });
+        try {
+            tx.executeWithoutResult(status -> {
+                insertMessages(records);
+                advanceRoomWatermarks(records);
+            });
+        } catch (DataIntegrityViolationException failure) {
+            if (records.size() <= 1) {
+                ArchiveRecord r = records.getFirst();
+                LOG.error("Archive poison record skipped podUid={} group={} roomId={} seq={} messageId={} error={}",
+                        pod, group, r.roomId(), r.seq(), r.id(), failure.getClass().getSimpleName());
+                return;
+            }
+            LOG.warn("Archive batch data integrity failure; isolating per record podUid={} group={} batchSize={} error={}",
+                    pod, group, records.size(), failure.getClass().getSimpleName());
+            List<ArchiveRecord> succeeded = new ArrayList<>(records.size());
+            for (ArchiveRecord record : records) {
+                try {
+                    tx.executeWithoutResult(status -> insertMessages(List.of(record)));
+                    succeeded.add(record);
+                } catch (DataIntegrityViolationException poison) {
+                    LOG.error("Archive poison record skipped podUid={} group={} roomId={} seq={} messageId={} error={}",
+                            pod, group, record.roomId(), record.seq(), record.id(), poison.getClass().getSimpleName());
+                }
+            }
+            if (!succeeded.isEmpty()) {
+                tx.executeWithoutResult(status -> advanceRoomWatermarks(succeeded));
+            }
+        }
     }
 
     private void insertMessages(List<ArchiveRecord> records) {

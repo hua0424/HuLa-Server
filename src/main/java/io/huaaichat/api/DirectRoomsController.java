@@ -144,7 +144,7 @@ class DirectRoomsController {
         var windows = window.read(page.stream().map(row -> {
             String roomId = (String) row.get("id");
             return new MessageWindow.Range(roomId, sequence(row.get("join_after_seq").toString()),
-                    effectiveLastSeqs.get(roomId), 1);
+                    effectiveLastSeqs.get(roomId), 10);
         }).toList());
         var blocked = blocked(actor);
         var items = page.stream().map(row -> {
@@ -225,13 +225,10 @@ class DirectRoomsController {
         boolean fellBackToDb = false;
         List<ObjectNode> combined = redisRows;
         if (visibleRedis < limit + 1 && !coveredToJoinAfter) {
-            BigInteger dbBeforeSeq = redisRows.isEmpty()
-                    ? upper.add(BigInteger.ONE)
-                    : sequence(redisRows.getLast().path("seq").asText());
+            BigInteger dbBeforeSeq = upper.add(BigInteger.ONE);
             if (dbBeforeSeq.compareTo(access.joinAfter.add(BigInteger.ONE)) > 0) {
                 fellBackToDb = true;
-                int needed = (limit + 1) - visibleRedis;
-                var dbRows = loadArchivedMessages(room, access.joinAfter, dbBeforeSeq, blocked, needed);
+                var dbRows = loadArchivedMessages(room, actor, access.joinAfter, dbBeforeSeq, limit + 1);
                 if (!dbRows.isEmpty()) {
                     combined = mergeNewestFirst(redisRows, dbRows);
                 }
@@ -534,31 +531,18 @@ class DirectRoomsController {
                 """, String.class, actor, actor));
     }
 
-    private List<ObjectNode> loadArchivedMessages(String room, BigInteger joinAfter, BigInteger beforeSeq,
-                                                  Set<String> blocked, int needed) {
-        var args = new ArrayList<Object>();
-        args.add(room);
-        args.add(beforeSeq);
-        args.add(joinAfter);
-        var sql = new StringBuilder("""
+    private List<ObjectNode> loadArchivedMessages(String room, String actor, BigInteger joinAfter,
+                                                  BigInteger beforeSeq, int needed) {
+        var rows = db.queryForList("""
                 SELECT id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
                   in_reply_to,source_run_id,client_message_id,committed_at
                 FROM chat_message
                 WHERE room_id=? AND seq<? AND seq>?
-                """);
-        if (!blocked.isEmpty() && blocked.size() <= 100) {
-            sql.append(" AND sender_id NOT IN (");
-            int idx = 0;
-            for (String b : blocked) {
-                if (idx++ > 0) sql.append(',');
-                sql.append('?');
-                args.add(b);
-            }
-            sql.append(')');
-        }
-        sql.append(" ORDER BY seq DESC LIMIT ?");
-        args.add(needed);
-        var rows = db.queryForList(sql.toString(), args.toArray());
+                  AND NOT EXISTS (SELECT 1 FROM user_block b
+                    WHERE (b.blocker_id=? AND b.blocked_id=chat_message.sender_id)
+                       OR (b.blocked_id=? AND b.blocker_id=chat_message.sender_id))
+                ORDER BY seq DESC LIMIT ?
+                """, room, beforeSeq, joinAfter, actor, actor, needed);
         var out = new ArrayList<ObjectNode>(rows.size());
         for (var row : rows) {
             out.add(toMessageNode(row));

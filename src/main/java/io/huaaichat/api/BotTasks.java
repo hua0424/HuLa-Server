@@ -305,9 +305,24 @@ class BotTasks {
         var rows = db.queryForList("""
                 SELECT t.room_id, t.message_id, t.message_seq, t.trigger_user_id, t.target_bot_id, t.host_id, t.state
                 FROM bot_task t
+                JOIN room r ON r.id = t.room_id
                 JOIN bot b ON b.bot_id = t.target_bot_id AND b.host_id = t.host_id AND b.enabled = 1 AND b.deleted_at IS NULL
                 JOIN bot_host h ON h.host_id = t.host_id AND h.enabled = 1 AND h.deleted_at IS NULL
+                JOIN account pa ON pa.id = t.target_bot_id AND pa.status = 'ACTIVE'
+                JOIN account ha ON ha.id = t.trigger_user_id AND ha.status = 'ACTIVE'
+                JOIN room_member pm ON pm.room_id = t.room_id AND pm.user_id = t.target_bot_id
+                  AND pm.active = 1 AND pm.member_epoch = t.target_member_epoch AND pm.join_after_seq < t.message_seq
                 WHERE t.run_id = ?
+                  AND (r.room_type = 'GROUP' OR EXISTS (
+                    SELECT 1 FROM room_member hm
+                    WHERE hm.room_id = t.room_id AND hm.user_id = t.trigger_user_id
+                      AND hm.active = 1 AND hm.member_epoch = t.trigger_member_epoch AND hm.join_after_seq < t.message_seq
+                  ))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM user_block ub
+                    WHERE (ub.blocker_id = t.trigger_user_id AND ub.blocked_id = t.target_bot_id)
+                       OR (ub.blocker_id = t.target_bot_id AND ub.blocked_id = t.trigger_user_id)
+                  )
                 """, runId);
         if (rows.isEmpty()) return;
         var task = rows.getFirst();

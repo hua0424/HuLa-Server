@@ -3,11 +3,13 @@ package io.huaaichat.api;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.rocketmq.client.consumer.DefaultLitePullConsumer;
+import org.apache.rocketmq.common.message.MessageExt;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.boot.web.context.WebServerGracefulShutdownLifecycle;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -74,9 +76,9 @@ class MessageArchiveAndTieredReadTest {
         assertThat(archive.enqueue(botEvent)).isTrue();
         assertThat(archive.bufferedCount()).isEqualTo(2);
 
-        // First flush fails -> MQ offset MUST NOT be committed and buffer stays intact.
-        when(db.update(anyString(), any(Object[].class))).thenThrow(new DataIntegrityViolationException("transient"));
-        assertThatThrownBy(archive::flushBufferedAndCommit).isInstanceOf(DataIntegrityViolationException.class);
+        // First flush fails transiently -> MQ offset MUST NOT be committed and buffer stays intact.
+        when(db.update(anyString(), any(Object[].class))).thenThrow(new QueryTimeoutException("transient"));
+        assertThatThrownBy(archive::flushBufferedAndCommit).isInstanceOf(QueryTimeoutException.class);
         verify(consumer, never()).commitSync();
         assertThat(archive.bufferedCount()).isEqualTo(2);
 
@@ -127,6 +129,78 @@ class MessageArchiveAndTieredReadTest {
 
     @SuppressWarnings("unchecked")
     @Test
+    void pollBackpressureSkipsPollWhenFlushFailsAndIsolatesPoisonMessagesAndRecords() {
+        var db = mock(JdbcTemplate.class);
+        var tx = mock(PlatformTransactionManager.class);
+        when(tx.getTransaction(any())).thenAnswer(inv -> new SimpleTransactionStatus());
+        var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "aichat_v2_events");
+        var consumer = mock(DefaultLitePullConsumer.class);
+
+        var archive = new MessageArchiveConsumer(db, tx, outbox, consumer,
+                "aichat_v2_events", "aichat_v2_archive", 30_000L, 2, "core-1");
+
+        // 1. Poison JSON message in same poll batch as 2 valid messages: poison is skipped, 2 valid messages buffered.
+        var poisonExt = new MessageExt();
+        poisonExt.setMsgId("mq_poison");
+        poisonExt.setQueueId(1);
+        poisonExt.setQueueOffset(10L);
+        poisonExt.setBody("{not-json".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        var good1 = new MessageExt();
+        good1.setMsgId("mq_good1");
+        good1.setBody(outbox.encode(fields("eventId", "e1", "roomId", "r_1", "message", fields(
+                "messageId", "m_good", "seq", "1", "senderId", "u_1", "senderType", "HUMAN",
+                "kind", "TEXT", "body", fields("text", "ok"), "committedAt", "2026-12-24T10:00:00Z")))
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        var badRecord = new MessageExt();
+        badRecord.setMsgId("mq_badrec");
+        badRecord.setBody(outbox.encode(fields("eventId", "e2", "roomId", "r_1", "message", fields(
+                "messageId", "m_bad", "seq", "2", "senderId", "u_1", "senderType", "HUMAN",
+                "kind", "TEXT", "body", fields("text", "bad"), "committedAt", "2026-12-24T10:01:00Z")))
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        when(consumer.poll(anyLong())).thenReturn(List.of(poisonExt, good1, badRecord));
+        // First flush fails with transient timeout -> buffer stays at size 2 (>= batchSize).
+        when(db.update(anyString(), any(Object[].class))).thenThrow(new QueryTimeoutException("mysql down"));
+        assertThatThrownBy(archive::pollOnce).isInstanceOf(QueryTimeoutException.class);
+        assertThat(archive.bufferedCount()).isEqualTo(2);
+        verify(consumer, times(1)).poll(anyLong());
+        verify(consumer, never()).commitSync();
+
+        // 2. Backpressure: while buffer is full (size 2 >= batchSize 2), next pollOnce retries flush WITHOUT calling consumer.poll().
+        assertThatThrownBy(archive::pollOnce).isInstanceOf(QueryTimeoutException.class);
+        verify(consumer, times(1)).poll(anyLong()); // Still only 1 poll!
+        verify(consumer, never()).commitSync();
+
+        // 3. Batch DataIntegrityViolationException degrades to per-record insert: good record succeeds & updates room watermark, bad record skipped.
+        reset(db);
+        when(db.update(anyString(), any(Object[].class))).thenAnswer(inv -> {
+            Object[] args = inv.getArguments();
+            // Mockito flattens varargs: [sql, id, roomId, ...]; batch (2 records) has 1 + 24 = 25 args.
+            if (args.length > 13) {
+                throw new DataIntegrityViolationException("batch constraint");
+            }
+            if ("m_bad".equals(args[1])) {
+                throw new DataIntegrityViolationException("single bad record");
+            }
+            return 1;
+        });
+
+        archive.pollOnce();
+        verify(consumer, times(1)).poll(anyLong()); // Still no new poll while draining full buffer!
+        verify(consumer, times(1)).commitSync();
+        assertThat(archive.bufferedCount()).isZero();
+
+        var roomBatch = ArgumentCaptor.forClass(List.class);
+        verify(db).batchUpdate(contains("UPDATE room"), roomBatch.capture());
+        List<Object[]> watermarks = roomBatch.getValue();
+        assertThat(watermarks).hasSize(1);
+        assertThat(watermarks.getFirst()[0]).isEqualTo(BigInteger.ONE); // Only m_good (seq=1) advanced watermark!
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
     void tieredHistoryFallbackMergesDeduplicatesFiltersSenderClientIdAndSetsHistoryStartSeqNull() {
         var db = mock(JdbcTemplate.class);
         var sessions = mock(HumanSession.class);
@@ -152,27 +226,32 @@ class MessageArchiveAndTieredReadTest {
         when(db.queryForList(contains("FROM user_block"), eq(String.class), eq("u_alice"), eq("u_alice")))
                 .thenReturn(List.of("u_blocked"));
 
-        // Redis only has newest message seq=1005 (after +1000 jump), limit=2 -> falls back to MySQL chat_message.
-        ObjectNode redisRow = json.createObjectNode()
+        // Redis has a middle hole: [1005, 1003] (1004 missing in Redis while archived in MySQL).
+        ObjectNode redis1005 = json.createObjectNode()
                 .put("messageId", "m_1005").put("seq", "1005").put("senderId", "u_alice")
                 .put("senderType", "HUMAN").put("kind", "TEXT").put("clientMessageId", "cid_1005")
                 .put("committedAt", "2026-12-24T12:00:00Z");
-        redisRow.putObject("body").put("text", "from redis");
-        when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(redisRow));
+        redis1005.putObject("body").put("text", "from redis 1005");
+        ObjectNode redis1003 = json.createObjectNode()
+                .put("messageId", "m_1003").put("seq", "1003").put("senderId", "u_alice")
+                .put("senderType", "HUMAN").put("kind", "TEXT").put("clientMessageId", "cid_1003")
+                .put("committedAt", "2026-12-24T11:58:00Z");
+        redis1003.putObject("body").put("text", "from redis 1003");
+        when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(redis1005, redis1003));
 
-        Map<String, Object> dbRowAlice = new LinkedHashMap<>();
-        dbRowAlice.put("id", "m_5");
-        dbRowAlice.put("room_id", "r_1");
-        dbRowAlice.put("seq", BigInteger.valueOf(5));
-        dbRowAlice.put("sender_id", "u_alice");
-        dbRowAlice.put("sender_type", "HUMAN");
-        dbRowAlice.put("kind", "TEXT");
-        dbRowAlice.put("body_json", "{\"text\":\"archived self\"}");
-        dbRowAlice.put("mentions_json", "[]");
-        dbRowAlice.put("in_reply_to", null);
-        dbRowAlice.put("source_run_id", null);
-        dbRowAlice.put("client_message_id", "cid_alice_5");
-        dbRowAlice.put("committed_at", LocalDateTime.of(2026, 12, 24, 11, 0, 0));
+        Map<String, Object> dbRowHole1004 = new LinkedHashMap<>();
+        dbRowHole1004.put("id", "m_1004");
+        dbRowHole1004.put("room_id", "r_1");
+        dbRowHole1004.put("seq", BigInteger.valueOf(1004));
+        dbRowHole1004.put("sender_id", "u_alice");
+        dbRowHole1004.put("sender_type", "HUMAN");
+        dbRowHole1004.put("kind", "TEXT");
+        dbRowHole1004.put("body_json", "{\"text\":\"archived hole 1004\"}");
+        dbRowHole1004.put("mentions_json", "[]");
+        dbRowHole1004.put("in_reply_to", null);
+        dbRowHole1004.put("source_run_id", null);
+        dbRowHole1004.put("client_message_id", "cid_alice_1004");
+        dbRowHole1004.put("committed_at", LocalDateTime.of(2026, 12, 24, 11, 59, 0));
 
         Map<String, Object> dbRowBob = new LinkedHashMap<>();
         dbRowBob.put("id", "m_4");
@@ -189,25 +268,36 @@ class MessageArchiveAndTieredReadTest {
         dbRowBob.put("committed_at", LocalDateTime.of(2026, 12, 24, 10, 0, 0));
 
         when(db.queryForList(contains("FROM chat_message"), any(Object[].class)))
-                .thenReturn(List.of(dbRowAlice, dbRowBob));
+                .thenReturn(List.of(dbRowHole1004, dbRowBob));
 
-        var response = direct.messages("r_1", null, 2, req);
+        var response = direct.messages("r_1", null, 3, req);
         assertThat(response.get("historyStartSeq")).isNull();
         assertThat(response.get("hasMore")).isEqualTo(true);
         var messages = (List<ObjectNode>) response.get("messages");
-        assertThat(messages).hasSize(2);
-        // Ascending seq order: m_5 (archived self, keeps clientMessageId) then m_1005 (redis self).
-        assertThat(messages.get(0).path("messageId").asText()).isEqualTo("m_5");
-        assertThat(messages.get(0).path("clientMessageId").asText()).isEqualTo("cid_alice_5");
-        assertThat(messages.get(1).path("messageId").asText()).isEqualTo("m_1005");
+        assertThat(messages).hasSize(3);
+        // Middle hole m_1004 recovered from MySQL and merged in ascending seq order: 1003, 1004, 1005.
+        assertThat(messages.get(0).path("messageId").asText()).isEqualTo("m_1003");
+        assertThat(messages.get(1).path("messageId").asText()).isEqualTo("m_1004");
+        assertThat(messages.get(1).path("clientMessageId").asText()).isEqualTo("cid_alice_1004");
+        assertThat(messages.get(2).path("messageId").asText()).isEqualTo("m_1005");
 
-        // Now ask with limit=3: m_4 (from Bob) MUST strip Bob's clientMessageId!
-        var pageWithBob = direct.messages("r_1", null, 3, req);
+        // Verify fallback SQL uses upper+1 (1006), limit+1 (4), and NOT EXISTS user_block (no NOT IN).
+        var sqlCaptor = ArgumentCaptor.forClass(String.class);
+        var argsCaptor = ArgumentCaptor.forClass(Object[].class);
+        verify(db).queryForList(sqlCaptor.capture(), argsCaptor.capture());
+        assertThat(sqlCaptor.getValue())
+                .contains("NOT EXISTS (SELECT 1 FROM user_block")
+                .doesNotContain("NOT IN");
+        assertThat(argsCaptor.getValue()).containsExactly(
+                "r_1", BigInteger.valueOf(1006), BigInteger.ZERO, "u_alice", "u_alice", 4);
+
+        // Now ask with limit=4: m_4 (from Bob) MUST strip Bob's clientMessageId!
+        var pageWithBob = direct.messages("r_1", null, 4, req);
         assertThat(pageWithBob.get("historyStartSeq")).isNull();
-        var allThree = (List<ObjectNode>) pageWithBob.get("messages");
-        assertThat(allThree).hasSize(3);
-        assertThat(allThree.get(0).path("messageId").asText()).isEqualTo("m_4");
-        assertThat(allThree.get(0).has("clientMessageId")).isFalse();
+        var allFour = (List<ObjectNode>) pageWithBob.get("messages");
+        assertThat(allFour).hasSize(4);
+        assertThat(allFour.get(0).path("messageId").asText()).isEqualTo("m_4");
+        assertThat(allFour.get(0).has("clientMessageId")).isFalse();
 
         // Redis unavailable still returns 503 MESSAGE_CACHE_UNAVAILABLE (never fabricates empty page).
         when(window.read(any(MessageWindow.Range.class)))
