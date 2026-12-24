@@ -13,6 +13,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.web.context.WebServerGracefulShutdownLifecycle;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -110,6 +111,13 @@ class OutboxRelayJob implements SmartLifecycle {
         }
         consumer.shutdown();
         producer.shutdown();
+    }
+
+    @Override
+    public int getPhase() {
+        // Shutdown order: WebSocketListener (2147483647) > WebServerGracefulShutdownLifecycle (2147482623)
+        // > OutboxRelayJob (2147482622) > WebServerStartStopLifecycle (2147481599) > LettuceConnectionFactory (0).
+        return WebServerGracefulShutdownLifecycle.SMART_LIFECYCLE_PHASE - 1;
     }
 
     @Override

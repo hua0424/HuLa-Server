@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.availability.ApplicationAvailabilityBean;
 import org.springframework.boot.availability.AvailabilityChangeEvent;
 import org.springframework.boot.availability.ReadinessState;
+import org.springframework.boot.web.context.WebServerGracefulShutdownLifecycle;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -46,7 +47,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class WebSocketGracefulDrainTest {
-    private static final int SPRING_BOOT_34_TOMCAT_GRACEFUL_PHASE = 2_147_482_623;
+    private static final int SPRING_BOOT_34_TOMCAT_GRACEFUL_PHASE = WebServerGracefulShutdownLifecycle.SMART_LIFECYCLE_PHASE;
 
     @SuppressWarnings("unchecked")
     @Test
@@ -91,8 +92,10 @@ class WebSocketGracefulDrainTest {
         };
 
         var listener = new WebSocketListener(0, routes, json, heartbeat, publisher, 250L, 2_000L, 20L);
+        var relay = new OutboxRelayJob(mock(JdbcTemplate.class), routes, outbox, "namesrv:9876", "events", "group", "pod-early");
         var health = new HealthController(availability, dataSource, listener);
         assertThat(listener.getPhase()).isGreaterThan(SPRING_BOOT_34_TOMCAT_GRACEFUL_PHASE);
+        assertThat(relay.getPhase()).isLessThan(SPRING_BOOT_34_TOMCAT_GRACEFUL_PHASE).isGreaterThan(0);
 
         var chatChannel = new EmbeddedChannel();
         var hostChannel = new EmbeddedChannel();
