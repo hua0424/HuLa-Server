@@ -220,10 +220,15 @@ class OutboxRelayJob implements SmartLifecycle {
     }
 
     boolean publish(String room, Map<String, Object> message, boolean hasTasks) {
+        return publish(room, message, null, hasTasks);
+    }
+
+    boolean publish(String room, Map<String, Object> message, String sourceRunId, boolean hasTasks) {
         String eventId = id("ev_");
         String messageId = (String) message.get("messageId");
         try {
-            var snapshot = fields("eventId", eventId, "roomId", room, "message", message, "hasTasks", hasTasks,
+            var snapshot = fields("eventId", eventId, "roomId", room, "sourceRunId", sourceRunId,
+                    "message", message, "hasTasks", hasTasks,
                     "requestId", org.slf4j.MDC.get("requestId"), "deliverUntil",
                     java.time.Instant.parse((String) message.get("committedAt")).toEpochMilli() + 1_800_000);
             var result = producer.send(new Message(topic, "chat.message.committed", eventId,

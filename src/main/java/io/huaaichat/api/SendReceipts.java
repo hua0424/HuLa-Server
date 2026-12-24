@@ -70,17 +70,19 @@ class SendReceipts {
             }
             if (owner != null && owner.equals(item.path("ownerToken").asText())) {
                 var claim = new Claim(key, owner, digest, null);
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override public void afterCompletion(int status) {
-                        if (status != STATUS_ROLLED_BACK) return;
-                        try {
-                            release(claim);
-                        } catch (Problem unavailable) {
-                            org.slf4j.LoggerFactory.getLogger(SendReceipts.class)
-                                    .warn("chat.claim_release deferred to TTL");
+                if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override public void afterCompletion(int status) {
+                            if (status != STATUS_ROLLED_BACK) return;
+                            try {
+                                release(claim);
+                            } catch (Problem unavailable) {
+                                org.slf4j.LoggerFactory.getLogger(SendReceipts.class)
+                                        .warn("chat.claim_release deferred to TTL");
+                            }
                         }
-                    }
-                });
+                    });
+                }
                 return claim;
             }
             try {
@@ -113,6 +115,15 @@ class SendReceipts {
                 }
             }
         });
+    }
+
+    void deleteKey(Claim claim) {
+        try {
+            redis.delete(claim.key);
+        } catch (RuntimeException unavailable) {
+            org.slf4j.LoggerFactory.getLogger(SendReceipts.class)
+                    .warn("chat.claim_delete deferred to TTL error={}", unavailable.getClass().getSimpleName());
+        }
     }
 
     void release(Claim claim) {

@@ -29,21 +29,29 @@ class GroupRoomsController {
     private final GroupChanges changes;
     private final AvatarController avatars;
     private final RoomMembersCache roomMembers;
+    private final RoomSequence roomSequence;
 
     GroupRoomsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
                          AvatarController avatars, BotPolicy policy) {
-        this(db, sessions, changes, avatars, policy, null);
+        this(db, sessions, changes, avatars, policy, null, null);
+    }
+
+    GroupRoomsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
+                         AvatarController avatars, BotPolicy policy, RoomMembersCache roomMembers) {
+        this(db, sessions, changes, avatars, policy, roomMembers, null);
     }
 
     @Autowired
     GroupRoomsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
-                         AvatarController avatars, BotPolicy policy, RoomMembersCache roomMembers) {
+                         AvatarController avatars, BotPolicy policy,
+                         RoomMembersCache roomMembers, RoomSequence roomSequence) {
         this.policy = policy;
         this.db = db;
         this.sessions = sessions;
         this.changes = changes;
         this.avatars = avatars;
         this.roomMembers = roomMembers;
+        this.roomSequence = roomSequence;
     }
 
     @PostMapping("/rooms/groups")
@@ -139,7 +147,8 @@ class GroupRoomsController {
             return ResponseEntity.ok(fields("roomId", room, "targetUserId", target, "status", "ALREADY_MEMBER"));
         }
         if (bot) {
-            String epoch = join(room, target, "BOT", group.get("last_seq").toString());
+            String joinAfter = effectiveLastSeq(room, group.get("last_seq").toString());
+            String epoch = join(room, target, "BOT", joinAfter);
             return ResponseEntity.ok(fields("roomId", room, "targetUserId", target, "status", "JOINED",
                     "memberEpoch", epoch, "membershipVersion", changed(room, "MEMBER_JOINED", null)));
         }
@@ -187,7 +196,8 @@ class GroupRoomsController {
             throw problem(409, "INVITE_EXPIRED");
         }
         if ("ACCEPTED".equals(status) && !active(room, actor)) {
-            join(room, actor, "MEMBER", group.get("last_seq").toString());
+            String joinAfter = effectiveLastSeq(room, group.get("last_seq").toString());
+            join(room, actor, "MEMBER", joinAfter);
             changed(room, "MEMBER_JOINED", null);
         }
         changes.finishInvite(invite, actor, status);
@@ -242,6 +252,11 @@ class GroupRoomsController {
 
     private boolean active(String room, String actor) {
         return !db.queryForList("SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1", room, actor).isEmpty();
+    }
+
+    private String effectiveLastSeq(String room, String dbLastSeq) {
+        if (roomSequence == null) return dbLastSeq;
+        return roomSequence.effectiveLastSeq(room, sequence(dbLastSeq)).toString();
     }
 
     private String join(String room, String actor, String role, String seq) {

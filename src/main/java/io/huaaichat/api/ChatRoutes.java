@@ -77,6 +77,7 @@ public class ChatRoutes {
     private final String secret;
     private final String coreEndpoint;
     private final Duration deliverTimeout;
+    private final boolean progressEnabled;
     private final Map<String, Connection> local = new ConcurrentHashMap<>();
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
     private volatile boolean draining;
@@ -101,7 +102,8 @@ public class ChatRoutes {
                @Value("${aichat.instance.id}") String pod,
                @Value("${aichat.internal.secret:}") String secret,
                @Value("${aichat.core.endpoint:}") String coreEndpoint,
-               @Value("${aichat.internal.deliver-timeout-ms:2500}") long deliverTimeoutMs) {
+               @Value("${aichat.internal.deliver-timeout-ms:2500}") long deliverTimeoutMs,
+               @Value("${aichat.bot.progress.enabled:true}") boolean progressEnabled) {
         this.redis = redis;
         this.json = json;
         this.role = role;
@@ -109,6 +111,7 @@ public class ChatRoutes {
         this.secret = secret;
         this.coreEndpoint = trimTrailingSlash(coreEndpoint);
         this.deliverTimeout = Duration.ofMillis(Math.max(100L, deliverTimeoutMs));
+        this.progressEnabled = progressEnabled;
         if (role.isCore()) {
             this.sessions = sessions.getIfAvailable();
             this.hostsProvider = hosts;
@@ -126,6 +129,11 @@ public class ChatRoutes {
 
     ChatRoutes(StringRedisTemplate redis, ObjectMapper json, AichatRole role, HumanSession sessions,
                String pod, String secret, String coreEndpoint, long deliverTimeoutMs) {
+        this(redis, json, role, sessions, pod, secret, coreEndpoint, deliverTimeoutMs, true);
+    }
+
+    ChatRoutes(StringRedisTemplate redis, ObjectMapper json, AichatRole role, HumanSession sessions,
+               String pod, String secret, String coreEndpoint, long deliverTimeoutMs, boolean progressEnabled) {
         this.redis = redis;
         this.json = json;
         this.role = role;
@@ -134,6 +142,7 @@ public class ChatRoutes {
         this.secret = secret;
         this.coreEndpoint = trimTrailingSlash(coreEndpoint);
         this.deliverTimeout = Duration.ofMillis(Math.max(100L, deliverTimeoutMs));
+        this.progressEnabled = progressEnabled;
     }
 
     void configureHosts(Hosts hosts, JdbcTemplate db, PlatformTransactionManager manager) {
@@ -725,6 +734,20 @@ public class ChatRoutes {
                 } else {
                     postCore("host/run-heartbeat", fields("hostId", conn.actor(),
                             "sessionId", conn.session(), "connectionEpoch", conn.epoch(), "payload", payload));
+                }
+            }
+            case "run.progress" -> {
+                if (!progressEnabled) return true;
+                if (role.isCore() && tasks() != null) {
+                    tasks().progress(conn, payload);
+                } else {
+                    try {
+                        postCore("host/run-progress", fields("hostId", conn.actor(),
+                                "sessionId", conn.session(), "connectionEpoch", conn.epoch(), "payload", payload));
+                    } catch (RuntimeException failure) {
+                        LOG.debug("Ignoring failed run.progress forward hostId={} error={}",
+                                conn.actor(), failure.getClass().getSimpleName());
+                    }
                 }
             }
             case "run.snapshot", "history.response", "host.models.result", "host.catalog.report" -> {
