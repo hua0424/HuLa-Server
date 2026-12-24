@@ -64,20 +64,22 @@ class BotTasks {
                       AND room_id=? AND trigger_member_epoch=? AND target_bot_id=?
                       AND state IN ('PENDING_HANDOVER','QUEUED','RUNNING','UNKNOWN_AFTER_RESTART') LIMIT 1
                     """, sender, room, senderEpoch, actor).isEmpty()) throw problem(503, "SEND_IN_PROGRESS");
-            String host = str(instance, "host_id");
-            var parent = hosts.route(host, false);
-            String epoch = str(parent, "active_connection_epoch");
-            String delivery = id("del_");
-            String state = "OFFLINE";
-            try {
-                var route = Hosts.enabled(parent) ? routes.hostRoute(host) : null;
-                if (route != null) state = Objects.equals(epoch, route.path("connectionEpoch").textValue())
-                        ? "PENDING_HANDOVER" : "ROUTE_UNCERTAIN";
-            } catch (DataAccessException unavailable) {
-                state = "ROUTE_UNCERTAIN";
-            }
             boolean missing = instance.get("framework_id") == null;
-            if (missing) state = "FAILED";
+            String host = str(instance, "host_id");
+            String epoch = null;
+            String delivery = id("del_");
+            String state = missing ? "FAILED" : "OFFLINE";
+            if (!missing) {
+                var parent = hosts.route(host, false);
+                epoch = str(parent, "active_connection_epoch");
+                try {
+                    var route = Hosts.enabled(parent) ? routes.hostRoute(host) : null;
+                    if (route != null) state = epoch != null && epoch.equals(route.path("connectionEpoch").textValue())
+                            ? "PENDING_HANDOVER" : "ROUTE_UNCERTAIN";
+                } catch (DataAccessException unavailable) {
+                    state = "ROUTE_UNCERTAIN";
+                }
+            }
             Object targetEpoch = db.queryForObject("SELECT member_epoch FROM room_member WHERE room_id=? AND user_id=?",
                     BigInteger.class, room, actor);
             db.update("""
@@ -109,8 +111,9 @@ class BotTasks {
             var instance = bot(actor, false);
             String expected = str(task, "expected_connection_epoch");
             String host = str(task, "host_id");
-            if (!Hosts.enabled(instance) || !host.equals(instance.get("host_id"))
-                    || !expected.equals(hosts.route(host, false).get("active_connection_epoch"))
+            var parent = hosts.route(host, false);
+            if (!Hosts.enabled(instance) || !Hosts.enabled(parent) || !host.equals(instance.get("host_id"))
+                    || expected == null || !expected.equals(parent.get("active_connection_epoch"))
                     || !canExecute(task)) continue;
             var view = message.deepCopy();
             if (view instanceof com.fasterxml.jackson.databind.node.ObjectNode node) node.remove(List.of("clientMessageId", "senderType", "inReplyTo"));
@@ -338,7 +341,8 @@ class BotTasks {
             return outcome(task);
         }
         String failure = "FAILED".equals(state) ? text(input, "failureCode", 64, true) : null;
-        String summary = "FAILED".equals(state) ? text(input, "failureSummary", 256, false) : null;
+        String summary = "FAILED".equals(state) && input.hasNonNull("failureSummary")
+                ? text(input, "failureSummary", 256, true) : null;
         String body = "";
         if ("COMPLETED".equals(state)) {
             JsonNode result = input.path("result");

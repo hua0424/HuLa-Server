@@ -44,8 +44,8 @@ class Bots {
         db.update("""
                 INSERT INTO bot(bot_id,host_id,owner_id,display_name,avatar_url,persona,framework_id,model_id,
                   reasoning_effort,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                """, botId, host, owner, name, avatar, persona, option(input, "frameworkId", 64),
-                option(input, "modelId", 128), option(input, "reasoningEffort", 32));
+                """, botId, host, owner, name, avatar, persona, framework(input),
+                nonBlankOption(input, "modelId", 128), nonBlankOption(input, "reasoningEffort", 32));
         return fields("bot", project(row(botId, false)));
     }
 
@@ -53,12 +53,23 @@ class Bots {
         return input.hasNonNull(key) ? text(input, key, size, true) : null;
     }
 
+    private static String framework(JsonNode input) {
+        return input.hasNonNull("frameworkId") ? identifier(input, "frameworkId") : null;
+    }
+
+    private static String nonBlankOption(JsonNode input, String key, int size) {
+        String value = option(input, key, size);
+        if (value != null && value.isBlank()) throw problem(400, "INVALID_ARGUMENT");
+        return value;
+    }
+
     @GetMapping("/api/v2/bots")
     Map<String, Object> list(@RequestParam(required = false) String hostId, HttpServletRequest request) {
         String owner = humans.require(request).userId();
+        String filter = hostId == null || hostId.isEmpty() ? null : identifier(hostId);
         return fields("items", db.queryForList("""
                 SELECT * FROM bot WHERE owner_id=? AND deleted_at IS NULL AND (? IS NULL OR host_id=?) ORDER BY bot_id
-                """, owner, hostId, hostId).stream().map(Bots::project).toList());
+                """, owner, filter, filter).stream().map(Bots::project).toList());
     }
 
     @PatchMapping("/api/v2/bots/{botId}")
@@ -68,11 +79,11 @@ class Bots {
         String name = input.has("displayName") ? Hosts.name(input, true) : (String) row.get("display_name");
         String avatar = input.has("avatarUrl") ? avatars.avatarUrl(input) : (String) row.get("avatar_url");
         String persona = input.has("persona") ? option(input, "persona", 16000) : (String) row.get("persona");
-        String framework = input.has("frameworkId") ? option(input, "frameworkId", 64) : (String) row.get("framework_id");
+        String framework = input.has("frameworkId") ? framework(input) : (String) row.get("framework_id");
         boolean reset = !Objects.equals(framework, row.get("framework_id"));
-        String model = reset || input.has("modelId") ? option(input, "modelId", 128) : (String) row.get("model_id");
+        String model = reset || input.has("modelId") ? nonBlankOption(input, "modelId", 128) : (String) row.get("model_id");
         String effort = reset && !input.has("modelId") ? null
-                : reset || input.has("reasoningEffort") ? option(input, "reasoningEffort", 32) : (String) row.get("reasoning_effort");
+                : reset || input.has("reasoningEffort") ? nonBlankOption(input, "reasoningEffort", 32) : (String) row.get("reasoning_effort");
         boolean enabled = Hosts.enabled(input, Hosts.enabled(row));
         if (reset || enabled != Hosts.enabled(row) || !Objects.equals(model, row.get("model_id"))
                 || !Objects.equals(effort, row.get("reasoning_effort")) || !Objects.equals(name, row.get("display_name"))

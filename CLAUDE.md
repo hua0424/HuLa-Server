@@ -11,7 +11,7 @@
 - `pom.xml` — 单模块 Maven 工程（`groupId=io.huaaichat`，`artifactId=aichat-server-v2`，`finalName=aichat-server-v2`，输出制品 `target/aichat-server-v2.jar`）。
 - `Dockerfile` — 两阶段构建（Maven + Temurin 21 JRE），保留 `ARG VCS_REF` / `org.opencontainers.image.revision` 标签、运行用户 `10001:10001`、端口 `8080`（HTTP）与 `8081`（Netty WS）。
 - `src/main/java/io/huaaichat/` — 入口类 `AichatApplication` 以及 `api/`、`attachment/`、`ws/` 模块。
-- `src/main/resources/` — `application.properties`、Flyway 迁移脚本 `db/migration/V1..V3*.sql`（已上线迁移严禁改动原名原文）、Redis Lua 脚本 `redis/*.lua`。
+- `src/main/resources/` — `application.properties`、Flyway 迁移脚本 `db/migration/V1__init_aichat_v2.sql`、Redis Lua 脚本 `redis/*.lua`。
 - `src/test/java/io/huaaichat/` — 单元测试与可选隔离数据库/MinIO 集成测试。
 - `docker-compose.dev.yml`、`nginx/`、`env/`、`scripts/` — 本地隔离双副本开发/验收编排、边缘 Nginx 模板、示例环境变量与验证脚本。
 

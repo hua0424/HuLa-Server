@@ -169,8 +169,12 @@ class Hosts {
 
     boolean online(Map<String, Object> row) {
         if (!enabled(row) || row.get("active_connection_epoch") == null) return false;
-        var route = routes.hostRoute((String) row.get("host_id"));
-        return route != null && row.get("active_connection_epoch").equals(route.path("connectionEpoch").textValue());
+        try {
+            var route = routes.hostRoute((String) row.get("host_id"));
+            return route != null && row.get("active_connection_epoch").equals(route.path("connectionEpoch").textValue());
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            return false;
+        }
     }
 
     private Map<String, Object> project(Map<String, Object> row) {
@@ -221,7 +225,7 @@ class Hosts {
     @Transactional
     void cache(String host, String epoch, Object version, String framework, Map<String, Object> item) {
         var current = row(host, true);
-        if (!epoch.equals(current.get("active_connection_epoch"))) throw problem(503, "HOST_OFFLINE");
+        if (!enabled(current) || !epoch.equals(current.get("active_connection_epoch"))) throw problem(503, "HOST_OFFLINE");
         if (!version.equals(current.get("catalog_version"))) return;
         var cache = (com.fasterxml.jackson.databind.node.ObjectNode) outbox.parse(Objects.toString(current.get("models_cache_json"), "{}"));
         cache.set(framework, outbox.parse(outbox.encode(item)));

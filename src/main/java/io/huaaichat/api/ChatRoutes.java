@@ -512,7 +512,8 @@ public class ChatRoutes {
             var route = hostRoute(actor);
             if (route == null) throw problem(503, "HOST_OFFLINE");
             String epoch = route.path("connectionEpoch").asText();
-            if (!epoch.equals(hosts.route(actor, false).get("active_connection_epoch"))) throw problem(503, "HOST_OFFLINE");
+            var host = hosts.route(actor, false);
+            if (!Hosts.enabled(host) || !epoch.equals(host.get("active_connection_epoch"))) throw problem(503, "HOST_OFFLINE");
             String target = route.path("podUid").asText();
             String requestId = id("rpc_");
             JsonNode input = json.valueToTree(fields("requestId", requestId, "hostId", actor, "connectionEpoch", epoch,

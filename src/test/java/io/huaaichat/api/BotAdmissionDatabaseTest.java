@@ -494,6 +494,12 @@ class BotAdmissionDatabaseTest {
                         connection.epoch(), json.valueToTree(fields("frameworkId", "unknown", "models", List.of()))));
                 assertEquals(false, catalog.models(id, "unknown", false, admin).get("cached"));
                 assertEquals(true, catalog.models(id, "unknown", false, admin).get("cached"));
+                assertEquals(400, assertThrows(Problem.class, () -> catalog.models(id, "../bad", false, admin)).status);
+                when(routes.hostRpc(eq(id), eq("host.models.request"), any())).thenReturn(new ChatRoutes.HostResponse(
+                        connection.epoch(), json.valueToTree(fields("error", fields("code", "", "message", "broken")))));
+                var modelError = assertThrows(Problem.class, () -> catalog.models(id, "unknown", true, admin));
+                assertEquals(503, modelError.status);
+                assertEquals("FRAMEWORK_UNAVAILABLE", modelError.getMessage());
                 when(routes.hostRpc(eq(id), eq("host.scan.request"), any())).thenReturn(new ChatRoutes.HostResponse(connection.epoch(), report));
                 assertEquals("2", catalog.scan(id, admin).get("catalogVersion"));
                 assertNull(hosts.row(id, false).get("models_cache_json"));
@@ -513,14 +519,25 @@ class BotAdmissionDatabaseTest {
         JsonNode input = json.valueToTree(fields("hostId", hostId, "displayName", "assistant"));
         tx.executeWithoutResult(status -> {
             status.setRollbackOnly();
+            for (var bad : List.of(
+                    fields("hostId", hostId, "displayName", "assistant", "frameworkId", ""),
+                    fields("hostId", hostId, "displayName", "assistant", "frameworkId", "../bad"),
+                    fields("hostId", hostId, "displayName", "assistant", "modelId", "   "),
+                    fields("hostId", hostId, "displayName", "assistant", "reasoningEffort", ""))) {
+                var invalid = assertThrows(Problem.class, () -> bots.create(json.valueToTree(bad), admin));
+                assertEquals(400, invalid.status);
+                assertEquals("INVALID_ARGUMENT", invalid.getMessage());
+            }
             var created = json.valueToTree(bots.create(input, admin)).path("bot");
             assertTrue(created.path("frameworkId").isNull());
             String id = created.path("botId").asText();
+            assertEquals(bots.list(null, admin), bots.list("", admin));
+            assertEquals(400, assertThrows(Problem.class, () -> bots.patch(id, json.valueToTree(fields("frameworkId", "")), admin)).status);
             when(routes.hostRoute(hostId)).thenReturn(null);
             var error = assertThrows(Problem.class, () -> bots.create(input, admin));
             assertEquals(503, error.status);
             assertEquals("HOST_OFFLINE", error.getMessage());
-            bots.patch(id, json.valueToTree(fields("persona", "test")), admin);
+            bots.patch(id, json.valueToTree(fields("persona", "test", "modelId", "anthropic/claude-sonnet-4-5")), admin);
             bots.delete(id, admin);
             assertEquals("DISABLED", db.queryForObject("SELECT status FROM account WHERE id=?", String.class, id));
         });
@@ -566,5 +583,14 @@ class BotAdmissionDatabaseTest {
         assertEquals(run, tx.execute(s -> tasks.receipt(conn, ack(delivery))).get("runId"));
         assertEquals(finish(run, "COMPLETED"), finish(run, "COMPLETED"));
         assertEquals(2, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
+        var secondSent = sendToAi(false, "TEXT");
+        String secondRun = (String) tx.execute(s -> tasks.receipt(conn, ack(secondSent.at("/deliveries/0/deliveryId").asText()))).get("runId");
+        var nullSummary = json.valueToTree(fields("botId", target, "state", "FAILED",
+                "failureCode", "FRAMEWORK_UNAVAILABLE", "failureSummary", null));
+        var failed = tx.execute(s -> tasks.result(secondRun, nullSummary, host));
+        assertEquals("FAILED", failed.get("state"));
+        assertEquals("FRAMEWORK_UNAVAILABLE", failed.get("failureCode"));
+        assertNull(failed.get("failureSummary"));
+        assertEquals(3, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
     }
 }
