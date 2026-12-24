@@ -66,9 +66,10 @@ class AcceptedGroupTaskDatabaseTest {
             new org.springframework.beans.factory.support.StaticListableBeanFactory(Map.of("broker", broker))
                     .getBeanProvider(OutboxRelayJob.class), 1800, 12, 10));
     private final SendReceipts receipts = spy(new SendReceipts(redis, outbox, 86400));
-    private final BotTasks tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy);
-    private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy);
-    private final GroupRoomsController groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy);
+    private final RoomMembersCache roomMembers = new RoomMembersCache(db, redis, json);
+    private final BotTasks tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy, roomMembers);
+    private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers);
+    private final GroupRoomsController groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy, roomMembers);
     private JsonNode message, ack;
     private String delivery;
 
@@ -112,6 +113,7 @@ class AcceptedGroupTaskDatabaseTest {
     }
 
     @AfterEach void removeFixture() {
+        redis.delete(RoomMembersCache.key(room));
         tx.executeWithoutResult(status -> {
             db.update("DELETE FROM outbox_event WHERE sharding_key=?", room);
             db.update("DELETE FROM user_block WHERE blocker_id IN (?,?)", target, sender);
@@ -568,7 +570,7 @@ class AcceptedGroupTaskDatabaseTest {
     class TaskStatusAudience {
         private final String observer = id("u_");
         private final ChatRoutes online = new ChatRoutes(redis, humans, outbox, json, "fixture", "", "");
-        private final BotTasks consumer = new BotTasks(db, online, humans, instances, outbox, redis, window, policy);
+        private final BotTasks consumer = new BotTasks(db, online, humans, instances, outbox, redis, window, policy, roomMembers);
         private final Map<String, List<Map<String, Object>>> batches = new HashMap<>();
 
         private void connect(String actor, String epoch) {

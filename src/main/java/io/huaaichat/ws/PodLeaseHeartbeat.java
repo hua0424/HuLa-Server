@@ -2,6 +2,8 @@ package io.huaaichat.ws;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,6 +18,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 @Component
+@ConditionalOnRole(AichatRole.GATEWAY)
 public class PodLeaseHeartbeat {
     private static final Logger LOG = LoggerFactory.getLogger(PodLeaseHeartbeat.class);
     static final String KEY_PREFIX = "aichat:v2:pod:";

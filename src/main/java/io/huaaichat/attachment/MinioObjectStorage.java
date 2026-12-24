@@ -1,5 +1,7 @@
 package io.huaaichat.attachment;
 
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import io.minio.GetObjectArgs;
 import io.minio.MinioClient;
 import io.minio.ListObjectsArgs;
@@ -17,6 +19,7 @@ import java.util.List;
 import java.security.GeneralSecurityException;
 
 @Component
+@ConditionalOnRole(AichatRole.CORE)
 class MinioObjectStorage implements ObjectStoragePort {
     private final MinioClient client;
     private final String bucket;

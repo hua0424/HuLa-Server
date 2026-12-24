@@ -1,6 +1,8 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import io.huaaichat.attachment.ObjectStoragePort;
 import io.huaaichat.attachment.ObjectStoragePort.Area;
 import jakarta.servlet.http.HttpServletRequest;
@@ -15,6 +17,7 @@ import java.util.Map;
 import static io.huaaichat.api.ChatApi.*;
 
 @RestController
+@ConditionalOnRole(AichatRole.CORE)
 @RequestMapping("/api/v2/assets/avatars")
 class AvatarController {
     private static final long MAX_BYTES = 2 * 1024 * 1024;

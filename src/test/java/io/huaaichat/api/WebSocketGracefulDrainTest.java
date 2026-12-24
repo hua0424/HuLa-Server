@@ -1,17 +1,20 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.AichatRole;
 import io.huaaichat.ws.PodLeaseHeartbeat;
 import io.huaaichat.ws.WebSocketListener;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.availability.ApplicationAvailabilityBean;
 import org.springframework.boot.availability.AvailabilityChangeEvent;
 import org.springframework.boot.availability.ReadinessState;
 import org.springframework.boot.web.context.WebServerGracefulShutdownLifecycle;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
@@ -62,6 +65,7 @@ class WebSocketGracefulDrainTest {
         when(redis.opsForValue()).thenReturn(values);
         when(redis.opsForSet()).thenReturn(mock(SetOperations.class));
         when(redis.delete("aichat:v2:pod:pod-early")).thenReturn(true);
+        when(redis.execute(any(RedisCallback.class))).thenReturn("PONG");
 
         var sessions = mock(HumanSession.class);
         var humanSession = new HumanSession.Session("s_1", "u_1", "WINDOWS", Instant.MAX, Map.of());
@@ -93,7 +97,11 @@ class WebSocketGracefulDrainTest {
 
         var listener = new WebSocketListener(0, routes, json, heartbeat, publisher, 250L, 2_000L, 20L);
         var relay = new OutboxRelayJob(mock(JdbcTemplate.class), routes, outbox, "namesrv:9876", "events", "group", "pod-early");
-        var health = new HealthController(availability, dataSource, listener);
+        var beans = new StaticListableBeanFactory(Map.of("ds", dataSource, "ws", listener, "redis", redis));
+        var health = new HealthController(availability, AichatRole.ALL,
+                beans.getBeanProvider(DataSource.class),
+                beans.getBeanProvider(WebSocketListener.class),
+                beans.getBeanProvider(StringRedisTemplate.class));
         assertThat(listener.getPhase()).isGreaterThan(SPRING_BOOT_34_TOMCAT_GRACEFUL_PHASE);
         assertThat(relay.getPhase()).isLessThan(SPRING_BOOT_34_TOMCAT_GRACEFUL_PHASE).isGreaterThan(0);
 

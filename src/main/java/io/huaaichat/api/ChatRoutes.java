@@ -1,24 +1,28 @@
 package io.huaaichat.api;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.AichatRole;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.util.AttributeKey;
+import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.http.MediaType;
-import org.springframework.web.bind.annotation.*;
-import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -27,60 +31,128 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static io.huaaichat.api.ChatApi.*;
 
-@RestController
+@Component
 public class ChatRoutes {
     private static final Logger LOG = LoggerFactory.getLogger(ChatRoutes.class);
     private static final String PREFIX = "aichat:v2:";
     private static final AttributeKey<Boolean> READY = AttributeKey.valueOf("aichat.v2.chat.ready");
     private static final Duration CONNECTION_TTL = Duration.ofSeconds(90);
+    static final int DELIVER_BATCH_MAX_ITEMS = 1000;
+    static final long DEFAULT_DELIVER_TIMEOUT_MS = 2500L;
+    private static final RedisScript<Long> RENEW_HOST = RedisScript.of("""
+            local route = redis.call('GET', KEYS[1])
+            if not route then return 0 end
+            if cjson.decode(route).connectionEpoch ~= ARGV[1] then return 0 end
+            return redis.call('EXPIRE', KEYS[1], ARGV[2])
+            """, Long.class);
+    private static final RedisScript<Long> PUBLISH_HOST = RedisScript.of("""
+            local prior = redis.call('GET', KEYS[1])
+            if prior then
+                local old = cjson.decode(prior).routeVersion
+                if type(old) == 'string' and (#old > #ARGV[1] or (#old == #ARGV[1] and old > ARGV[1])) then
+                    return 0
+                end
+            end
+            redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+            return 1
+            """, Long.class);
+    private static final RedisScript<Long> DELETE_HOST_IF_EPOCH = RedisScript.of("""
+            local route = redis.call('GET', KEYS[1])
+            if route and cjson.decode(route).connectionEpoch == ARGV[1] then
+                return redis.call('DEL', KEYS[1])
+            end
+            return 0
+            """, Long.class);
+
     private final StringRedisTemplate redis;
-    private final HumanSession sessions;
-    private final Outbox outbox;
     private final ObjectMapper json;
+    private final AichatRole role;
     private final String pod;
     private final String secret;
+    private final String coreEndpoint;
+    private final Duration deliverTimeout;
     private final Map<String, Connection> local = new ConcurrentHashMap<>();
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
     private volatile boolean draining;
-    private Hosts hosts;
 
-    @Autowired
-    @org.springframework.context.annotation.Lazy
-    private BotTasks tasks;
+    private HumanSession sessions;
+    private ObjectProvider<Hosts> hostsProvider;
+    private ObjectProvider<BotTasks> tasksProvider;
+    private Hosts hostsOverride;
+    private BotTasks tasksOverride;
     private JdbcTemplate db;
     private TransactionTemplate transactions;
 
     @Autowired
-    void configureHosts(Hosts hosts, JdbcTemplate db, PlatformTransactionManager manager) {
-        this.hosts = hosts;
-        this.db = db;
-        this.transactions = new TransactionTemplate(manager);
-    }
-
-    @Autowired
-    ChatRoutes(StringRedisTemplate redis, HumanSession sessions, Outbox outbox, ObjectMapper json,
+    ChatRoutes(StringRedisTemplate redis,
+               ObjectMapper json,
+               AichatRole role,
+               ObjectProvider<HumanSession> sessions,
+               ObjectProvider<Hosts> hosts,
+               ObjectProvider<BotTasks> tasks,
+               ObjectProvider<JdbcTemplate> db,
+               ObjectProvider<PlatformTransactionManager> manager,
                @Value("${aichat.instance.id}") String pod,
-               @Value("${aichat.internal.secret:}") String secret) {
+               @Value("${aichat.internal.secret:}") String secret,
+               @Value("${aichat.core.endpoint:}") String coreEndpoint,
+               @Value("${aichat.internal.deliver-timeout-ms:2500}") long deliverTimeoutMs) {
         this.redis = redis;
-        this.sessions = sessions;
-        this.outbox = outbox;
         this.json = json;
+        this.role = role;
         this.pod = pod;
         this.secret = secret;
+        this.coreEndpoint = trimTrailingSlash(coreEndpoint);
+        this.deliverTimeout = Duration.ofMillis(Math.max(100L, deliverTimeoutMs));
+        if (role.isCore()) {
+            this.sessions = sessions.getIfAvailable();
+            this.hostsProvider = hosts;
+            this.tasksProvider = tasks;
+            this.db = db.getIfAvailable();
+            PlatformTransactionManager tx = manager.getIfAvailable();
+            this.transactions = tx == null ? null : new TransactionTemplate(tx);
+        }
     }
 
-    ChatRoutes(StringRedisTemplate redis, HumanSession sessions, Outbox outbox, ObjectMapper json,
+    ChatRoutes(StringRedisTemplate redis, HumanSession sessions, Outbox ignoredOutbox, ObjectMapper json,
                String pod, String ignoredEndpoint, String secret) {
-        this(redis, sessions, outbox, json, pod, secret);
+        this(redis, json, AichatRole.ALL, sessions, pod, secret, "", DEFAULT_DELIVER_TIMEOUT_MS);
     }
 
-    @PostMapping("/api/v2/realtime/tickets")
-    Map<String, Object> ticket(@RequestBody JsonNode input, HttpServletRequest request) {
+    ChatRoutes(StringRedisTemplate redis, ObjectMapper json, AichatRole role, HumanSession sessions,
+               String pod, String secret, String coreEndpoint, long deliverTimeoutMs) {
+        this.redis = redis;
+        this.json = json;
+        this.role = role;
+        this.sessions = sessions;
+        this.pod = pod;
+        this.secret = secret;
+        this.coreEndpoint = trimTrailingSlash(coreEndpoint);
+        this.deliverTimeout = Duration.ofMillis(Math.max(100L, deliverTimeoutMs));
+    }
+
+    void configureHosts(Hosts hosts, JdbcTemplate db, PlatformTransactionManager manager) {
+        this.hostsOverride = hosts;
+        this.db = db;
+        this.transactions = manager == null ? null : new TransactionTemplate(manager);
+    }
+
+    private Hosts hosts() {
+        if (hostsOverride != null) return hostsOverride;
+        return hostsProvider == null ? null : hostsProvider.getIfAvailable();
+    }
+
+    private BotTasks tasks() {
+        if (tasksOverride != null) return tasksOverride;
+        return tasksProvider == null ? null : tasksProvider.getIfAvailable();
+    }
+
+    Map<String, Object> ticket(JsonNode input, HttpServletRequest request) {
         String channel = text(input, "channel", 16, true);
         String actor;
         String sessionId;
@@ -93,7 +165,7 @@ public class ChatRoutes {
                 actorType = "HUMAN";
             }
             case "host" -> {
-                var session = hosts.require(request);
+                var session = hosts().require(request);
                 actor = session.actor();
                 sessionId = session.id();
                 actorType = "HOST";
@@ -104,7 +176,7 @@ public class ChatRoutes {
         String ticket = id("") + id("");
         Instant expires = Instant.now().plusSeconds(30);
         try {
-            redis.opsForValue().set(PREFIX + "wsticket:" + ticket, outbox.encode(fields("actorId", actor,
+            redis.opsForValue().set(PREFIX + "wsticket:" + ticket, encode(fields("actorId", actor,
                     "actorType", actorType, "sessionId", sessionId, "channel", channel)), Duration.ofSeconds(30));
         } catch (org.springframework.dao.DataAccessException unavailable) {
             throw problem(503, "ROUTE_UNCERTAIN");
@@ -122,24 +194,26 @@ public class ChatRoutes {
         if (draining || ticket == null || ticket.length() > 128) return null;
         String item = redis.opsForValue().getAndDelete(PREFIX + "wsticket:" + ticket);
         if (item == null) return null;
-        JsonNode data = outbox.parse(item);
+        JsonNode data = parse(item);
         if (!targetChannel.equals(data.path("channel").asText())) return null;
         if ("host".equals(targetChannel)) return authenticateHost(data, channel);
         if (!"HUMAN".equals(data.path("actorType").asText())) return null;
-        var session = sessions.byId(data.path("sessionId").asText());
-        if (session == null || !session.userId().equals(data.path("actorId").asText())) return null;
-        if (session.clientType().equals("H5")) {
-            try {
-                sessions.checkOrigin(origin);
-            } catch (ChatApi.Problem failure) {
-                return null;
-            }
-        }
-        var conn = new Connection(session.userId(), session.id(), session.clientType(), id("ce_"), channel);
+        String actorId = data.path("actorId").asText();
+        String sessionId = data.path("sessionId").asText();
+        JsonNode verified = role.isCore() && sessions != null
+                ? json.valueToTree(authorizeChatLocal(actorId, sessionId, origin))
+                : postCore("ws/chat-auth", fields("actorId", actorId, "sessionId", sessionId, "origin", origin));
+        if (!verified.path("valid").asBoolean()) return null;
+        var conn = new Connection(
+                verified.path("userId").asText(),
+                verified.path("sessionId").asText(),
+                verified.path("clientType").asText(),
+                id("ce_"),
+                channel);
         local.put(conn.epoch(), conn);
         try {
             renew(conn);
-            if (draining || sessions.byId(conn.session()) == null || !channel.isActive()) {
+            if (draining || !channel.isActive()) {
                 remove(conn);
                 return null;
             }
@@ -150,38 +224,56 @@ public class ChatRoutes {
         return conn;
     }
 
+    Map<String, Object> authorizeChatLocal(String actorId, String sessionId, String origin) {
+        var session = sessions.byId(sessionId);
+        if (session == null || !session.userId().equals(actorId)) {
+            return fields("valid", false);
+        }
+        if ("H5".equals(session.clientType())) {
+            try {
+                sessions.checkOrigin(origin);
+            } catch (ChatApi.Problem failure) {
+                return fields("valid", false);
+            }
+        }
+        return fields("valid", true, "userId", session.userId(),
+                "sessionId", session.id(), "clientType", session.clientType());
+    }
+
     private Connection authenticateHost(JsonNode ticket, Channel channel) {
         String actor = ticket.path("actorId").asText();
         String sessionId = ticket.path("sessionId").asText();
         if (!"HOST".equals(ticket.path("actorType").asText())) return null;
+        if (draining || !channel.isActive()) return null;
         var conn = new Connection(actor, sessionId, "HOST", id("ce_"), channel);
-        JsonNode replaced;
+        JsonNode auth;
+        if (role.isCore() && hosts() != null && transactions != null) {
+            auth = json.valueToTree(authorizeHostLocal(actor, sessionId, conn.epoch()));
+        } else {
+            auth = postCore("ws/host-auth",
+                    fields("hostId", actor, "sessionId", sessionId, "connectionEpoch", conn.epoch()));
+        }
+        if (!auth.path("valid").asBoolean()) return null;
+        String routeVersion = auth.path("routeVersion").asText();
+        JsonNode replaced = auth.path("prior");
+        local.put(conn.epoch(), conn);
         try {
-            replaced = transactions.execute(status -> {
-                hosts.route(actor, true);
-                var session = hosts.byId(sessionId);
-                if (session == null || !actor.equals(session.actor()) || draining || !channel.isActive()) return null;
-                JsonNode prior = hostRoute(actor);
-                db.update("""
-                        UPDATE bot_host SET active_connection_epoch=?,last_seen_at=UTC_TIMESTAMP(3),route_version=route_version+1
-                        WHERE host_id=?
-                        """, conn.epoch(), actor);
-                local.put(conn.epoch(), conn);
-                renew(conn);
-                publishHost(conn, hosts.route(actor, false).get("route_version").toString());
-                return prior == null ? json.nullNode() : prior;
-            });
+            renew(conn);
+            publishHost(conn, routeVersion);
+            if (draining || !channel.isActive()) {
+                remove(conn);
+                return null;
+            }
         } catch (RuntimeException failure) {
             remove(conn);
             throw failure;
         }
-        if (replaced == null) return null;
-        if (!replaced.isNull()) {
+        if (!replaced.isMissingNode() && !replaced.isNull()) {
             var kick = json.<JsonNode>valueToTree(fields("actorId", actor,
                     "connectionEpoch", replaced.path("connectionEpoch").asText(), "reason", "CONNECTION_REPLACED"));
             String target = replaced.path("podUid").asText();
             try {
-                if (pod.equals(target)) kickLocal(kick, pod);
+                if (role.isGateway() && pod.equals(target)) kickLocal(kick, pod);
                 else post(target, "kick", kick);
             } catch (RuntimeException failure) {
                 LOG.warn("Host replacement kick failed for actorId={} targetPodUid={}", actor, target);
@@ -190,31 +282,38 @@ public class ChatRoutes {
         return conn;
     }
 
+    Map<String, Object> authorizeHostLocal(String hostId, String sessionId, String connectionEpoch) {
+        return transactions.execute(status -> {
+            Hosts hostService = hosts();
+            hostService.route(hostId, true);
+            var session = hostService.byId(sessionId);
+            if (session == null || !hostId.equals(session.actor())) {
+                return fields("valid", false);
+            }
+            JsonNode prior = hostRoute(hostId);
+            db.update("""
+                    UPDATE bot_host SET active_connection_epoch=?,last_seen_at=UTC_TIMESTAMP(3),route_version=route_version+1
+                    WHERE host_id=?
+                    """, connectionEpoch, hostId);
+            String routeVersion = hostService.route(hostId, false).get("route_version").toString();
+            return fields("valid", true, "routeVersion", routeVersion, "prior", prior);
+        });
+    }
+
     JsonNode hostRoute(String actor) {
         String raw = redis.opsForValue().get(PREFIX + "hconn:" + actor);
-        return raw == null ? null : outbox.parse(raw);
+        return raw == null ? null : parse(raw);
     }
 
     private void publishHost(Connection conn, String version) {
-        redis.execute(org.springframework.data.redis.core.script.RedisScript.of("""
-                local prior = redis.call('GET', KEYS[1])
-                if prior then
-                    local old = cjson.decode(prior).routeVersion
-                    if type(old) == 'string' and (#old > #ARGV[1] or (#old == #ARGV[1] and old > ARGV[1])) then
-                        return 0
-                    end
-                end
-                redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-                return 1
-                """, Long.class), List.of(PREFIX + "hconn:" + conn.actor()), version,
-                outbox.encode(fields("routeVersion", version, "connectionEpoch", conn.epoch(), "podUid", pod)),
+        redis.execute(PUBLISH_HOST, List.of(PREFIX + "hconn:" + conn.actor()), version,
+                encode(fields("routeVersion", version, "connectionEpoch", conn.epoch(), "podUid", pod)),
                 Long.toString(CONNECTION_TTL.toSeconds()));
     }
 
     boolean currentHost(Connection conn) {
-        var row = hosts.route(conn.actor(), false);
-        return Hosts.enabled(row) && conn.epoch().equals(row.get("active_connection_epoch"))
-                && hosts.byId(conn.session()) != null;
+        JsonNode route = hostRoute(conn.actor());
+        return route != null && conn.epoch().equals(route.path("connectionEpoch").textValue());
     }
 
     private static boolean isHost(Connection conn) {
@@ -224,27 +323,22 @@ public class ChatRoutes {
     public void renew(Connection conn) {
         if (local.get(conn.epoch()) != conn) return;
         redis.opsForValue().set(connectionKey(conn.actor(), conn.epoch()),
-                outbox.encode(fields("sessionId", conn.session(), "podUid", pod, "clientType", conn.clientType())), CONNECTION_TTL);
+                encode(fields("sessionId", conn.session(), "podUid", pod, "clientType", conn.clientType())), CONNECTION_TTL);
         redis.opsForSet().add(PREFIX + "uconns:" + conn.actor(), conn.epoch());
     }
 
     public boolean heartbeat(Connection conn) {
+        if (local.get(conn.epoch()) != conn) return false;
         if (isHost(conn)) {
-            boolean current = Boolean.TRUE.equals(transactions.execute(status -> {
-                var row = hosts.route(conn.actor(), true);
-                if (!Hosts.enabled(row) || !conn.epoch().equals(row.get("active_connection_epoch"))
-                        || hosts.byId(conn.session()) == null) return false;
-                db.update("UPDATE bot_host SET last_seen_at=UTC_TIMESTAMP(3) WHERE host_id=?", conn.actor());
-                renew(conn);
-                publishHost(conn, row.get("route_version").toString());
-                return true;
-            }));
-            if (!current) reconnect(conn, "SESSION_REVOKED");
-            return current;
-        }
-        if (sessions.byId(conn.session()) == null) {
-            reconnect(conn, "SESSION_REVOKED");
-            return false;
+            Long renewed = redis.execute(RENEW_HOST, List.of(PREFIX + "hconn:" + conn.actor()),
+                    conn.epoch(), Long.toString(CONNECTION_TTL.toSeconds()));
+            boolean current = Long.valueOf(1L).equals(renewed);
+            if (!current) {
+                reconnect(conn, "SESSION_REVOKED");
+                return false;
+            }
+            renew(conn);
+            return true;
         }
         renew(conn);
         return true;
@@ -256,13 +350,9 @@ public class ChatRoutes {
                     .forEach(call -> call.result().completeExceptionally(new IllegalStateException("Connection closed")));
             try {
                 redis.delete(connectionKey(conn.actor(), conn.epoch()));
-                if (isHost(conn)) redis.execute(org.springframework.data.redis.core.script.RedisScript.of("""
-                        local route = redis.call('GET', KEYS[1])
-                        if route and cjson.decode(route).connectionEpoch == ARGV[1] then
-                            return redis.call('DEL', KEYS[1])
-                        end
-                        return 0
-                        """, Long.class), List.of(PREFIX + "hconn:" + conn.actor()), conn.epoch());
+                if (isHost(conn)) {
+                    redis.execute(DELETE_HOST_IF_EPOCH, List.of(PREFIX + "hconn:" + conn.actor()), conn.epoch());
+                }
                 redis.opsForSet().remove(PREFIX + "uconns:" + conn.actor(), conn.epoch());
             } catch (RuntimeException failure) {
                 LOG.warn("WS route cleanup deferred to TTL, podUid={} connectionEpoch={}", pod, conn.epoch());
@@ -341,7 +431,7 @@ public class ChatRoutes {
 
     public void ready(Connection conn) {
         Channel channel = conn.channel();
-        channel.eventLoop().execute(() -> {
+        runOnEventLoop(channel, () -> {
             if (!channel.isActive()) return;
             write(channel, "ws.ready", fields("actorId", conn.actor(), "actorType", isHost(conn) ? "HOST" : "HUMAN",
                     "connectionEpoch", conn.epoch(), "serverTime", HumanSession.time(Instant.now()),
@@ -353,11 +443,11 @@ public class ChatRoutes {
     }
 
     public void write(Channel channel, String type, Object payload) {
-        channel.writeAndFlush(new TextWebSocketFrame(outbox.encode(fields("v", 2, "type", type, "payload", payload))));
+        channel.writeAndFlush(new TextWebSocketFrame(encode(fields("v", 2, "type", type, "payload", payload))));
     }
 
     private void reconnect(Connection conn, String reason) {
-        conn.channel().eventLoop().execute(() -> {
+        runOnEventLoop(conn.channel(), () -> {
             if (!conn.channel().isActive()) return;
             if (conn.channel().isWritable()) write(conn.channel(), "ws.reconnect",
                     fields("reason", reason, "retryAfterMs", reason.equals("SERVER_DRAINING") ? 250 : 0));
@@ -373,8 +463,6 @@ public class ChatRoutes {
         for (var route : online(actor).entrySet()) {
             JsonNode target = route.getValue();
             if (skipSession != null && skipSession.equals(target.path("sessionId").asText())) continue;
-            var session = sessions.byId(target.path("sessionId").asText());
-            if (session == null || !actor.equals(session.userId())) continue;
             String targetPod = target.path("podUid").asText();
             var item = fields("eventId", eventId, "targetChannel", "chat", "actorId", actor,
                     "connectionEpoch", route.getKey(), "frame", fields("v", 2, "type", type, "payload", payload));
@@ -383,26 +471,87 @@ public class ChatRoutes {
     }
 
     void dispatch(Map<String, List<Map<String, Object>>> batches) {
+        if (batches == null || batches.isEmpty()) return;
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
         for (var batch : batches.entrySet()) {
             String target = batch.getKey();
-            JsonNode input = json.valueToTree(fields("items", batch.getValue()));
-            if (target.equals(pod)) {
-                deliverLocal(input, pod);
+            List<Map<String, Object>> items = batch.getValue();
+            if (items == null || items.isEmpty()) continue;
+            if (role.isGateway() && target.equals(pod)) {
+                for (int start = 0; start < items.size(); start += DELIVER_BATCH_MAX_ITEMS) {
+                    var chunk = items.subList(start, Math.min(start + DELIVER_BATCH_MAX_ITEMS, items.size()));
+                    try {
+                        deliverLocal(json.valueToTree(fields("items", chunk)), pod);
+                    } catch (RuntimeException failure) {
+                        LOG.warn("Local deliver-batch failed podUid={} chunkSize={} error={}",
+                                pod, chunk.size(), failure.getClass().getSimpleName());
+                    }
+                }
             } else {
-                post(target, "deliver-batch", input);
+                String endpoint = resolvePodEndpoint(target);
+                if (endpoint == null) continue;
+                List<Map<String, Object>> snapshot = List.copyOf(items);
+                futures.add(CompletableFuture.runAsync(() -> sendDeliverChunks(target, endpoint, snapshot)));
+            }
+        }
+        if (!futures.isEmpty()) {
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
+        }
+    }
+
+    private String resolvePodEndpoint(String target) {
+        try {
+            String raw = redis.opsForValue().get(PREFIX + "pod:" + target);
+            if (raw == null) return null;
+            return parse(raw).path("endpoint").asText();
+        } catch (RuntimeException failure) {
+            LOG.warn("Pod lease lookup failed targetPodUid={} error={}", target, failure.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private void sendDeliverChunks(String target, String endpoint, List<Map<String, Object>> items) {
+        URI address = URI.create(endpoint + "/internal/v2/ws/deliver-batch");
+        for (int start = 0; start < items.size(); start += DELIVER_BATCH_MAX_ITEMS) {
+            var chunk = items.subList(start, Math.min(start + DELIVER_BATCH_MAX_ITEMS, items.size()));
+            try {
+                var request = HttpRequest.newBuilder(address).timeout(deliverTimeout)
+                        .header("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                        .header("X-Aichat-Internal", secret)
+                        .header("X-Aichat-Caller", pod)
+                        .POST(HttpRequest.BodyPublishers.ofString(encode(fields("items", chunk))))
+                        .build();
+                var result = client.send(request, HttpResponse.BodyHandlers.discarding());
+                if (result.statusCode() != 200) {
+                    LOG.warn("Remote deliver-batch non-200 targetPodUid={} status={} chunkSize={} skippedRemaining={}",
+                            target, result.statusCode(), chunk.size(), items.size() - start - chunk.size());
+                    return;
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                LOG.warn("Remote deliver-batch interrupted targetPodUid={} chunkSize={}", target, chunk.size());
+                return;
+            } catch (Exception failure) {
+                LOG.warn("Remote deliver-batch failed targetPodUid={} chunkSize={} skippedRemaining={} error={}",
+                        target, chunk.size(), items.size() - start - chunk.size(), failure.getClass().getSimpleName());
+                return;
             }
         }
     }
 
-    @PostMapping("/internal/v2/ws/deliver-batch")
-    Map<String, Object> delivery(@RequestBody JsonNode input, HttpServletRequest request) {
-        authorize(request);
+    Map<String, Object> delivery(JsonNode input, HttpServletRequest request) {
+        authorizeInternal(request);
         return deliverLocal(input, request.getHeader("X-Aichat-Caller"));
     }
 
-    private Map<String, Object> deliverLocal(JsonNode input, String caller) {
+    private record PendingWrite(Connection conn, JsonNode frame, String eventId, String encoded) {}
+
+    Map<String, Object> deliverLocal(JsonNode input, String caller) {
         var results = new ArrayList<Map<String, Object>>();
-        if (!input.path("items").isArray() || input.path("items").size() > 1000) throw problem(400, "INVALID_ARGUMENT");
+        if (!input.path("items").isArray() || input.path("items").size() > DELIVER_BATCH_MAX_ITEMS) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        Map<Channel, List<PendingWrite>> writesByChannel = new LinkedHashMap<>();
         for (JsonNode item : input.path("items")) {
             String actor = item.path("actorId").asText();
             String epoch = item.path("connectionEpoch").asText();
@@ -413,48 +562,88 @@ public class ChatRoutes {
             if (conn == null || !conn.channel().isActive()) {
                 result = local.values().stream().anyMatch(value -> value.actor().equals(actor))
                         ? "EPOCH_MISMATCH" : "CONN_NOT_FOUND";
-            } else if (!conn.actor().equals(actor) || !item.path("targetChannel").asText().equals(isHost(conn) ? "host" : "chat")
+            } else if (!conn.actor().equals(actor)
+                    || !item.path("targetChannel").asText().equals(isHost(conn) ? "host" : "chat")
                     || isHost(conn) && !currentHost(conn)) {
                 result = "EPOCH_MISMATCH";
             } else {
-                result = writeEvent(conn, frame, eventId);
+                Channel channel = conn.channel();
+                if (!channel.isActive() || !Boolean.TRUE.equals(channel.attr(READY).get())) {
+                    result = "CONN_NOT_FOUND";
+                } else if (!channel.isWritable()) {
+                    runOnEventLoop(channel, channel::close);
+                    result = "BACKPRESSURE_CLOSED";
+                } else {
+                    writesByChannel.computeIfAbsent(channel, k -> new ArrayList<>())
+                            .add(new PendingWrite(conn, frame, eventId, encode(frame)));
+                    result = "DELIVERED";
+                }
             }
             LOG.info("ws.delivery caller={} podUid={} eventId={} actorId={} connectionEpoch={} result={}",
                     caller, pod, eventId, actor, epoch, result);
             results.add(fields("eventId", eventId, "actorId", actor, "connectionEpoch", epoch, "status", result));
         }
+        for (var entry : writesByChannel.entrySet()) {
+            flushChannelWrites(entry.getKey(), entry.getValue());
+        }
         return fields("items", results);
     }
 
-    private String writeEvent(Connection conn, JsonNode frame, String eventId) {
-        Channel channel = conn.channel();
-        var outcome = channel.eventLoop().submit(() -> {
-            if (!channel.isActive() || !Boolean.TRUE.equals(channel.attr(READY).get())) return "CONN_NOT_FOUND";
-            if (!channel.isWritable()) {
-                channel.close();
-                return "BACKPRESSURE_CLOSED";
+    private void flushChannelWrites(Channel channel, List<PendingWrite> pendingWrites) {
+        runOnEventLoop(channel, () -> {
+            if (!channel.isActive() || !Boolean.TRUE.equals(channel.attr(READY).get())) return;
+            int pendingFlush = 0;
+            for (PendingWrite pendingWrite : pendingWrites) {
+                if (!channel.isWritable()) {
+                    if (pendingFlush > 0) {
+                        channel.flush();
+                        pendingFlush = 0;
+                    }
+                    if (!channel.isWritable()) {
+                        channel.close();
+                        return;
+                    }
+                }
+                channel.write(new TextWebSocketFrame(pendingWrite.encoded()))
+                        .addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
+                pendingFlush++;
+                if (pendingFlush >= 16 || !channel.isWritable()) {
+                    channel.flush();
+                    pendingFlush = 0;
+                }
+                JsonNode payload = pendingWrite.frame().path("payload");
+                LOG.info("ws.out podUid={} eventId={} frameType={} actorId={} clientType={} connectionEpoch={} roomId={} messageId={} seq={}",
+                        pod, pendingWrite.eventId(), pendingWrite.frame().path("type").asText(),
+                        pendingWrite.conn().actor(), pendingWrite.conn().clientType(), pendingWrite.conn().epoch(),
+                        payload.path("roomId").textValue(), payload.path("message").path("messageId").textValue(),
+                        payload.path("message").path("seq").textValue());
             }
-            channel.writeAndFlush(new TextWebSocketFrame(outbox.encode(frame))).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
-            JsonNode payload = frame.path("payload");
-            LOG.info("ws.out podUid={} eventId={} frameType={} actorId={} clientType={} connectionEpoch={} roomId={} messageId={} seq={}",
-                    pod, eventId, frame.path("type").asText(), conn.actor(), conn.clientType(), conn.epoch(),
-                    payload.path("roomId").textValue(), payload.path("message").path("messageId").textValue(),
-                    payload.path("message").path("seq").textValue());
-            return "DELIVERED";
+            if (pendingFlush > 0) {
+                channel.flush();
+            }
         });
-        outcome.awaitUninterruptibly();
-        if (!outcome.isSuccess()) throw new IllegalStateException("WS delivery failed", outcome.cause());
-        return outcome.getNow();
     }
 
     @TransactionalEventListener(fallbackExecution = true)
     void revoked(AccountController.SessionRevoked event) {
         Set<String> targets = new HashSet<>();
-        targets.add(pod);
+        if (role.isGateway()) {
+            targets.add(pod);
+        }
         try {
             online(event.userId()).values().stream()
                     .filter(route -> event.sessionId().equals(route.path("sessionId").asText()))
                     .forEach(route -> targets.add(route.path("podUid").asText()));
+            if (event.userId().startsWith("h_")) {
+                JsonNode hconn = hostRoute(event.userId());
+                if (hconn != null) {
+                    String hostPod = hconn.path("podUid").textValue();
+                    if (hostPod != null && !hostPod.isBlank()) {
+                        targets.add(hostPod);
+                    }
+                    redis.delete(PREFIX + "hconn:" + event.userId());
+                }
+            }
         } catch (RuntimeException failure) {
             LOG.warn("Remote WS revocation lookup failed for actorId={}", event.userId());
         }
@@ -462,7 +651,7 @@ public class ChatRoutes {
                 "reason", "SESSION_REVOKED"));
         for (String target : targets) {
             try {
-                if (target.equals(pod)) kickLocal(kick, pod);
+                if (role.isGateway() && target.equals(pod)) kickLocal(kick, pod);
                 else post(target, "kick", kick);
             } catch (RuntimeException failure) {
                 LOG.warn("Remote WS kick failed for actorId={} targetPodUid={}", event.userId(), target);
@@ -470,9 +659,8 @@ public class ChatRoutes {
         }
     }
 
-    @PostMapping("/internal/v2/ws/kick")
-    Map<String, Object> kick(@RequestBody JsonNode input, HttpServletRequest request) {
-        authorize(request);
+    Map<String, Object> kick(JsonNode input, HttpServletRequest request) {
+        authorizeInternal(request);
         return kickLocal(input, request.getHeader("X-Aichat-Caller"));
     }
 
@@ -501,7 +689,7 @@ public class ChatRoutes {
             String epoch = epochs.get(index);
             String value = Objects.requireNonNull(values).get(index);
             if (value == null) redis.opsForSet().remove(set, epoch);
-            else routes.put(epoch, outbox.parse(value));
+            else routes.put(epoch, parse(value));
         }
         return routes;
     }
@@ -523,15 +711,30 @@ public class ChatRoutes {
         String type = frame.path("type").asText();
         switch (type) {
             case "delivery.ack" -> {
-                var response = fields("v", 2, "type", "delivery.receipt",
-                        "payload", tasks.receipt(conn, payload));
+                Object receipt = role.isCore() && tasks() != null
+                        ? tasks().receipt(conn, payload)
+                        : postCore("host/delivery-ack", fields("hostId", conn.actor(),
+                                "sessionId", conn.session(), "connectionEpoch", conn.epoch(), "payload", payload));
+                var response = fields("v", 2, "type", "delivery.receipt", "payload", receipt);
                 if (requestId != null) response.put("requestId", requestId);
-                conn.channel().writeAndFlush(new TextWebSocketFrame(outbox.encode(response)));
+                conn.channel().writeAndFlush(new TextWebSocketFrame(encode(response)));
             }
-            case "run.heartbeat" -> tasks.heartbeat(conn, payload);
+            case "run.heartbeat" -> {
+                if (role.isCore() && tasks() != null) {
+                    tasks().heartbeat(conn, payload);
+                } else {
+                    postCore("host/run-heartbeat", fields("hostId", conn.actor(),
+                            "sessionId", conn.session(), "connectionEpoch", conn.epoch(), "payload", payload));
+                }
+            }
             case "run.snapshot", "history.response", "host.models.result", "host.catalog.report" -> {
                 if ("host.catalog.report".equals(type) && requestId == null) {
-                    hosts.report(conn.actor(), conn.epoch(), payload);
+                    if (role.isCore() && hosts() != null) {
+                        hosts().report(conn.actor(), conn.epoch(), payload);
+                    } else {
+                        postCore("host/catalog-report", fields("hostId", conn.actor(),
+                                "connectionEpoch", conn.epoch(), "payload", payload));
+                    }
                     return true;
                 }
                 var waiter = requestId == null ? null : pending.get(requestId);
@@ -545,7 +748,7 @@ public class ChatRoutes {
     }
 
     record HostResponse(String epoch, JsonNode payload) {}
-    private record PendingRpc(Connection connection, String type, java.util.concurrent.CompletableFuture<JsonNode> result) {}
+    private record PendingRpc(Connection connection, String type, CompletableFuture<JsonNode> result) {}
     private final Map<String, PendingRpc> pending = new ConcurrentHashMap<>();
 
     static int rpcSeconds(String type) {
@@ -561,7 +764,7 @@ public class ChatRoutes {
             var route = hostRoute(actor);
             if (route == null) throw problem(503, "HOST_OFFLINE");
             String epoch = route.path("connectionEpoch").asText();
-            var host = hosts.route(actor, false);
+            var host = hosts().route(actor, false);
             if (!Hosts.enabled(host) || !epoch.equals(host.get("active_connection_epoch"))) throw problem(503, "HOST_OFFLINE");
             String target = route.path("podUid").asText();
             String requestId = id("rpc_");
@@ -569,18 +772,18 @@ public class ChatRoutes {
                     "timeoutMs", rpcSeconds(type) * 1000,
                     "frame", fields("v", 2, "type", type, "requestId", requestId, "payload", payload)));
             JsonNode response;
-            if (pod.equals(target)) {
+            if (role.isGateway() && pod.equals(target)) {
                 response = json.valueToTree(hostRpcLocal(input));
             } else {
                 String raw = redis.opsForValue().get(PREFIX + "pod:" + target);
                 if (raw == null) throw problem(503, "HOST_OFFLINE");
-                URI address = URI.create(outbox.parse(raw).path("endpoint").asText() + "/internal/v2/ws/host-rpc");
+                URI address = URI.create(parse(raw).path("endpoint").asText() + "/internal/v2/ws/host-rpc");
                 var request = HttpRequest.newBuilder(address).timeout(Duration.ofSeconds(50))
                         .header("Content-Type", MediaType.APPLICATION_JSON_VALUE).header("X-Aichat-Internal", secret)
-                        .header("X-Aichat-Caller", pod).POST(HttpRequest.BodyPublishers.ofString(outbox.encode(input))).build();
+                        .header("X-Aichat-Caller", pod).POST(HttpRequest.BodyPublishers.ofString(encode(input))).build();
                 var result = client.send(request, HttpResponse.BodyHandlers.ofString());
                 if (result.statusCode() != 200) throw problem(503, interruptedCode);
-                response = outbox.parse(result.body());
+                response = parse(result.body());
             }
             return switch (response.path("status").asText()) {
                 case "OK" -> new HostResponse(epoch, response.path("responseFrame").path("payload"));
@@ -598,9 +801,8 @@ public class ChatRoutes {
         }
     }
 
-    @PostMapping("/internal/v2/ws/host-rpc")
-    Map<String, Object> hostRpc(@RequestBody JsonNode input, HttpServletRequest request) {
-        authorize(request);
+    Map<String, Object> hostRpc(JsonNode input, HttpServletRequest request) {
+        authorizeInternal(request);
         return hostRpcLocal(input);
     }
 
@@ -612,7 +814,7 @@ public class ChatRoutes {
             return fields("status", "OFFLINE");
         }
         String requestId = identifier(input, "requestId");
-        var future = new java.util.concurrent.CompletableFuture<JsonNode>();
+        var future = new CompletableFuture<JsonNode>();
         JsonNode frame = input.path("frame");
         String responseType = switch (frame.path("type").asText()) {
             case "run.query" -> "run.snapshot";
@@ -624,7 +826,9 @@ public class ChatRoutes {
         var entry = new PendingRpc(conn, responseType, future);
         if (pending.putIfAbsent(requestId, entry) != null) return fields("status", "INTERRUPTED");
         try {
-            if (!"DELIVERED".equals(writeEvent(conn, frame, requestId))) return fields("status", "OFFLINE");
+            if (!"DELIVERED".equals(enqueueHostRpcWrite(conn, frame, requestId, future))) {
+                return fields("status", "OFFLINE");
+            }
             var response = future.get(rpcSeconds(frame.path("type").asText()), java.util.concurrent.TimeUnit.SECONDS);
             return currentHost(conn) ? fields("status", "OK", "responseFrame", response) : fields("status", "INTERRUPTED");
         } catch (java.util.concurrent.TimeoutException timeout) {
@@ -639,18 +843,82 @@ public class ChatRoutes {
         }
     }
 
-    private void authorize(HttpServletRequest request) {
-        if (secret.isBlank() || !equal(secret, request.getHeader("X-Aichat-Internal"))) throw problem(403, "INTERNAL_FORBIDDEN");
+    private String enqueueHostRpcWrite(Connection conn, JsonNode frame, String requestId,
+                                       CompletableFuture<JsonNode> future) {
+        Channel channel = conn.channel();
+        if (!channel.isActive() || !Boolean.TRUE.equals(channel.attr(READY).get())) {
+            return "CONN_NOT_FOUND";
+        }
+        if (!channel.isWritable()) {
+            runOnEventLoop(channel, channel::close);
+            return "BACKPRESSURE_CLOSED";
+        }
+        String encoded = encode(frame);
+        runOnEventLoop(channel, () -> {
+            if (!channel.isActive() || !Boolean.TRUE.equals(channel.attr(READY).get())) {
+                future.completeExceptionally(new IllegalStateException("Connection not ready"));
+                return;
+            }
+            if (!channel.isWritable()) {
+                channel.close();
+                future.completeExceptionally(new IllegalStateException("Backpressure closed"));
+                return;
+            }
+            channel.writeAndFlush(new TextWebSocketFrame(encoded)).addListener(writeFuture -> {
+                if (!writeFuture.isSuccess()) {
+                    channel.close();
+                    future.completeExceptionally(writeFuture.cause() != null
+                            ? writeFuture.cause() : new IllegalStateException("WS RPC write failed"));
+                }
+            });
+            LOG.info("ws.out podUid={} eventId={} frameType={} actorId={} clientType={} connectionEpoch={}",
+                    pod, requestId, frame.path("type").asText(), conn.actor(), conn.clientType(), conn.epoch());
+        });
+        return "DELIVERED";
+    }
+
+    void authorizeInternal(HttpServletRequest request) {
+        if (secret.isBlank() || !equal(secret, request.getHeader("X-Aichat-Internal"))) {
+            throw problem(403, "INTERNAL_FORBIDDEN");
+        }
+    }
+
+    private JsonNode postCore(String path, Map<String, Object> body) {
+        if (coreEndpoint.isBlank()) {
+            throw new IllegalStateException("aichat.core.endpoint is not configured");
+        }
+        URI address = URI.create(coreEndpoint + "/internal/v2/core/" + path);
+        try {
+            var request = HttpRequest.newBuilder(address).timeout(Duration.ofSeconds(10))
+                    .header("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                    .header("X-Aichat-Internal", secret)
+                    .header("X-Aichat-Caller", pod)
+                    .POST(HttpRequest.BodyPublishers.ofString(encode(body)))
+                    .build();
+            var result = client.send(request, HttpResponse.BodyHandlers.ofString());
+            if (result.statusCode() == 400) {
+                throw new IllegalArgumentException("Internal Core RPC rejected payload");
+            }
+            if (result.statusCode() != 200) {
+                throw new IllegalStateException("Internal Core RPC status " + result.statusCode());
+            }
+            return parse(result.body());
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted internal Core RPC", failure);
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Internal Core RPC failed", failure);
+        }
     }
 
     private void post(String target, String operation, JsonNode input) {
         String raw = redis.opsForValue().get(PREFIX + "pod:" + target);
         if (raw == null) return; // Its connections disappeared with the pod lease.
-        URI address = URI.create(outbox.parse(raw).path("endpoint").asText() + "/internal/v2/ws/" + operation);
+        URI address = URI.create(parse(raw).path("endpoint").asText() + "/internal/v2/ws/" + operation);
         try {
             var request = HttpRequest.newBuilder(address).timeout(Duration.ofSeconds(3))
                     .header("Content-Type", MediaType.APPLICATION_JSON_VALUE).header("X-Aichat-Internal", secret)
-                    .header("X-Aichat-Caller", pod).POST(HttpRequest.BodyPublishers.ofString(outbox.encode(input))).build();
+                    .header("X-Aichat-Caller", pod).POST(HttpRequest.BodyPublishers.ofString(encode(input))).build();
             var result = client.send(request, HttpResponse.BodyHandlers.discarding());
             if (result.statusCode() != 200) throw new IllegalStateException("Internal WS RPC status " + result.statusCode());
         } catch (InterruptedException failure) {
@@ -659,6 +927,31 @@ public class ChatRoutes {
         } catch (java.io.IOException failure) {
             throw new IllegalStateException("Internal WS RPC failed", failure);
         }
+    }
+
+    private String encode(Object value) {
+        try {
+            return json.writeValueAsString(value);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    private JsonNode parse(String value) {
+        try {
+            return json.readTree(value);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    private static String trimTrailingSlash(String value) {
+        if (value == null) return "";
+        String trimmed = value.trim();
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed;
     }
 
     private static String connectionKey(String actor, String epoch) {

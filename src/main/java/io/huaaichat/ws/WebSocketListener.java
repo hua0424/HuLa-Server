@@ -1,6 +1,8 @@
 package io.huaaichat.ws;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import io.huaaichat.api.ChatRoutes;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -43,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
+@ConditionalOnRole(AichatRole.GATEWAY)
 public class WebSocketListener implements SmartLifecycle {
     private static final Logger LOG = LoggerFactory.getLogger(WebSocketListener.class);
     // Must stop before Spring Boot 3.4 WebServerGracefulShutdownLifecycle (DEFAULT_PHASE - 1024 = 2147482623)

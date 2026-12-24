@@ -2,6 +2,8 @@ package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.huaaichat.AichatRole;
+import io.huaaichat.ConditionalOnRole;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
@@ -20,6 +22,7 @@ import java.util.function.Supplier;
 import static io.huaaichat.api.ChatApi.*;
 
 @Component
+@ConditionalOnRole(AichatRole.CORE)
 class MessageWindow {
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(MessageWindow.class);
     private static final String INDEX = "aichat:v2:recent:";
