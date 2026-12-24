@@ -119,6 +119,7 @@ class GatewayZeroDbStartupAndHealthTest {
             assertThat(ctx.getBeanNamesForType(ObjectStoragePort.class)).isEmpty();
             assertThat(ctx.getBeanNamesForType(ChatMaintenance.class)).isEmpty();
             assertThat(ctx.getBeanNamesForType(OutboxRelayJob.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(MessageArchiveConsumer.class)).isEmpty();
             assertThat(ctx.getBeanNamesForType(AccountController.class)).isEmpty();
             assertThat(ctx.getBeanNamesForType(InternalCoreController.class)).isEmpty();
 

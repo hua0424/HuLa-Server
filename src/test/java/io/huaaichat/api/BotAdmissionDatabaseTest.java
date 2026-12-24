@@ -63,6 +63,7 @@ class BotAdmissionDatabaseTest {
             new org.springframework.beans.factory.support.StaticListableBeanFactory(Map.of("broker", broker))
                     .getBeanProvider(OutboxRelayJob.class), 1800, 12, 10));
     private final SendReceipts receipts = spy(new SendReceipts(redis, outbox, 86400));
+    private final RoomSequence roomSequence = new RoomSequence(redis, db);
     private final ObjectStoragePort storage = mock(ObjectStoragePort.class);
     private BotTasks tasks;
     private DirectRoomsController rooms;
@@ -72,10 +73,10 @@ class BotAdmissionDatabaseTest {
     private void mode(BotMode mode) {
         var policy = new BotPolicy(mode.name());
         var roomMembers = new RoomMembersCache(db, redis, json);
-        tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy, roomMembers);
+        tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy, roomMembers, roomSequence);
         ReflectionTestUtils.setField(tasks, "transactions", manager);
-        rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers);
-        groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy, roomMembers);
+        rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers, roomSequence);
+        groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy, roomMembers, roomSequence);
         files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
         ReflectionTestUtils.setField(files, "hosts", instances);
         ReflectionTestUtils.setField(files, "tasks", tasks);
@@ -92,6 +93,7 @@ class BotAdmissionDatabaseTest {
         doReturn(session).when(instances).byId(conn.session());
         when(routes.hostRoute(hostId)).thenReturn(json.valueToTree(fields("connectionEpoch", conn.epoch())));
         when(routes.currentHost(conn)).thenReturn(true);
+        when(broker.publish(anyString(), anyMap(), any(), anyBoolean())).thenReturn(true);
         db.update("INSERT INTO room(id,room_type,owner_id,created_at,updated_at) VALUES (?,'GROUP',?,NOW(3),NOW(3))", room, owner);
         for (String user : List.of(owner, sender, target)) {
             db.update("""
@@ -113,11 +115,11 @@ class BotAdmissionDatabaseTest {
     }
 
     @AfterEach void removeFixture() {
-        redis.delete(RoomMembersCache.key(room));
+        redis.delete(List.of(RoomMembersCache.key(room), RoomSequence.key(room), "aichat:v2:recent:" + room));
         tx.executeWithoutResult(status -> {
             db.update("DELETE FROM outbox_event WHERE sharding_key=?", room);
             db.update("DELETE FROM user_block WHERE blocker_id IN (?,?)", target, sender);
-            for (String table : List.of("attachment", "bot_task", "room_member")) {
+            for (String table : List.of("chat_message", "attachment", "bot_task", "room_member")) {
                 db.update("DELETE FROM " + table + " WHERE room_id=?", room);
             }
             db.update("DELETE FROM room WHERE id=?", room);
@@ -294,8 +296,8 @@ class BotAdmissionDatabaseTest {
         assertEquals(409, error.status);
         assertEquals("SEND_KEY_CONFLICT", error.getMessage());
         verify(receipts, times(1)).acquire(any(), any(), any());
-        verify(broker, times(1)).publish(any(), any(), anyBoolean());
-        assertEquals(1, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
+        verify(broker, times(1)).publish(any(), any(), any(), anyBoolean());
+        assertEquals(java.math.BigInteger.ONE, roomSequence.effectiveLastSeq(room, java.math.BigInteger.ZERO));
     }
 
     @Test void inFlightKeyRemainsOwnedByOriginalSender() {
@@ -394,8 +396,8 @@ class BotAdmissionDatabaseTest {
             assertEquals("UNAVAILABLE", outcome.get("failureCode"));
             assertEquals("try later", outcome.get("failureSummary"));
         }
-        assertEquals(terminal.equals("FAILED") ? 1 : 2,
-                db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
+        assertEquals(terminal.equals("FAILED") ? java.math.BigInteger.ONE : java.math.BigInteger.TWO,
+                roomSequence.effectiveLastSeq(room, java.math.BigInteger.ZERO));
         String event = db.queryForObject("""
                 SELECT payload_json FROM outbox_event WHERE sharding_key=? AND tag='bot.task.changed'
                 AND JSON_UNQUOTE(JSON_EXTRACT(payload_json,'$.status'))='DONE'
@@ -458,7 +460,7 @@ class BotAdmissionDatabaseTest {
             assertEquals(original.get("receipt"), json.valueToTree(replay.getBody()).get("receipt"));
         }
         verify(receipts, times(1)).acquire(any(), any(), any());
-        verify(broker, times(1)).publish(any(), any(), anyBoolean());
+        verify(broker, times(1)).publish(any(), any(), any(), anyBoolean());
         member.setMethod("GET");
         when(storage.getObject(ATTACHMENTS, file)).thenReturn(new java.io.ByteArrayInputStream(new byte[]{42}));
         var output = new java.io.ByteArrayOutputStream();
@@ -552,7 +554,7 @@ class BotAdmissionDatabaseTest {
         assertTrue(failed.path("replyMessageId").isNull());
         tasks.triggers("event", sent.get("message"), new HashMap<>());
         verify(routes, never()).deliverHost(any(), any(), any(), any(), any(), any());
-        assertEquals(1, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
+        assertEquals(java.math.BigInteger.ONE, roomSequence.effectiveLastSeq(room, java.math.BigInteger.ZERO));
     }
 
     @Test void directTriggerUsesCurrentConfigAndOnlyOneRunAndReply() {
@@ -584,7 +586,7 @@ class BotAdmissionDatabaseTest {
         assertTrue(changed.at("/bot/reasoningEffort").isNull());
         assertEquals(run, tx.execute(s -> tasks.receipt(conn, ack(delivery))).get("runId"));
         assertEquals(finish(run, "COMPLETED"), finish(run, "COMPLETED"));
-        assertEquals(2, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
+        assertEquals(java.math.BigInteger.TWO, roomSequence.effectiveLastSeq(room, java.math.BigInteger.ZERO));
         var secondSent = sendToAi(false, "TEXT");
         String secondRun = (String) tx.execute(s -> tasks.receipt(conn, ack(secondSent.at("/deliveries/0/deliveryId").asText()))).get("runId");
         var nullSummary = json.valueToTree(fields("botId", target, "state", "FAILED",
@@ -593,6 +595,6 @@ class BotAdmissionDatabaseTest {
         assertEquals("FAILED", failed.get("state"));
         assertEquals("FRAMEWORK_UNAVAILABLE", failed.get("failureCode"));
         assertNull(failed.get("failureSummary"));
-        assertEquals(3, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
+        assertEquals(java.math.BigInteger.valueOf(3), roomSequence.effectiveLastSeq(room, java.math.BigInteger.ZERO));
     }
 }

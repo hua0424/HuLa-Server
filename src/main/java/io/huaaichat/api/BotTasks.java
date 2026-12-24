@@ -6,6 +6,7 @@ import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -26,6 +27,8 @@ import static io.huaaichat.api.ChatApi.*;
 class BotTasks {
     private static final Set<String> RESULTS = Set.of("COMPLETED", "FAILED", "NO_REPLY", "CANCELLED");
     private static final Set<String> RUNNING = Set.of("QUEUED", "RUNNING", "UNKNOWN_AFTER_RESTART");
+    static final int PROGRESS_MAX_UTF8_BYTES = 16_384;
+    private static final String PROGRESS_ELLIPSIS = "...";
     private final BotPolicy policy;
     private final JdbcTemplate db;
     private final ChatRoutes routes;
@@ -35,17 +38,32 @@ class BotTasks {
     private final StringRedisTemplate redis;
     private final MessageWindow window;
     private final RoomMembersCache roomMembers;
+    private final RoomSequence roomSequence;
+    private final boolean progressEnabled;
 
     BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy) {
         this(db, routes, humans, hosts, outbox, redis, window, policy,
-                new RoomMembersCache(db, redis, new ObjectMapper()));
+                new RoomMembersCache(db, redis, new ObjectMapper()), null, true);
+    }
+
+    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+                Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
+                RoomMembersCache roomMembers) {
+        this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, null, true);
+    }
+
+    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+                Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
+                RoomMembersCache roomMembers, RoomSequence roomSequence) {
+        this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, roomSequence, true);
     }
 
     @Autowired
     BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
-                RoomMembersCache roomMembers) {
+                RoomMembersCache roomMembers, RoomSequence roomSequence,
+                @Value("${aichat.bot.progress.enabled:true}") boolean progressEnabled) {
         this.policy = policy;
         this.window = window;
         this.db = db;
@@ -55,6 +73,8 @@ class BotTasks {
         this.outbox = outbox;
         this.redis = redis;
         this.roomMembers = roomMembers;
+        this.roomSequence = roomSequence;
+        this.progressEnabled = progressEnabled;
     }
 
     private Map<String,Object> bot(String id, boolean lock) {
@@ -68,8 +88,7 @@ class BotTasks {
         return Hosts.enabled(row) && host.equals(bot(target, true).get("host_id"));
     }
 
-    void enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq, List<String> mentions,
-                 String clientId, String digest, Timestamp committed) {
+    void ensureNoInFlightLegacy(String room, String sender, BigInteger senderEpoch, List<String> mentions) {
         for (String actor : mentions.stream().sorted().toList()) {
             var instance = bot(actor, false);
             if (!Hosts.enabled(instance)) continue;
@@ -79,6 +98,15 @@ class BotTasks {
                       AND room_id=? AND trigger_member_epoch=? AND target_bot_id=?
                       AND state IN ('PENDING_HANDOVER','QUEUED','RUNNING','UNKNOWN_AFTER_RESTART') LIMIT 1
                     """, sender, room, senderEpoch, actor).isEmpty()) throw problem(503, "SEND_IN_PROGRESS");
+        }
+    }
+
+    void enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq, List<String> mentions,
+                 String clientId, String digest, Timestamp committed) {
+        ensureNoInFlightLegacy(room, sender, senderEpoch, mentions);
+        for (String actor : mentions.stream().sorted().toList()) {
+            var instance = bot(actor, false);
+            if (!Hosts.enabled(instance)) continue;
             boolean missing = instance.get("framework_id") == null;
             String host = str(instance, "host_id");
             String epoch = null;
@@ -260,6 +288,67 @@ class BotTasks {
                 sequence(input.path("progressSeq").asText()).toString());
     }
 
+    // Best-effort zero-write-transaction light path for low-frequency run.progress snapshots.
+    // Never acquires row locks, never allocates seq, never touches MessageWindow or chat_message, never triggers bots.
+    public void progress(ChatRoutes.Connection conn, JsonNode input) {
+        if (!progressEnabled || conn == null || input == null || !input.isObject()) return;
+        String runId = input.path("runId").textValue();
+        if (runId == null || !runId.matches("[a-zA-Z0-9_-]{1,64}")) return;
+        JsonNode chunkNode = input.path("chunkSeq");
+        if (!chunkNode.isIntegralNumber()) return;
+        long chunkSeq = chunkNode.asLong();
+        if (chunkSeq < 1L) return;
+        String rawText = input.path("text").textValue();
+        if (rawText == null || rawText.isEmpty()) return;
+        if (!routes.currentHost(conn)) return;
+
+        var rows = db.queryForList("""
+                SELECT t.room_id, t.message_id, t.message_seq, t.trigger_user_id, t.target_bot_id, t.host_id, t.state
+                FROM bot_task t
+                JOIN bot b ON b.bot_id = t.target_bot_id AND b.host_id = t.host_id AND b.enabled = 1 AND b.deleted_at IS NULL
+                JOIN bot_host h ON h.host_id = t.host_id AND h.enabled = 1 AND h.deleted_at IS NULL
+                WHERE t.run_id = ?
+                """, runId);
+        if (rows.isEmpty()) return;
+        var task = rows.getFirst();
+        if (!conn.actor().equals(task.get("host_id")) || !RUNNING.contains(str(task, "state"))) return;
+
+        String room = str(task, "room_id");
+        String triggerMessageId = str(task, "message_id");
+        String botId = str(task, "target_bot_id");
+        String triggerUserId = str(task, "trigger_user_id");
+        BigInteger messageSeq = sequence(task.get("message_seq").toString());
+        String text = truncateProgressTail(rawText);
+
+        JsonNode payload = outbox.parse(outbox.encode(fields(
+                "roomId", room,
+                "triggerMessageId", triggerMessageId,
+                "botId", botId,
+                "chunkSeq", chunkSeq,
+                "text", text)));
+        var blocked = roomMembers.blockedWithEither(triggerUserId, botId);
+        Map<String, List<Map<String, Object>>> batches = new HashMap<>();
+        String eventId = id("prg_");
+        for (var member : roomMembers.activeHumans(room)) {
+            if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
+            String actor = member.userId();
+            if (blocked.contains(actor)) continue;
+            routes.deliver(eventId, actor, null, "chat.run.progress", payload, batches);
+        }
+        routes.dispatch(batches);
+    }
+
+    static String truncateProgressTail(String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length <= PROGRESS_MAX_UTF8_BYTES) return text;
+        int tailBudget = PROGRESS_MAX_UTF8_BYTES - PROGRESS_ELLIPSIS.length();
+        int start = bytes.length - tailBudget;
+        while (start < bytes.length && (bytes[start] & 0xC0) == 0x80) {
+            start++;
+        }
+        return PROGRESS_ELLIPSIS + new String(bytes, start, bytes.length - start, StandardCharsets.UTF_8);
+    }
+
     private static final class RejectedPermission extends ChatApi.Problem {
         RejectedPermission() { super(404, "RUN_NOT_FOUND"); }
     }
@@ -333,7 +422,6 @@ class BotTasks {
             throw problem(404, "RUN_NOT_FOUND");
         }
         String room = str(base, "room_id");
-        BigInteger last = lockRoom(room);
         var task = find("run_id", run, true);
         if (!canExecute(task)) {
             reject(task);
@@ -376,7 +464,7 @@ class BotTasks {
         BigInteger seq = null;
         if ("COMPLETED".equals(state)) {
             reply = id("m_");
-            seq = last.add(BigInteger.ONE);
+            seq = roomSequence != null ? roomSequence.nextSeq(room) : lockRoom(room).add(BigInteger.ONE);
             publishReply(task, reply, seq, run, body);
         }
         db.update("""
@@ -399,7 +487,6 @@ class BotTasks {
                 "kind", "TEXT", "body", body, "mentions", List.of(), "inReplyTo", trigger,
                 "committedAt", DirectRoomsController.time(now));
         window.stage(room.toString(), seq, message, run, false);
-        db.update("UPDATE room SET last_seq=?,updated_at=? WHERE id=?", seq, now, room);
     }
 
     private void reject(Map<String, Object> task) {

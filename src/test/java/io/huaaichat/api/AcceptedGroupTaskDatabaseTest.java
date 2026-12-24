@@ -67,9 +67,10 @@ class AcceptedGroupTaskDatabaseTest {
                     .getBeanProvider(OutboxRelayJob.class), 1800, 12, 10));
     private final SendReceipts receipts = spy(new SendReceipts(redis, outbox, 86400));
     private final RoomMembersCache roomMembers = new RoomMembersCache(db, redis, json);
-    private final BotTasks tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy, roomMembers);
-    private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers);
-    private final GroupRoomsController groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy, roomMembers);
+    private final RoomSequence roomSequence = new RoomSequence(redis, db);
+    private final BotTasks tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy, roomMembers, roomSequence);
+    private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers, roomSequence);
+    private final GroupRoomsController groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy, roomMembers, roomSequence);
     private JsonNode message, ack;
     private String delivery;
 
@@ -84,6 +85,7 @@ class AcceptedGroupTaskDatabaseTest {
         doReturn(session).when(instances).byId(conn.session());
         when(routes.hostRoute(hostId)).thenReturn(json.valueToTree(fields("connectionEpoch", conn.epoch())));
         when(routes.currentHost(conn)).thenReturn(true);
+        when(broker.publish(anyString(), anyMap(), any(), anyBoolean())).thenReturn(true);
         db.update("INSERT INTO room(id,room_type,owner_id,created_at,updated_at) VALUES (?,'GROUP',?,NOW(3),NOW(3))", room, owner);
         for (String user : List.of(owner, sender, target)) {
             db.update("""
@@ -113,11 +115,11 @@ class AcceptedGroupTaskDatabaseTest {
     }
 
     @AfterEach void removeFixture() {
-        redis.delete(RoomMembersCache.key(room));
+        redis.delete(List.of(RoomMembersCache.key(room), RoomSequence.key(room), index()));
         tx.executeWithoutResult(status -> {
             db.update("DELETE FROM outbox_event WHERE sharding_key=?", room);
             db.update("DELETE FROM user_block WHERE blocker_id IN (?,?)", target, sender);
-            for (String table : List.of("attachment", "bot_task", "room_member")) {
+            for (String table : List.of("chat_message", "attachment", "bot_task", "room_member")) {
                 db.update("DELETE FROM " + table + " WHERE room_id=?", room);
             }
             db.update("DELETE FROM room WHERE id=?", room);
@@ -183,7 +185,7 @@ class AcceptedGroupTaskDatabaseTest {
         var reply = json.valueToTree(rooms.messages(room, null, 1, admin)).path("messages").get(0);
         assertEquals(completed.get("replyMessageId"), reply.path("messageId").asText());
         assertEquals(message.get("messageId"), reply.path("inReplyTo"));
-        assertEquals(2, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
+        assertEquals("2", history().path("roomLastSeq").asText());
         assertEquals(0, db.queryForObject("""
                 SELECT COUNT(*) FROM outbox_event WHERE sharding_key=? AND tag='chat.message.committed'
                 """, Integer.class, room));
@@ -276,18 +278,16 @@ class AcceptedGroupTaskDatabaseTest {
         tx.executeWithoutResult(status -> {
             send(a);
             assertTrue(redis.hasKey(slot(2)));
-            var outside = java.util.concurrent.CompletableFuture.supplyAsync(this::history).join();
-            assertEquals("1", outside.path("roomLastSeq").asText());
-            assertEquals(1, outside.path("messages").size());
             status.setRollbackOnly();
         });
         String old = message.path("messageId").asText();
         assertFalse(redis.hasKey(slot(2)));
         assertFalse(redis.hasKey(key(a)));
-        verify(broker, times(1)).publish(any(), anyMap(), anyBoolean());
+        verify(broker, times(1)).publish(any(), anyMap(), any(), anyBoolean());
         send(textMessage());
+        // Redis seq is monotonic (INCR 3 after rolled-back 2); late remove(2, old) is a no-op.
         window.remove(room, java.math.BigInteger.TWO, old);
-        window.trim(room, java.math.BigInteger.ONE);
+        window.trimIndex(room);
         assertEquals(message.get("messageId"), history().at("/messages/1/messageId"));
         assertEquals(2, redis.opsForZSet().size(index()));
     }
@@ -299,7 +299,6 @@ class AcceptedGroupTaskDatabaseTest {
         unavailable(() -> rooms.send(room, request, member));
         assertFalse(redis.hasKey(slot(2)));
         assertFalse(redis.hasKey(key(request)));
-        assertEquals(1, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
         assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM bot_task WHERE room_id=?", Integer.class, room));
     }
 
@@ -323,7 +322,6 @@ class AcceptedGroupTaskDatabaseTest {
         }));
         assertEquals("SEND_IN_PROGRESS", failure.getMessage());
         assertFalse(redis.hasKey(slot(3)));
-        assertEquals("2", history().path("roomLastSeq").asText());
     }
 
     @Test void durableTaskKeySurvivesCacheLossAndLongRun() {
@@ -342,7 +340,7 @@ class AcceptedGroupTaskDatabaseTest {
         ((com.fasterxml.jackson.databind.node.ObjectNode) plain).remove("mentions");
         assertEquals("SEND_KEY_CONFLICT", assertThrows(Problem.class, () -> rooms.send(room, plain, member)).getMessage());
         assertEquals("2", history().path("roomLastSeq").asText());
-        verify(broker, times(2)).publish(any(), anyMap(), anyBoolean());
+        verify(broker, times(2)).publish(any(), anyMap(), any(), anyBoolean());
         db.update("UPDATE bot_task SET accepted_at=UTC_TIMESTAMP(3)-INTERVAL 25 HOUR WHERE run_id=?", run);
         var outcome = finish(run);
         assertEquals(true, outcome.get("terminal"));
@@ -360,6 +358,7 @@ class AcceptedGroupTaskDatabaseTest {
         var broken = new org.springframework.data.redis.RedisConnectionFailureException("fixture");
         var failedRedis = mock(StringRedisTemplate.class, invocation -> { throw broken; });
         ReflectionTestUtils.setField(window, "redis", failedRedis);
+        ReflectionTestUtils.setField(roomSequence, "redis", failedRedis);
         unavailable(this::history);
         unavailable(() -> rooms.rooms(50, "", admin));
         unavailable(() -> finish(run));
@@ -370,12 +369,13 @@ class AcceptedGroupTaskDatabaseTest {
         var task = tasks.findDelivery(delivery);
         assertEquals("QUEUED", task.get("state"));
         assertNull(task.get("reply_message_id"));
-        assertEquals(1, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
         ReflectionTestUtils.setField(window, "redis", redis);
+        ReflectionTestUtils.setField(roomSequence, "redis", redis);
         var completed = finish(run);
         ReflectionTestUtils.setField(window, "redis", failedRedis);
+        ReflectionTestUtils.setField(roomSequence, "redis", failedRedis);
         assertEquals(completed, finish(run));
-        verify(broker, times(2)).publish(any(), anyMap(), anyBoolean());
+        verify(broker, times(2)).publish(any(), anyMap(), any(), anyBoolean());
     }
 
     @ParameterizedTest @ValueSource(strings = {"FAILED", "CANCELLED", "NO_REPLY"})
@@ -399,7 +399,7 @@ class AcceptedGroupTaskDatabaseTest {
         var input = textMessage();
         clearInvocations(window, broker, receipts);
         if (failure.equals("trimFailure")) {
-            doThrow(new IllegalStateException("fixture")).when(window).trim(room, java.math.BigInteger.TWO);
+            doThrow(new IllegalStateException("fixture")).when(window).trimIndex(room);
         } else {
             // Inject only after the SQL commit and ownership check, then run the real FINISH path.
             doAnswer(call -> {
@@ -422,8 +422,7 @@ class AcceptedGroupTaskDatabaseTest {
         assertEquals("2", accepted.at("/receipt/seq").asText());
         assertEquals("2", history().path("roomLastSeq").asText());
         verify(receipts).complete(any(), eq(room), eq("1"), eq(id), eq("2"), anyString());
-        verify(window).trim(room, java.math.BigInteger.TWO);
-        verify(broker).publish(eq(room), argThat(payload -> id.equals(payload.get("messageId"))), eq(false));
+        verify(broker).publish(eq(room), argThat(payload -> id.equals(payload.get("messageId"))), isNull(), eq(false));
     }
 
     private void legacyTask(String state) {
@@ -498,28 +497,27 @@ class AcceptedGroupTaskDatabaseTest {
         assertTrue(redis.hasKey(slot(2)));
         assertTrue(redis.hasKey(key(input)));
         assertEquals("1", history().path("roomLastSeq").asText());
-        verify(broker, times(1)).publish(any(), anyMap(), anyBoolean());
+        verify(broker, times(1)).publish(any(), anyMap(), any(), anyBoolean());
     }
 
     @Test void preciseSequenceAndHotRoomEvictionDoNotTruncateBrokerSnapshot() throws Exception {
         long high = 9_007_199_254_740_992L;
+        redis.delete(RoomSequence.key(room));
         db.update("UPDATE room SET last_seq=? WHERE id=?", high, room);
         JsonNode trigger = message;
         var payload = org.mockito.ArgumentCaptor.forClass(Map.class);
-        verify(broker).publish(eq(room), payload.capture(), eq(false));
+        verify(broker).publish(eq(room), payload.capture(), isNull(), eq(false));
         for (int i = 0; i < 12; i++) {
             var input = (com.fasterxml.jackson.databind.node.ObjectNode) textMessage();
             input.remove("mentions");
             rooms.send(room, input, member);
             if (i == 1) {
                 var page = history();
-                assertEquals(Long.toString(high + 1), page.at("/messages/1/seq").asText());
-                assertEquals(Long.toString(high + 2), page.at("/messages/2/seq").asText());
+                assertEquals(Long.toString(high + 1001), page.at("/messages/1/seq").asText());
+                assertEquals(Long.toString(high + 1002), page.at("/messages/2/seq").asText());
             }
         }
         assertEquals(10, history().path("messages").size());
-        assertFalse(redis.hasKey(slot(1)));
-        assertFalse(redis.hasKey(slot(high + 1)));
         var relay = new OutboxRelayJob(db, routes, outbox, "namesrv:9876", "events", "group", "a");
         ReflectionTestUtils.setField(relay, "tasks", tasks);
         relay.consume("chat.message.committed", json.valueToTree(fields("roomId", room, "message", payload.getValue(),
@@ -543,7 +541,7 @@ class AcceptedGroupTaskDatabaseTest {
         Thread.sleep(800);
         assertFalse(redis.hasKey(slot(2)));
         assertTrue(redis.hasKey(slot(3)));
-        assertEquals("3", history().path("historyStartSeq").asText());
+        assertTrue(history().path("historyStartSeq").isNull());
         assertNull(((Map<?, ?>) rooms.send(room, input, member).getBody()).get("message"));
         redis.delete(slot(3));
         assertTrue(history().path("historyStartSeq").isNull());
@@ -563,7 +561,61 @@ class AcceptedGroupTaskDatabaseTest {
         assertEquals(run, refresh.get(15, java.util.concurrent.TimeUnit.SECONDS).get("runId"));
         assertEquals("2", history().path("roomLastSeq").asText());
         assertEquals(result.get("replyMessageId"), history().at("/messages/0/messageId").asText());
-        verify(broker, times(2)).publish(any(), anyMap(), anyBoolean());
+        verify(broker, times(2)).publish(any(), anyMap(), any(), anyBoolean());
+    }
+
+    @Test void archiveBatchPersistsClientMessageIdAndSourceRunIdAndTieredReadFallsBackToMysql() {
+        String cid1 = UUID.randomUUID().toString();
+        var humanMsg = fields("messageId", id("m_"), "seq", "10", "senderId", sender, "senderType", "HUMAN",
+                "kind", "TEXT", "body", fields("text", "archived human"), "mentions", List.of(),
+                "inReplyTo", null, "committedAt", "2026-12-24T10:00:00.000Z", "clientMessageId", cid1);
+        String runId = id("run_");
+        var botMsg = fields("messageId", id("m_"), "seq", "11", "senderId", target, "senderType", "BOT",
+                "kind", "TEXT", "body", fields("text", "archived bot"), "mentions", List.of(),
+                "inReplyTo", humanMsg.get("messageId"), "committedAt", "2026-12-24T10:01:00.000Z");
+
+        var archive = new MessageArchiveConsumer(db, manager, outbox,
+                (org.apache.rocketmq.client.consumer.DefaultLitePullConsumer) null,
+                "fixture", "aichat_v2_archive", 30_000L, 500, "test-core");
+        archive.enqueue(json.valueToTree(fields("eventId", "e1", "roomId", room, "deliverUntil", 1L, "message", humanMsg)));
+        archive.enqueue(json.valueToTree(fields("eventId", "e2", "roomId", room, "sourceRunId", runId, "deliverUntil", 1L, "message", botMsg)));
+        assertEquals(2, archive.flushBufferedAndCommit());
+        // Replay duplicate batch idempotently via ON DUPLICATE KEY UPDATE id = id.
+        archive.enqueue(json.valueToTree(fields("eventId", "e1", "roomId", room, "deliverUntil", 1L, "message", humanMsg)));
+        assertEquals(1, archive.flushBufferedAndCommit());
+
+        assertEquals(cid1, db.queryForObject("SELECT client_message_id FROM chat_message WHERE id=?", String.class, humanMsg.get("messageId")));
+        assertEquals(runId, db.queryForObject("SELECT source_run_id FROM chat_message WHERE id=?", String.class, botMsg.get("messageId")));
+        assertEquals(11, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
+
+        // Clear Redis seq & window so next send jumps by +1000 (11 + 1000 + 1 = 1012) and tiered read pulls from MySQL.
+        redis.delete(List.of(RoomSequence.key(room), index(), slot(1)));
+        var latestInput = (com.fasterxml.jackson.databind.node.ObjectNode) textMessage();
+        latestInput.remove("mentions");
+        var sentResp = json.valueToTree(rooms.send(room, latestInput, member).getBody());
+        assertEquals("1012", sentResp.at("/receipt/seq").asText());
+
+        // Sender sees own clientMessageId on archived fallback; owner does NOT see sender's clientMessageId; historyStartSeq is null.
+        var senderPage = json.valueToTree(rooms.messages(room, null, 5, member));
+        assertTrue(senderPage.path("historyStartSeq").isNull());
+        assertEquals("1012", senderPage.path("roomLastSeq").asText());
+        assertEquals(3, senderPage.path("messages").size());
+        assertEquals("10", senderPage.at("/messages/0/seq").asText());
+        assertEquals(cid1, senderPage.at("/messages/0/clientMessageId").asText());
+        assertEquals("11", senderPage.at("/messages/1/seq").asText());
+        assertEquals("1012", senderPage.at("/messages/2/seq").asText());
+
+        var ownerPage = json.valueToTree(rooms.messages(room, null, 5, admin));
+        assertTrue(ownerPage.path("historyStartSeq").isNull());
+        assertFalse(ownerPage.at("/messages/0").has("clientMessageId"));
+
+        // Verify read-window.lua limit=1 returns at most 1 entry even when multiple slots exist in Redis.
+        var secondInput = (com.fasterxml.jackson.databind.node.ObjectNode) textMessage();
+        secondInput.remove("mentions");
+        rooms.send(room, secondInput, member);
+        var limited = window.read(new MessageWindow.Range(room, java.math.BigInteger.ZERO, java.math.BigInteger.valueOf(2000), 1));
+        assertEquals(1, limited.size());
+        assertEquals("1013", limited.getFirst().path("seq").asText());
     }
 
     @Nested

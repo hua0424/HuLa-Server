@@ -63,6 +63,14 @@ class InternalCoreController {
         return fields("ok", true);
     }
 
+    @PostMapping("/internal/v2/core/host/run-progress")
+    Map<String, Object> runProgress(@RequestBody JsonNode input, HttpServletRequest request) {
+        routes.authorizeInternal(request);
+        var conn = hostConnection(input);
+        tasks.progress(conn, input.path("payload"));
+        return fields("ok", true);
+    }
+
     @PostMapping("/internal/v2/core/host/catalog-report")
     Map<String, Object> catalogReport(@RequestBody JsonNode input, HttpServletRequest request) {
         routes.authorizeInternal(request);

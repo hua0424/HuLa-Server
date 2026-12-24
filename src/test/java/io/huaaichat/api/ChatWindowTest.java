@@ -39,9 +39,12 @@ class ChatWindowTest {
         assertNull(page(List.of(), "u", none, upper, 1).start());
         assertNull(page(List.of(row(17)), "u", none, upper, 1).start());
         var gap = page(List.of(row(18), row(16)), "u", none, upper, 2);
-        assertEquals("18", gap.start());
+        assertNull(gap.start());
         assertEquals("16", gap.messages().getFirst().path("seq").asText());
         assertFalse(gap.messages().getLast().has("clientMessageId"));
+        var fallback = page(List.of(row(18), row(17)), "u", none, upper, 2, true);
+        assertNull(fallback.start());
+        assertEquals(2, fallback.messages().size());
         var filtered = page(List.of(row(18), row(17), row(16)), "u", Set.of("u17"), upper, 2);
         assertEquals("16", filtered.start());
         assertEquals(2, filtered.messages().size());
