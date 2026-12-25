@@ -68,8 +68,11 @@ class AcceptedGroupTaskDatabaseTest {
     private final SendReceipts receipts = spy(new SendReceipts(redis, outbox, 86400));
     private final RoomMembersCache roomMembers = new RoomMembersCache(db, redis, json);
     private final RoomSequence roomSequence = new RoomSequence(redis, db);
+    private final ObjectStoragePort storage = mock(ObjectStoragePort.class);
+    private final AttachmentService attachmentService = new AttachmentService(db, storage, 3600);
+    private final MessageSender messageSender = new MessageSender(db, attachmentService, window, roomSequence);
     private final BotTasks tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy, roomMembers, roomSequence);
-    private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers, roomSequence);
+    private final DirectRoomsController rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers, roomSequence, messageSender);
     private final GroupRoomsController groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy, roomMembers, roomSequence);
     private JsonNode message, ack;
     private String delivery;
@@ -199,35 +202,35 @@ class AcceptedGroupTaskDatabaseTest {
     }
 
     @Test void acceptedFileIsReadableByHostUntilCompletionAfterSenderRemoval() throws IOException {
-        var storage = mock(ObjectStoragePort.class);
-        var files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
+        var files = new AttachmentsController(db, humans, storage, attachmentService, policy);
         ReflectionTestUtils.setField(files, "hosts", instances);
         ReflectionTestUtils.setField(files, "tasks", tasks);
         String file = id("att_");
         byte[] bytes = "input".getBytes(StandardCharsets.UTF_8);
-        when(storage.getObject(ATTACHMENTS, file)).thenReturn(new ByteArrayInputStream(bytes));
+        when(storage.statObject(ObjectStoragePort.Area.STAGING, file))
+                .thenReturn(new ObjectStoragePort.ObjectStat(bytes.length, "text/plain"));
+        when(storage.presignGet(eq(ATTACHMENTS), eq(file), any(), anyMap())).thenReturn("https://oss.test/get/" + file);
         db.update("""
                 INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,content_type,
-                  byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
-                VALUES (?,?,?,?,1,'input.txt','text/plain',?,?,'UPLOADED',
-                  UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL 1 HOUR,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                """, file, ATTACHMENTS.key(file), room, sender, bytes.length, hash("input"));
+                  byte_size,state,upload_by,uploaded_at,expires_at,created_at,updated_at)
+                VALUES (?,?,?,?,1,'input.txt','text/plain',?,'PENDING',
+                  UTC_TIMESTAMP(3)+INTERVAL 15 MINUTE,NULL,NULL,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                """, file, ATTACHMENTS.key(file), room, sender, bytes.length);
         send(json.valueToTree(fields("clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
                 "kind", "FILE", "body", fields("attachmentId", file), "mentions", List.of(target))));
         kick();
+        clearInvocations(storage);
         host.setMethod("HEAD");
         var head = files.hostContent(delivery, file, host);
         assertEquals(200, head.getStatusCode().value());
         assertEquals(bytes.length, head.getHeaders().getContentLength());
-        verify(storage).statObject(ATTACHMENTS, file);
+        verifyNoInteractions(storage);
 
         String run = acknowledge();
         host.setMethod("GET");
         var get = files.hostContent(delivery, file, host);
-        assertEquals(200, get.getStatusCode().value());
-        var output = new ByteArrayOutputStream();
-        get.getBody().writeTo(output);
-        assertArrayEquals(bytes, output.toByteArray());
+        assertEquals(302, get.getStatusCode().value());
+        assertEquals("https://oss.test/get/" + file, get.getHeaders().getFirst("Location"));
 
         var completed = finish(run);
         assertEquals("COMPLETED", completed.get("state"));
@@ -652,8 +655,7 @@ class AcceptedGroupTaskDatabaseTest {
     }
 
     @Test void groupBlockKeepsAllGroupVisibilityWhileDirectAndInvitesStayBlocked() throws Exception {
-        var storage = mock(ObjectStoragePort.class);
-        var files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
+        var files = new AttachmentsController(db, humans, storage, attachmentService, policy);
         var contacts = new ContactsController(db, humans, outbox, new GroupChanges(db, outbox));
         var pair = ContactsController.Pair.of(owner, sender);
         String directRoom = null;
@@ -673,14 +675,17 @@ class AcceptedGroupTaskDatabaseTest {
 
             // Upload and bind an attachment in DIRECT before blocking.
             byte[] data = "secret".getBytes(StandardCharsets.UTF_8);
-            when(storage.getObject(ATTACHMENTS, directAtt)).thenReturn(new ByteArrayInputStream(data));
-            when(storage.getObject(ATTACHMENTS, groupAtt)).thenReturn(new ByteArrayInputStream(data));
+            when(storage.statObject(ObjectStoragePort.Area.STAGING, directAtt))
+                    .thenReturn(new ObjectStoragePort.ObjectStat(data.length, "text/plain"));
+            when(storage.statObject(ObjectStoragePort.Area.STAGING, groupAtt))
+                    .thenReturn(new ObjectStoragePort.ObjectStat(data.length, "text/plain"));
+            when(storage.presignGet(eq(ATTACHMENTS), anyString(), any(), anyMap())).thenReturn("https://oss.test/get");
             db.update("""
                     INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,content_type,
-                      byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
-                    VALUES (?,?,?,?,1,'direct.txt','text/plain',?,?,'UPLOADED',
-                      UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL 1 HOUR,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                    """, directAtt, ATTACHMENTS.key(directAtt), directRoom, sender, data.length, hash("secret"));
+                      byte_size,state,upload_by,uploaded_at,expires_at,created_at,updated_at)
+                    VALUES (?,?,?,?,1,'direct.txt','text/plain',?,'PENDING',
+                      UTC_TIMESTAMP(3)+INTERVAL 15 MINUTE,NULL,NULL,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """, directAtt, ATTACHMENTS.key(directAtt), directRoom, sender, data.length);
             rooms.send(directRoom, json.valueToTree(fields(
                     "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
                     "kind", "FILE", "body", fields("attachmentId", directAtt))), member);
@@ -721,10 +726,10 @@ class AcceptedGroupTaskDatabaseTest {
             db.update("INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,NOW(3))", sender, target);
             db.update("""
                     INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,content_type,
-                      byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
-                    VALUES (?,?,?,?,1,'group.txt','text/plain',?,?,'UPLOADED',
-                      UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL 1 HOUR,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                    """, groupAtt, ATTACHMENTS.key(groupAtt), room, sender, data.length, hash("secret"));
+                      byte_size,state,upload_by,uploaded_at,expires_at,created_at,updated_at)
+                    VALUES (?,?,?,?,1,'group.txt','text/plain',?,'PENDING',
+                      UTC_TIMESTAMP(3)+INTERVAL 15 MINUTE,NULL,NULL,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """, groupAtt, ATTACHMENTS.key(groupAtt), room, sender, data.length);
             var groupFileSent = json.valueToTree(rooms.send(room, json.valueToTree(fields(
                     "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
                     "kind", "FILE", "body", fields("attachmentId", groupAtt))), member).getBody());
@@ -740,7 +745,7 @@ class AcceptedGroupTaskDatabaseTest {
             assertEquals(2L, groupItem.path("visibleUnreadCount").asLong());
 
             admin.setMethod("GET");
-            assertEquals(200, files.content(groupAtt, admin).getStatusCode().value());
+            assertEquals(302, files.content(groupAtt, admin).getStatusCode().value());
 
             // Archive seq=1 into MySQL and clear Redis slot(1) so owner reads blocked sender's archived message via tiered fallback.
             db.update("""
@@ -806,8 +811,7 @@ class AcceptedGroupTaskDatabaseTest {
         db.update("UPDATE room_member SET nickname_in_room='群昵称Bot' WHERE room_id=? AND user_id=?", room, target);
         db.update("UPDATE room_member SET nickname_in_room='群昵称Owner' WHERE room_id=? AND user_id=?", room, owner);
 
-        var storage = mock(ObjectStoragePort.class);
-        var files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
+        var files = new AttachmentsController(db, humans, storage, attachmentService, policy);
         ReflectionTestUtils.setField(files, "hosts", instances);
         ReflectionTestUtils.setField(files, "tasks", tasks);
         var configStore = new SystemConfigStore(db, redis, json);
@@ -815,14 +819,19 @@ class AcceptedGroupTaskDatabaseTest {
 
         // 1. Owner sends an IMAGE message (seq 2, unarchived in chat_message) in the group.
         String quotedAtt = id("att_");
-        byte[] imgBytes = "real-png-data".getBytes(StandardCharsets.UTF_8);
-        when(storage.getObject(ATTACHMENTS, quotedAtt)).thenReturn(new ByteArrayInputStream(imgBytes));
+        byte[] imgBytes = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4};
+        when(storage.statObject(ObjectStoragePort.Area.STAGING, quotedAtt))
+                .thenReturn(new ObjectStoragePort.ObjectStat(imgBytes.length, "image/png"));
+        when(storage.getRange(ObjectStoragePort.Area.STAGING, quotedAtt, 0L, 12L))
+                .thenAnswer(inv -> new ByteArrayInputStream(imgBytes));
+        when(storage.presignGet(eq(ATTACHMENTS), eq(quotedAtt), any(), anyMap()))
+                .thenReturn("https://oss.test/get/" + quotedAtt);
         db.update("""
                 INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,content_type,
-                  byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
-                VALUES (?,?,?,?,1,'diagram.png','image/png',?,?,'UPLOADED',
-                  UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL 1 HOUR,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                """, quotedAtt, ATTACHMENTS.key(quotedAtt), room, owner, imgBytes.length, hash("real-png-data"));
+                  byte_size,state,upload_by,uploaded_at,expires_at,created_at,updated_at)
+                VALUES (?,?,?,?,1,'diagram.png','image/png',?,'PENDING',
+                  UTC_TIMESTAMP(3)+INTERVAL 15 MINUTE,NULL,NULL,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                """, quotedAtt, ATTACHMENTS.key(quotedAtt), room, owner, imgBytes.length);
         var imgResp = json.valueToTree(rooms.send(room, json.valueToTree(fields(
                 "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
                 "kind", "IMAGE", "body", fields("attachmentId", quotedAtt))), admin).getBody());
@@ -850,13 +859,11 @@ class AcceptedGroupTaskDatabaseTest {
             assertEquals(quotedMsgId, ctx.at("/quotedMessage/messageId").asText());
             assertEquals("diagram.png", ctx.at("/quotedMessage/body/fileName").asText());
 
-            // 4. Host can download the quoted unarchived attachment via hostContent() (200 OK).
+            // 4. Host can download the quoted unarchived attachment via hostContent() (302 Presigned GET).
             host.setMethod("GET");
             var download = files.hostContent(delivery, quotedAtt, host);
-            assertEquals(200, download.getStatusCode().value());
-            var out = new ByteArrayOutputStream();
-            download.getBody().writeTo(out);
-            assertArrayEquals(imgBytes, out.toByteArray());
+            assertEquals(302, download.getStatusCode().value());
+            assertEquals("https://oss.test/get/" + quotedAtt, download.getHeaders().getFirst("Location"));
 
             // 5. Expired visible attachment returns 410 ATTACHMENT_EXPIRED.
             db.update("UPDATE attachment SET expires_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE id=?", quotedAtt);

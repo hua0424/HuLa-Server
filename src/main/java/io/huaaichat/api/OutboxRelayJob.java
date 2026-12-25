@@ -252,14 +252,7 @@ class OutboxRelayJob implements SmartLifecycle {
         if (tag.equals("chat.message.committed")) {
             JsonNode data = event.path("message");
             if (!data.hasNonNull("messageId") || !data.hasNonNull("senderId") || !data.hasNonNull("seq")
-                    || !data.path("body").isObject() || data.path("body").isEmpty()) return;
-            var body = data.path("body");
-            boolean complete = switch (data.path("kind").asText()) {
-                case "TEXT" -> body.path("text").isTextual() && !body.path("text").asText().isEmpty();
-                case "IMAGE", "FILE" -> body.path("attachmentId").isTextual();
-                default -> false;
-            };
-            if (!complete) return;
+                    || !MessageBody.isComplete(data.path("kind").textValue(), data.path("body"))) return;
             String sender = data.path("senderId").asText();
             String room = event.path("roomId").asText();
             BigInteger messageSeq = sequence(data.path("seq").asText());
@@ -268,6 +261,10 @@ class OutboxRelayJob implements SmartLifecycle {
                 String actor = member.userId();
                 ObjectNode view = data.deepCopy();
                 if (!actor.equals(sender)) view.remove("clientMessageId");
+                JsonNode sanitized = MessageBody.sanitizeForOutput(view.path("kind").asText(), view.path("body"), null);
+                if (sanitized != view.path("body")) {
+                    view.set("body", sanitized);
+                }
                 routes.deliver(eventId, actor, null, "chat.message",
                         outbox.parse(outbox.encode(fields("roomId", room, "memberEpoch", member.memberEpoch(),
                                 "message", view))), batches);

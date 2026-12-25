@@ -233,7 +233,7 @@ class BotContextAssemblerTest {
         assertThat(body.path("fileName").asText()).isEqualTo("arch.png");
         assertThat(body.path("contentType").asText()).isEqualTo("image/png");
         assertThat(body.path("byteSize").asLong()).isEqualTo(4096L);
-        assertThat(body.path("sha256").asText()).hasSize(64);
+        assertThat(body.has("sha256")).isFalse();
         assertThat(body.path("expiresAt").asText()).isEqualTo("2026-12-28T01:00:00.000Z");
 
         // Direct chat must NOT query chat_message history pages or room_member nicknames.

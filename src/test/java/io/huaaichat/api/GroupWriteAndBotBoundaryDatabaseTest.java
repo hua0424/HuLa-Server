@@ -1,5 +1,6 @@
 package io.huaaichat.api;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.huaaichat.attachment.ObjectStoragePort;
 import org.junit.jupiter.api.AfterEach;
@@ -56,13 +57,15 @@ class GroupWriteAndBotBoundaryDatabaseTest {
     private final RoomMembersCache roomMembers = new RoomMembersCache(db, redis, json);
     private final RoomSequence roomSequence = new RoomSequence(redis, db);
     private final ObjectStoragePort storage = mock(ObjectStoragePort.class);
+    private final AttachmentService attachmentService = new AttachmentService(db, storage, 3600);
+    private final MessageSender messageSender = new MessageSender(db, attachmentService, window, roomSequence);
     private final GroupChanges changes = new GroupChanges(db, outbox);
     private final AccountController accounts = new AccountController(db, sessions, mock(ApplicationEventPublisher.class), avatars, true);
     private final Hosts hosts = spy(new Hosts(db, sessions, routes, mock(ApplicationEventPublisher.class), outbox));
     private final GroupRoomsController groups = new GroupRoomsController(db, sessions, changes, avatars, policy, roomMembers, roomSequence);
     private final Bots bots = new Bots(db, sessions, avatars, hosts, groups);
-    private final DirectRoomsController directRooms = new DirectRoomsController(db, sessions, outbox, manager, window, receipts, policy, roomMembers, roomSequence);
-    private final AttachmentsController attachments = new AttachmentsController(db, sessions, storage, manager, "3600", policy);
+    private final DirectRoomsController directRooms = new DirectRoomsController(db, sessions, outbox, manager, window, receipts, policy, roomMembers, roomSequence, messageSender);
+    private final AttachmentsController attachments = new AttachmentsController(db, sessions, storage, attachmentService, policy);
     private final BotTasks tasks = new BotTasks(db, routes, sessions, hosts, outbox, redis, window, policy, roomMembers, roomSequence);
 
     private final List<String> createdUsers = new ArrayList<>();
@@ -77,7 +80,10 @@ class GroupWriteAndBotBoundaryDatabaseTest {
         ReflectionTestUtils.setField(attachments, "hosts", hosts);
         ReflectionTestUtils.setField(attachments, "tasks", tasks);
         when(broker.publish(anyString(), anyMap(), any(), anyBoolean())).thenReturn(true);
-        when(storage.getObject(any(), anyString())).thenAnswer(inv -> new ByteArrayInputStream("hello-file".getBytes(StandardCharsets.UTF_8)));
+        when(storage.presignPut(any(), anyString(), anyLong(), anyString(), any())).thenReturn("https://oss.test/put");
+        when(storage.presignGet(any(), anyString(), any(), anyMap())).thenReturn("https://oss.test/get");
+        when(storage.statObject(eq(ObjectStoragePort.Area.STAGING), anyString()))
+                .thenReturn(new ObjectStoragePort.ObjectStat("hello-file".getBytes(StandardCharsets.UTF_8).length, "text/plain"));
     }
 
     @AfterEach void cleanUp() {
@@ -162,18 +168,8 @@ class GroupWriteAndBotBoundaryDatabaseTest {
                 """, roomId, userId, role);
     }
 
-    private MockHttpServletRequest multipartFile(String userId, String filename, byte[] bytes) {
-        String boundary = "----Boundary619Test";
-        byte[] payload = ("--" + boundary + "\r\n"
-                + "Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n"
-                + "Content-Type: text/plain\r\n\r\n"
-                + new String(bytes, StandardCharsets.UTF_8) + "\r\n"
-                + "--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
-        var req = auth(userId);
-        req.setMethod("POST");
-        req.setContentType("multipart/form-data; boundary=" + boundary);
-        req.setContent(payload);
-        return req;
+    private JsonNode presignBody(String filename, long byteSize) {
+        return json.valueToTree(fields("fileName", filename, "contentType", "text/plain", "byteSize", byteSize));
     }
 
     private static void assertProblem(int status, String code, org.junit.jupiter.api.function.Executable action) {
@@ -195,8 +191,8 @@ class GroupWriteAndBotBoundaryDatabaseTest {
         addMemberDirect(roomId, admin, "ADMIN");
         addMemberDirect(roomId, member, "MEMBER");
 
-        // Owner uploads and sends a FILE message before muting so member can read & download while muted.
-        var uploaded = attachments.upload(roomId, multipartFile(owner, "notes.txt", "hello-file".getBytes(StandardCharsets.UTF_8)));
+        // Owner presigns and sends a FILE message before muting so member can read & download while muted.
+        var uploaded = attachments.presign(roomId, presignBody("notes.txt", "hello-file".getBytes(StandardCharsets.UTF_8).length), ownerReq);
         assertEquals(201, uploaded.getStatusCode().value());
         String attachmentId = json.valueToTree(uploaded.getBody()).at("/attachmentId").asText();
         var fileMsg = directRooms.send(roomId, json.valueToTree(fields(
@@ -216,7 +212,7 @@ class GroupWriteAndBotBoundaryDatabaseTest {
                 "body", fields("text", "dnd-can-speak"))), memberReq);
         assertEquals(201, dndSend.getStatusCode().value());
 
-        // Enable allMuted: MEMBER is blocked on both text send and attachment upload with 403 ROOM_MUTED;
+        // Enable allMuted: MEMBER is blocked on both text send and attachment presign with 403 ROOM_MUTED;
         // ADMIN and OWNER can still speak and upload.
         tx.executeWithoutResult(s -> groups.update(roomId, json.valueToTree(fields("allMuted", true)), ownerReq));
         assertProblem(403, "ROOM_MUTED", () -> directRooms.send(roomId, json.valueToTree(fields(
@@ -224,8 +220,7 @@ class GroupWriteAndBotBoundaryDatabaseTest {
                 "memberEpoch", "1",
                 "kind", "TEXT",
                 "body", fields("text", "blocked-by-room-mute"))), memberReq));
-        assertProblem(403, "ROOM_MUTED", () -> attachments.upload(roomId,
-                multipartFile(member, "nope.txt", "blocked".getBytes(StandardCharsets.UTF_8))));
+        assertProblem(403, "ROOM_MUTED", () -> attachments.presign(roomId, presignBody("nope.txt", 7), memberReq));
 
         var adminSend = directRooms.send(roomId, json.valueToTree(fields(
                 "clientMessageId", UUID.randomUUID().toString(),
@@ -242,8 +237,7 @@ class GroupWriteAndBotBoundaryDatabaseTest {
                 "memberEpoch", "1",
                 "kind", "TEXT",
                 "body", fields("text", "double-muted-member"))), memberReq));
-        assertProblem(403, "MEMBER_MUTED", () -> attachments.upload(roomId,
-                multipartFile(member, "nope2.txt", "blocked".getBytes(StandardCharsets.UTF_8))));
+        assertProblem(403, "MEMBER_MUTED", () -> attachments.presign(roomId, presignBody("nope2.txt", 7), memberReq));
         assertProblem(403, "MEMBER_MUTED", () -> directRooms.send(roomId, json.valueToTree(fields(
                 "clientMessageId", UUID.randomUUID().toString(),
                 "memberEpoch", "1",
@@ -263,7 +257,7 @@ class GroupWriteAndBotBoundaryDatabaseTest {
         var downloadReq = auth(member);
         downloadReq.setMethod("GET");
         var downloadResp = attachments.content(attachmentId, downloadReq);
-        assertEquals(200, downloadResp.getStatusCode().value());
+        assertEquals(302, downloadResp.getStatusCode().value());
 
         tx.executeWithoutResult(s -> groups.nickname(roomId, json.valueToTree(fields(
                 "memberEpoch", "1", "nicknameInRoom", "QuietNick")), memberReq));

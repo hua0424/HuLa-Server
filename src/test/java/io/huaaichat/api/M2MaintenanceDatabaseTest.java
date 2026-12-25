@@ -32,6 +32,7 @@ class M2MaintenanceDatabaseTest {
         String actor = "u_" + batch;
         String room = "r_" + batch;
         String old = "att_" + batch;
+        String pendingAtt = "att_p_" + batch;
         String terminal = "ri_" + batch;
         String notice = "n_" + batch;
         String pending = "ri_p_" + batch;
@@ -51,10 +52,17 @@ class M2MaintenanceDatabaseTest {
         try {
             db.update("""
                     INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,
-                      content_type,byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
-                    VALUES (?,?,?,?,1,'sample.bin','application/octet-stream',1,REPEAT('0',64),'UPLOADED',?,?,?,?)
+                      content_type,byte_size,state,uploaded_at,expires_at,created_at,updated_at)
+                    VALUES (?,?,?,?,1,'sample.bin','application/octet-stream',1,'UPLOADED',?,?,?,?)
                     """, old, ATTACHMENTS.key(old), room, actor, Timestamp.from(now.toInstant().minus(72, ChronoUnit.HOURS)),
                     now, now, now);
+            // Expired PENDING row must NOT be scanned or deleted by ChatMaintenance (staging/ cleaned by OSS Lifecycle).
+            db.update("""
+                    INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,
+                      content_type,byte_size,state,upload_by,uploaded_at,expires_at,created_at,updated_at)
+                    VALUES (?,?,?,?,1,'pending.bin','application/octet-stream',1,'PENDING',?,NULL,NULL,?,?)
+                    """, pendingAtt, ATTACHMENTS.key(pendingAtt), room, actor,
+                    Timestamp.from(now.toInstant().minus(2, ChronoUnit.HOURS)), now, now);
             db.update("""
                     INSERT INTO room_invite(id,room_id,inviter_id,invitee_id,status,decided_at,created_at,updated_at)
                     VALUES (?,?,?,?,'DECLINED',?,?,?),(?,?,?,?,'PENDING',NULL,?,?)
@@ -94,8 +102,10 @@ class M2MaintenanceDatabaseTest {
             assertThat(state(old)).isEqualTo("UPLOADED");
             maintenance.cleanupAttachments(after);
             assertThat(state(old)).isEqualTo("DELETED");
+            assertThat(state(pendingAtt)).isEqualTo("PENDING");
             maintenance.cleanupAttachments(after);
             verify(storage, times(2)).deleteObject(ATTACHMENTS, old);
+            verify(storage, never()).deleteObject(any(), eq(pendingAtt));
 
             maintenance.clean(Timestamp.from(now.toInstant().minusMillis(1)));
             assertThat(db.queryForList("SELECT id FROM notification WHERE id=?", notice)).hasSize(1);
@@ -119,7 +129,7 @@ class M2MaintenanceDatabaseTest {
                     unrelatedContactNotice, unrelatedInviteNotice);
             db.update("DELETE FROM contact_request WHERE id=?", contact);
             db.update("DELETE FROM room_invite WHERE id IN (?,?)", terminal, pending);
-            db.update("DELETE FROM attachment WHERE id=?", old);
+            db.update("DELETE FROM attachment WHERE id IN (?,?)", old, pendingAtt);
             db.update("DELETE FROM room WHERE id=?", room);
         }
     }

@@ -65,6 +65,7 @@ class BotAdmissionDatabaseTest {
     private final SendReceipts receipts = spy(new SendReceipts(redis, outbox, 86400));
     private final RoomSequence roomSequence = new RoomSequence(redis, db);
     private final ObjectStoragePort storage = mock(ObjectStoragePort.class);
+    private final AttachmentService attachmentService = new AttachmentService(db, storage, 3600);
     private BotTasks tasks;
     private DirectRoomsController rooms;
     private GroupRoomsController groups;
@@ -73,11 +74,12 @@ class BotAdmissionDatabaseTest {
     private void mode(BotMode mode) {
         var policy = new BotPolicy(mode.name());
         var roomMembers = new RoomMembersCache(db, redis, json);
+        var messageSender = new MessageSender(db, attachmentService, window, roomSequence);
         tasks = new BotTasks(db, routes, humans, instances, outbox, redis, window, policy, roomMembers, roomSequence);
         ReflectionTestUtils.setField(tasks, "transactions", manager);
-        rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers, roomSequence);
+        rooms = new DirectRoomsController(db, humans, outbox, manager, window, receipts, policy, roomMembers, roomSequence, messageSender);
         groups = new GroupRoomsController(db, humans, new GroupChanges(db, outbox), null, policy, roomMembers, roomSequence);
-        files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
+        files = new AttachmentsController(db, humans, storage, attachmentService, policy);
         ReflectionTestUtils.setField(files, "hosts", instances);
         ReflectionTestUtils.setField(files, "tasks", tasks);
         ReflectionTestUtils.setField(rooms, "tasks", tasks);
@@ -201,9 +203,18 @@ class BotAdmissionDatabaseTest {
     private void uploaded() {
         db.update("""
                 INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,content_type,
-                  byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
-                VALUES (?,?,?,?,1,'image.png','image/png',1,?,'UPLOADED',NOW(3),NOW(3)+INTERVAL 1 HOUR,NOW(3),NOW(3))
-                """, file, ATTACHMENTS.key(file), room, sender, hash("x"));
+                  byte_size,state,upload_by,uploaded_at,expires_at,created_at,updated_at)
+                VALUES (?,?,?,?,1,'image.png','image/png',8,'PENDING',NOW(3)+INTERVAL 15 MINUTE,NULL,NULL,NOW(3),NOW(3))
+                """, file, ATTACHMENTS.key(file), room, sender);
+        try {
+            when(storage.statObject(ObjectStoragePort.Area.STAGING, file))
+                    .thenReturn(new ObjectStoragePort.ObjectStat(8L, "image/png"));
+            when(storage.getRange(ObjectStoragePort.Area.STAGING, file, 0L, 8L))
+                    .thenAnswer(inv -> new java.io.ByteArrayInputStream(
+                            new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}));
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private String key(JsonNode message) {
@@ -228,7 +239,7 @@ class BotAdmissionDatabaseTest {
         verifyNoInteractions(broker);
         assertEquals(0, db.queryForObject("SELECT last_seq FROM room WHERE id=?", Integer.class, room));
         assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM bot_task WHERE room_id=?", Integer.class, room));
-        assertEquals("UPLOADED", db.queryForObject("SELECT state FROM attachment WHERE id=?", String.class, file));
+        assertEquals("PENDING", db.queryForObject("SELECT state FROM attachment WHERE id=?", String.class, file));
     }
 
     @ParameterizedTest @ValueSource(strings = {"missing", "inactive", "disabled", "deleted"})
@@ -254,23 +265,22 @@ class BotAdmissionDatabaseTest {
     }
 
     @ParameterizedTest @EnumSource(BotMode.class)
-    void aiUploadAdmissionPrecedesStorage(BotMode mode) {
+    void aiUploadAdmissionPrecedesStorage(BotMode mode) throws IOException {
         mode(mode);
         direct(target);
-        multipart();
+        var presignReq = presignBody();
         if (mode == BotMode.ALL) {
-            assertEquals(201, files.upload(room, member).getStatusCode().value());
+            when(storage.presignPut(any(), anyString(), anyLong(), anyString(), any())).thenReturn("https://oss.test/put");
+            assertEquals(201, files.presign(room, presignReq, member).getStatusCode().value());
         } else {
-            denied(() -> files.upload(room, member));
+            denied(() -> files.presign(room, presignReq, member));
             verifyNoInteractions(storage);
             assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM attachment WHERE room_id=?", Integer.class, room));
         }
     }
 
-    private void multipart() {
-        member.setContentType("multipart/form-data; boundary=test");
-        member.setContent(("--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.txt\"\r\n"
-                + "Content-Type: text/plain\r\n\r\ninput\r\n--test--\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    private JsonNode presignBody() {
+        return json.valueToTree(fields("fileName", "input.txt", "contentType", "text/plain", "byteSize", 5));
     }
 
     @ParameterizedTest @ValueSource(booleans = {true, false})
@@ -279,9 +289,11 @@ class BotAdmissionDatabaseTest {
         if (!group) direct(owner);
         assertEquals(201, rooms.send(room, input("TEXT"), member).getStatusCode().value());
         if (group) assertEquals(201, rooms.send(room, input("TEXT", owner), member).getStatusCode().value());
-        multipart();
-        var upload = json.valueToTree(files.upload(room, member).getBody());
+        when(storage.presignPut(any(), anyString(), anyLong(), anyString(), any())).thenReturn("https://oss.test/put");
+        var upload = json.valueToTree(files.presign(room, presignBody(), member).getBody());
         String attachment = upload.path("attachmentId").asText();
+        when(storage.statObject(ObjectStoragePort.Area.STAGING, attachment))
+                .thenReturn(new ObjectStoragePort.ObjectStat(5L, "text/plain"));
         var message = group ? input("FILE", owner) : input("FILE");
         ((com.fasterxml.jackson.databind.node.ObjectNode) message.get("body")).put("attachmentId", attachment);
         assertEquals(201, rooms.send(room, message, member).getStatusCode().value());
@@ -476,10 +488,10 @@ class BotAdmissionDatabaseTest {
         verify(receipts, times(1)).acquire(any(), any(), any());
         verify(broker, times(1)).publish(any(), any(), any(), anyBoolean());
         member.setMethod("GET");
-        when(storage.getObject(ATTACHMENTS, file)).thenReturn(new java.io.ByteArrayInputStream(new byte[]{42}));
-        var output = new java.io.ByteArrayOutputStream();
-        files.content(file, member).getBody().writeTo(output);
-        assertArrayEquals(new byte[]{42}, output.toByteArray());
+        when(storage.presignGet(eq(ATTACHMENTS), eq(file), any(), anyMap())).thenReturn("https://oss.test/get/" + file);
+        var download = files.content(file, member);
+        assertEquals(302, download.getStatusCode().value());
+        assertEquals("https://oss.test/get/" + file, download.getHeaders().getFirst("Location"));
     }
 
     @Test void zeroBotHostRotatesConnectsAndRefreshesCatalog() {

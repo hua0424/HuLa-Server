@@ -39,6 +39,8 @@ class MessageArchiveConsumer implements SmartLifecycle {
     // so MySQL remains alive for the final shutdown flush.
     static final int SHUTDOWN_PHASE = WebServerGracefulShutdownLifecycle.SMART_LIFECYCLE_PHASE - 2;
     static final String TAG_COMMITTED = "chat.message.committed";
+    static final long DEFAULT_MAX_BATCH_BYTES = 2L * 1024 * 1024;
+    private static final long FIXED_RECORD_OVERHEAD_BYTES = 128L;
 
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
@@ -49,7 +51,10 @@ class MessageArchiveConsumer implements SmartLifecycle {
     private final String pod;
     private final long flushIntervalMs;
     private final int batchSize;
+    private final long maxBatchBytes;
     private final List<ArchiveRecord> buffer = new ArrayList<>();
+    private long bufferedBytes;
+    private boolean flushPending;
     private volatile long windowStartMs;
     private volatile boolean running;
     private Thread worker;
@@ -63,6 +68,7 @@ class MessageArchiveConsumer implements SmartLifecycle {
                            @Value("${aichat.mq.archive-group:aichat_v2_archive}") String group,
                            @Value("${aichat.archive.flush-interval-ms:30000}") long flushIntervalMs,
                            @Value("${aichat.archive.batch-size:500}") int batchSize,
+                           @Value("${aichat.archive.max-batch-bytes:2097152}") long maxBatchBytes,
                            @Value("${aichat.instance.id}") String pod) throws Exception {
         this.db = db;
         this.tx = new TransactionTemplate(transactions);
@@ -71,15 +77,16 @@ class MessageArchiveConsumer implements SmartLifecycle {
         this.topic = topic;
         this.group = group;
         this.pod = pod;
-        if (flushIntervalMs < 1 || batchSize < 1) {
+        if (flushIntervalMs < 1 || batchSize < 1 || maxBatchBytes < 1) {
             throw new IllegalArgumentException("Invalid archive settings");
         }
         this.flushIntervalMs = flushIntervalMs;
         this.batchSize = batchSize;
+        this.maxBatchBytes = maxBatchBytes;
         this.consumer = createConsumer(nameserver, topic, group, batchSize);
     }
 
-    // Package-private constructor for focused unit tests without a live RocketMQ broker.
+    // Package-private constructors for focused unit tests without a live RocketMQ broker.
     MessageArchiveConsumer(JdbcTemplate db,
                            PlatformTransactionManager transactions,
                            Outbox codec,
@@ -88,6 +95,19 @@ class MessageArchiveConsumer implements SmartLifecycle {
                            String group,
                            long flushIntervalMs,
                            int batchSize,
+                           String pod) {
+        this(db, transactions, codec, consumer, topic, group, flushIntervalMs, batchSize, DEFAULT_MAX_BATCH_BYTES, pod);
+    }
+
+    MessageArchiveConsumer(JdbcTemplate db,
+                           PlatformTransactionManager transactions,
+                           Outbox codec,
+                           DefaultLitePullConsumer consumer,
+                           String topic,
+                           String group,
+                           long flushIntervalMs,
+                           int batchSize,
+                           long maxBatchBytes,
                            String pod) {
         this.db = db;
         this.tx = new TransactionTemplate(transactions);
@@ -98,6 +118,7 @@ class MessageArchiveConsumer implements SmartLifecycle {
         this.pod = pod;
         this.flushIntervalMs = Math.max(1L, flushIntervalMs);
         this.batchSize = Math.max(1, batchSize);
+        this.maxBatchBytes = Math.max(1L, maxBatchBytes);
         this.consumer = consumer;
     }
 
@@ -116,7 +137,8 @@ class MessageArchiveConsumer implements SmartLifecycle {
 
     record ArchiveRecord(String id, String roomId, BigInteger seq, String senderId, String senderType,
                          String kind, String bodyJson, String mentionsJson, String inReplyTo,
-                         String sourceRunId, String clientMessageId, LocalDateTime committedAt) {}
+                         String sourceRunId, String clientMessageId, LocalDateTime committedAt,
+                         long estimatedBytes) {}
 
     @Override
     public void start() {
@@ -201,13 +223,18 @@ class MessageArchiveConsumer implements SmartLifecycle {
         List<MessageExt> polled = consumer.poll(waitMs);
         if (polled != null && !polled.isEmpty()) {
             for (MessageExt ext : polled) {
+                ArchiveRecord record;
                 try {
                     JsonNode event = codec.parse(new String(ext.getBody(), StandardCharsets.UTF_8));
-                    enqueue(event);
+                    record = parseEvent(event);
                 } catch (RuntimeException poison) {
                     LOG.error("Archive poison message skipped podUid={} group={} msgId={} queueId={} offset={} error={}",
                             pod, group, ext.getMsgId(), ext.getQueueId(), ext.getQueueOffset(),
                             poison.getClass().getSimpleName());
+                    continue;
+                }
+                if (record != null) {
+                    bufferRecord(record);
                 }
             }
         }
@@ -226,32 +253,70 @@ class MessageArchiveConsumer implements SmartLifecycle {
     synchronized boolean enqueue(JsonNode event) {
         ArchiveRecord record = parseEvent(event);
         if (record == null) return false;
+        bufferRecord(record);
+        return true;
+    }
+
+    private synchronized void bufferRecord(ArchiveRecord record) {
         if (buffer.isEmpty()) {
             windowStartMs = System.currentTimeMillis();
         }
         buffer.add(record);
-        return true;
+        bufferedBytes += record.estimatedBytes();
     }
 
     synchronized boolean shouldFlush(long nowMs) {
         if (buffer.isEmpty()) return false;
-        return buffer.size() >= batchSize || (nowMs - windowStartMs) >= flushIntervalMs;
+        return flushPending || buffer.size() >= batchSize || bufferedBytes >= maxBatchBytes
+                || (nowMs - windowStartMs) >= flushIntervalMs;
     }
 
     synchronized int bufferedCount() {
         return buffer.size();
     }
 
+    synchronized long bufferedBytes() {
+        return bufferedBytes;
+    }
+
     synchronized int flushBufferedAndCommit() {
         if (buffer.isEmpty()) return 0;
-        List<ArchiveRecord> batch = List.copyOf(buffer);
-        flushBatch(batch);
+        flushPending = true;
+        int totalFlushed = 0;
+        while (!buffer.isEmpty()) {
+            int sliceEnd = nextBatchEnd();
+            List<ArchiveRecord> batch = List.copyOf(buffer.subList(0, sliceEnd));
+            long sliceBytes = 0L;
+            for (ArchiveRecord r : batch) {
+                sliceBytes += r.estimatedBytes();
+            }
+            flushBatch(batch);
+            buffer.subList(0, sliceEnd).clear();
+            bufferedBytes = Math.max(0L, bufferedBytes - sliceBytes);
+            totalFlushed += batch.size();
+        }
         if (consumer != null) {
             consumer.commitSync();
         }
-        buffer.clear();
+        flushPending = false;
+        bufferedBytes = 0L;
         windowStartMs = System.currentTimeMillis();
-        return batch.size();
+        return totalFlushed;
+    }
+
+    private int nextBatchEnd() {
+        int count = 0;
+        long bytes = 0L;
+        int limit = Math.min(buffer.size(), batchSize);
+        while (count < limit) {
+            long entryBytes = buffer.get(count).estimatedBytes();
+            if (count > 0 && bytes + entryBytes > maxBatchBytes) {
+                break;
+            }
+            bytes += entryBytes;
+            count++;
+        }
+        return Math.max(1, count);
     }
 
     // Intentionally ignores deliverUntil: archive must never drop messages older than 30 minutes.
@@ -267,7 +332,7 @@ class MessageArchiveConsumer implements SmartLifecycle {
         String committedAtText = data.path("committedAt").textValue();
         JsonNode body = data.path("body");
         if (messageId == null || seqText == null || senderId == null || kind == null
-                || committedAtText == null || !body.isObject() || body.isEmpty()) {
+                || committedAtText == null || !MessageBody.isComplete(kind, body)) {
             return null;
         }
         String senderType = data.path("senderType").isTextual() ? data.path("senderType").asText() : "HUMAN";
@@ -281,8 +346,20 @@ class MessageArchiveConsumer implements SmartLifecycle {
         }
         String clientMessageId = data.path("clientMessageId").textValue();
         LocalDateTime committedAt = LocalDateTime.ofInstant(Instant.parse(committedAtText), ZoneOffset.UTC);
+        long estimatedBytes = estimateUtf8Bytes(messageId, roomId, senderId, senderType, kind,
+                bodyJson, mentionsJson, inReplyTo, sourceRunId, clientMessageId);
         return new ArchiveRecord(messageId, roomId, sequence(seqText), senderId, senderType, kind,
-                bodyJson, mentionsJson, inReplyTo, sourceRunId, clientMessageId, committedAt);
+                bodyJson, mentionsJson, inReplyTo, sourceRunId, clientMessageId, committedAt, estimatedBytes);
+    }
+
+    static long estimateUtf8Bytes(String... values) {
+        long total = FIXED_RECORD_OVERHEAD_BYTES;
+        for (String value : values) {
+            if (value != null) {
+                total += value.getBytes(StandardCharsets.UTF_8).length;
+            }
+        }
+        return total;
     }
 
     void flushBatch(List<ArchiveRecord> records) {

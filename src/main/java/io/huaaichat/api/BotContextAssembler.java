@@ -405,28 +405,23 @@ class BotContextAssembler {
 
     private Map<String, Object> projectMessage(ObjectNode node, Map<String, String> displayNames) {
         String senderId = node.path("senderId").asText();
+        String kind = node.path("kind").asText();
+        JsonNode sanitizedBody = MessageBody.sanitizeForOutput(kind, node.path("body"), json);
         return fields(
                 "messageId", node.path("messageId").asText(),
                 "seq", node.path("seq").asText(),
                 "senderId", senderId,
                 "senderType", node.path("senderType").asText(),
                 "senderDisplayName", displayNames.getOrDefault(senderId, senderId),
-                "kind", node.path("kind").asText(),
-                "body", node.path("body"),
+                "kind", kind,
+                "body", sanitizedBody,
                 "inReplyTo", node.path("inReplyTo").textValue(),
                 "committedAt", node.path("committedAt").asText()
         );
     }
 
     static int messageCharLength(ObjectNode node) {
-        String kind = node.path("kind").asText();
-        JsonNode body = node.path("body");
-        if ("TEXT".equals(kind)) {
-            return Math.max(1, body.path("text").asText("").length());
-        }
-        String fileName = body.path("fileName").asText("");
-        String attachmentId = body.path("attachmentId").asText("");
-        return fileName.length() + attachmentId.length() + 32;
+        return MessageBody.estimateCharLength(node.path("kind").asText(), node.path("body"));
     }
 
     private static BigInteger seqOf(ObjectNode node) {
