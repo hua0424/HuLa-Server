@@ -1105,5 +1105,79 @@ class AcceptedGroupTaskDatabaseTest {
             assertEquals(1, frames("phone", "chat.task.updated").size());
             assertEquals(List.of(), frames("phone", "chat.run.status"));
         }
+
+        @Test void cancelCommitsDigestConflictsLateFinishAndRespectsGroupOwnerAndPushBoundaries() {
+            String botOwner = id("u_");
+            try {
+                // Separate group owner (owner) from bot owner (botOwner) and trigger user (sender).
+                db.update("""
+                        INSERT INTO account(id,username,display_name,account_type,created_at,updated_at)
+                        VALUES (?,?,?,'HUMAN',NOW(3),NOW(3))
+                        """, botOwner, botOwner, botOwner);
+                db.update("""
+                        INSERT INTO room_member(room_id,user_id,role,joined_at,updated_at) VALUES (?,?,'MEMBER',NOW(3),NOW(3))
+                        """, room, botOwner);
+                db.update("UPDATE bot SET owner_id=? WHERE bot_id=?", botOwner, target);
+                redis.delete(RoomMembersCache.key(room));
+                connect(botOwner, "bot-owner-desktop");
+
+                String run = acknowledge();
+                running(run);
+                String messageId = message.path("messageId").asText();
+
+                // Group owner (neither trigger nor bot owner) -> 403.
+                assertEquals(403, assertThrows(Problem.class,
+                        () -> tx.execute(s -> tasks.cancel(owner, room, messageId, target))).status);
+                // Wrong roomId -> 404.
+                assertEquals(404, assertThrows(Problem.class,
+                        () -> tx.execute(s -> tasks.cancel(sender, id("r_"), messageId, target))).status);
+
+                // Non-trigger bot owner cancels RUNNING task -> lean 6-field response, DONE for observers, run.cancel with expectedEpoch=null.
+                clearInvocations(routes);
+                batches.clear();
+                var res = tx.execute(s -> tasks.cancel(botOwner, room, messageId, target));
+                assertEquals(java.util.Set.of("roomId", "messageId", "targetBotId", "state", "stateVersion", "cancelled"), res.keySet());
+                assertEquals("CANCELLED", res.get("state"));
+                assertEquals(true, res.get("cancelled"));
+                assertEquals(4L, res.get("stateVersion"));
+                assertEquals(hash("CANCELLED\n"), db.queryForObject(
+                        "SELECT result_digest FROM bot_task WHERE delivery_id=?", String.class, delivery));
+
+                var payloadCaptor = org.mockito.ArgumentCaptor.forClass(Object.class);
+                verify(routes, times(1)).deliverHost(anyString(), eq(hostId), isNull(), eq("run.cancel"),
+                        payloadCaptor.capture(), anyMap());
+                verify(routes, times(1)).dispatch(anyMap());
+                JsonNode cancelPayload = json.valueToTree(payloadCaptor.getValue());
+                assertEquals(delivery, cancelPayload.path("deliveryId").asText());
+                assertEquals(run, cancelPayload.path("runId").asText());
+
+                // Idempotent second cancel -> 200 cancelled=false, no extra outbox/dispatch.
+                clearInvocations(routes);
+                var again = tx.execute(s -> tasks.cancel(sender, room, messageId, target));
+                assertEquals("CANCELLED", again.get("state"));
+                assertEquals(false, again.get("cancelled"));
+                assertEquals(4L, again.get("stateVersion"));
+                verify(routes, never()).deliverHost(any(), any(), any(), eq("run.cancel"), any(), any());
+                verify(routes, never()).dispatch(anyMap());
+
+                // Relay bot.task.changed: trigger receives chat.task.updated, non-trigger bot owner receives ONLY chat.run.status(DONE).
+                relay(latestChange());
+                assertEquals(1, frames("phone", "chat.task.updated").size());
+                assertEquals("CANCELLED", frames("phone", "chat.task.updated").getFirst().at("/task/state").asText());
+                assertEquals(List.of(), frames("bot-owner-desktop", "chat.task.updated"));
+                assertEquals("DONE", frames("bot-owner-desktop", "chat.run.status").getFirst().path("state").asText());
+
+                // Late COMPLETED result hits SHA256("CANCELLED\n") digest mismatch -> 409 RUN_RESULT_CONFLICT.
+                var conflict = assertThrows(Problem.class, () -> finish(run));
+                assertEquals(409, conflict.status);
+                assertEquals("RUN_RESULT_CONFLICT", conflict.getMessage());
+            } finally {
+                db.update("UPDATE bot SET owner_id=? WHERE bot_id=?", owner, target);
+                db.update("DELETE FROM room_member WHERE room_id=? AND user_id=?", room, botOwner);
+                db.update("DELETE FROM account WHERE id=?", botOwner);
+                redis.delete(List.of(RoomMembersCache.key(room), "aichat:v2:uconns:" + botOwner,
+                        "aichat:v2:conn:" + botOwner + ":bot-owner-desktop"));
+            }
+        }
     }
 }

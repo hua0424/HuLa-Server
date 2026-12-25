@@ -6,11 +6,15 @@ import com.sun.net.httpserver.HttpServer;
 import io.huaaichat.AichatRole;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
@@ -198,5 +202,166 @@ class RunProgressLightPathTest {
             server.stop(0);
             channel.finishAndReleaseAll();
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "waiting_model", "thinking", "responding", "compacting",
+            "run_command", "read_file", "edit_file", "search",
+            "web", "fetch", "subagent", "mcp", "wait", "other"
+    })
+    void emptyTextWithWhitelistedPhasePassesThroughGatewayInternalCoreAndAllMode(String phase) throws Exception {
+        var db = mock(JdbcTemplate.class);
+        var redis = mock(StringRedisTemplate.class);
+        var values = mock(ValueOperations.class);
+        var sets = mock(SetOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        when(redis.opsForSet()).thenReturn(sets);
+        when(values.get("aichat:v2:hconn:h_1")).thenReturn(
+                "{\"routeVersion\":\"1\",\"connectionEpoch\":\"ce_host\",\"podUid\":\"gw-1\"}");
+
+        Map<String, Object> activeTask = new LinkedHashMap<>();
+        activeTask.put("room_id", "r_grp");
+        activeTask.put("message_id", "m_trig_1");
+        activeTask.put("message_seq", BigInteger.valueOf(5));
+        activeTask.put("trigger_user_id", "u_trigger");
+        activeTask.put("target_bot_id", "bot_1");
+        activeTask.put("host_id", "h_1");
+        activeTask.put("state", "RUNNING");
+        when(db.queryForList(contains("FROM bot_task t"), eq("run_1"))).thenReturn(List.of(activeTask));
+
+        var roomMembers = mock(RoomMembersCache.class);
+        when(roomMembers.activeHumans("r_grp")).thenReturn(List.of(
+                new RoomMembersCache.Member("u_trigger", "1", BigInteger.ZERO)));
+        when(sets.members("aichat:v2:uconns:u_trigger")).thenReturn(Set.of("ce_u"));
+        when(values.multiGet(List.of("aichat:v2:conn:u_trigger:ce_u"))).thenReturn(List.of(
+                "{\"sessionId\":\"s_u\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
+
+        var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
+        var coreRoutes = spy(new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class),
+                "core-1", "s3cr3t", "", 2500L, true));
+        doNothing().when(coreRoutes).dispatch(anyMap());
+        var window = mock(MessageWindow.class);
+        var roomSequence = mock(RoomSequence.class);
+        var tasks = new BotTasks(db, coreRoutes, mock(HumanSession.class), mock(Hosts.class),
+                outbox, redis, window, new BotPolicy("ALL"), roomMembers, roomSequence, true);
+        var internalCore = new InternalCoreController(coreRoutes, tasks, mock(Hosts.class));
+
+        // 1. Gateway -> HTTP /internal/v2/core/host/run-progress -> InternalCoreController.runProgress -> BotTasks.progress.
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/internal/v2/core/host/run-progress", exchange -> {
+            JsonNode body = json.readTree(exchange.getRequestBody().readAllBytes());
+            var req = new MockHttpServletRequest("POST", "/internal/v2/core/host/run-progress");
+            req.addHeader("X-Aichat-Internal", exchange.getRequestHeaders().getFirst("X-Aichat-Internal"));
+            var resp = internalCore.runProgress(body, req);
+            byte[] bytes = json.writeValueAsBytes(resp);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        var channel = new EmbeddedChannel();
+        try {
+            var gwRoutes = new ChatRoutes(mock(StringRedisTemplate.class), json, AichatRole.GATEWAY,
+                    null, "gw-1", "s3cr3t", "http://127.0.0.1:" + server.getAddress().getPort(), 2500L, true);
+            var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_host", channel);
+            var frame = json.valueToTree(fields("v", 2, "type", "run.progress",
+                    "payload", fields("runId", "run_1", "chunkSeq", 1, "text", "", "phase", phase)));
+
+            assertThat(gwRoutes.hostFrame(hostConn, frame)).isTrue();
+
+            var batchesCaptor = org.mockito.ArgumentCaptor.forClass(Map.class);
+            verify(coreRoutes, times(1)).dispatch(batchesCaptor.capture());
+            List<Map<String, Object>> gwBatch = (List<Map<String, Object>>) batchesCaptor.getValue().get("gw-1");
+            assertThat(gwBatch).hasSize(1);
+            JsonNode outPayload = json.valueToTree(gwBatch.getFirst().get("frame")).path("payload");
+            Set<String> fieldNames = new HashSet<>();
+            outPayload.fieldNames().forEachRemaining(fieldNames::add);
+            assertThat(fieldNames).containsExactlyInAnyOrder(
+                    "roomId", "triggerMessageId", "botId", "chunkSeq", "text", "phase");
+            assertThat(outPayload.path("text").asText()).isEmpty();
+            assertThat(outPayload.path("phase").asText()).isEqualTo(phase);
+            assertThat(outPayload.has("triggerUserId")).isFalse();
+            assertThat(outPayload.has("botOwnerId")).isFalse();
+            assertThat(outPayload.has("runId")).isFalse();
+            assertThat(outPayload.has("deliveryId")).isFalse();
+
+            // 2. ALL mode direct ChatRoutes.hostFrame -> BotTasks.progress.
+            clearInvocations(coreRoutes);
+            var allRoutes = new ChatRoutes(redis, json, AichatRole.ALL, mock(HumanSession.class),
+                    "all-1", "s3cr3t", "", 2500L, true);
+            ReflectionTestUtils.setField(allRoutes, "tasksOverride", tasks);
+            assertThat(allRoutes.hostFrame(hostConn, frame)).isTrue();
+            verify(coreRoutes, times(1)).dispatch(anyMap());
+
+            // Zero write transaction, no seq allocation, no MessageWindow write, no Outbox append.
+            verifyNoInteractions(roomSequence, window);
+            verify(db, never()).update(anyString(), any(Object[].class));
+            verify(outbox, never()).append(anyString(), anyString(), anyMap());
+        } finally {
+            server.stop(0);
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void invalidOrMissingPhaseWithEmptyTextIsDroppedAndWithNonEmptyTextStripsPhase() {
+        var db = mock(JdbcTemplate.class);
+        var redis = mock(StringRedisTemplate.class);
+        var values = mock(ValueOperations.class);
+        var sets = mock(SetOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        when(redis.opsForSet()).thenReturn(sets);
+        when(values.get("aichat:v2:hconn:h_1")).thenReturn(
+                "{\"routeVersion\":\"1\",\"connectionEpoch\":\"ce_host\",\"podUid\":\"gw-1\"}");
+
+        Map<String, Object> activeTask = new LinkedHashMap<>();
+        activeTask.put("room_id", "r_grp");
+        activeTask.put("message_id", "m_trig_1");
+        activeTask.put("message_seq", BigInteger.valueOf(5));
+        activeTask.put("trigger_user_id", "u_trigger");
+        activeTask.put("target_bot_id", "bot_1");
+        activeTask.put("host_id", "h_1");
+        activeTask.put("state", "RUNNING");
+        when(db.queryForList(contains("FROM bot_task t"), eq("run_1"))).thenReturn(List.of(activeTask));
+
+        var roomMembers = mock(RoomMembersCache.class);
+        when(roomMembers.activeHumans("r_grp")).thenReturn(List.of(
+                new RoomMembersCache.Member("u_trigger", "1", BigInteger.ZERO)));
+        when(sets.members("aichat:v2:uconns:u_trigger")).thenReturn(Set.of("ce_u"));
+        when(values.multiGet(List.of("aichat:v2:conn:u_trigger:ce_u"))).thenReturn(List.of(
+                "{\"sessionId\":\"s_u\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
+
+        var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
+        var routes = spy(new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class),
+                "core-1", "secret", "", 2500L, true));
+        doNothing().when(routes).dispatch(anyMap());
+        var tasks = new BotTasks(db, routes, mock(HumanSession.class), mock(Hosts.class),
+                outbox, redis, mock(MessageWindow.class), new BotPolicy("ALL"), roomMembers, mock(RoomSequence.class), true);
+        var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_host", null);
+
+        // Empty text + missing / blank / invalid phase -> dropped before hitting DB or dispatching.
+        tasks.progress(hostConn, json.valueToTree(fields("runId", "run_1", "chunkSeq", 1, "text", "")));
+        tasks.progress(hostConn, json.valueToTree(fields("runId", "run_1", "chunkSeq", 2, "text", "", "phase", "   ")));
+        tasks.progress(hostConn, json.valueToTree(fields("runId", "run_1", "chunkSeq", 3, "text", "", "phase", "bash_exec")));
+        tasks.progress(hostConn, json.valueToTree(fields("runId", "run_1", "chunkSeq", 4, "text", "", "phase", 123)));
+        verifyNoInteractions(db);
+        verify(routes, never()).dispatch(anyMap());
+
+        // Non-empty text + invalid phase -> forwards text and strips invalid phase (strict 5 fields).
+        tasks.progress(hostConn, json.valueToTree(fields(
+                "runId", "run_1", "chunkSeq", 5, "text", "hello world", "phase", "invalid_tool")));
+        var batchesCaptor = org.mockito.ArgumentCaptor.forClass(Map.class);
+        verify(routes, times(1)).dispatch(batchesCaptor.capture());
+        List<Map<String, Object>> gwBatch = (List<Map<String, Object>>) batchesCaptor.getValue().get("gw-1");
+        JsonNode outPayload = json.valueToTree(gwBatch.getFirst().get("frame")).path("payload");
+        Set<String> fieldNames = new HashSet<>();
+        outPayload.fieldNames().forEachRemaining(fieldNames::add);
+        assertThat(fieldNames).containsExactlyInAnyOrder("roomId", "triggerMessageId", "botId", "chunkSeq", "text");
+        assertThat(outPayload.path("text").asText()).isEqualTo("hello world");
+        assertThat(outPayload.has("phase")).isFalse();
     }
 }
