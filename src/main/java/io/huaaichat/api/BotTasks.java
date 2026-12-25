@@ -170,7 +170,13 @@ class BotTasks {
                     || expected == null || !expected.equals(parent.get("active_connection_epoch"))
                     || !canExecute(task)) continue;
             var view = message.deepCopy();
-            if (view instanceof com.fasterxml.jackson.databind.node.ObjectNode node) node.remove("clientMessageId");
+            if (view instanceof com.fasterxml.jackson.databind.node.ObjectNode node) {
+                node.remove("clientMessageId");
+                JsonNode sanitized = MessageBody.sanitizeForOutput(node.path("kind").asText(), node.path("body"), null);
+                if (sanitized != node.path("body")) {
+                    node.set("body", sanitized);
+                }
+            }
             boolean group = "GROUP".equals(task.get("room_type"));
             var scope = group ? fields("kind", "group", "groupId", task.get("room_id"), "topicId", null)
                     : fields("kind", "direct", "peerAccountId", task.get("trigger_user_id"));
@@ -587,9 +593,9 @@ class BotTasks {
         Object actor = task.get("target_bot_id");
         Object trigger = task.get("message_id");
         Timestamp now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
-        var body = fields("text", text);
+        var built = MessageBody.buildText(text);
         var message = fields("messageId", reply, "seq", seq.toString(), "senderId", actor, "senderType", "BOT",
-                "kind", "TEXT", "body", body, "mentions", List.of(), "inReplyTo", trigger,
+                "kind", built.kind(), "body", built.body(), "mentions", List.of(), "inReplyTo", trigger,
                 "committedAt", DirectRoomsController.time(now));
         window.stage(room.toString(), seq, message, run, false);
     }

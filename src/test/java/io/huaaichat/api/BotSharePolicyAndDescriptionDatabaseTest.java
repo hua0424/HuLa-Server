@@ -59,6 +59,8 @@ class BotSharePolicyAndDescriptionDatabaseTest {
     private final RoomMembersCache roomMembers = new RoomMembersCache(db, redis, json);
     private final RoomSequence roomSequence = new RoomSequence(redis, db);
     private final ObjectStoragePort storage = mock(ObjectStoragePort.class);
+    private final AttachmentService attachmentService = new AttachmentService(db, storage, 3600);
+    private final MessageSender messageSender = new MessageSender(db, attachmentService, window, roomSequence);
     private final GroupChanges changes = new GroupChanges(db, outbox);
     private final AccountController accounts = new AccountController(db, sessions, mock(ApplicationEventPublisher.class), avatars, true);
     private final Hosts hosts = spy(new Hosts(db, sessions, routes, mock(ApplicationEventPublisher.class), outbox));
@@ -66,8 +68,8 @@ class BotSharePolicyAndDescriptionDatabaseTest {
     private final Bots bots = new Bots(db, sessions, avatars, hosts, groups);
     private final ContactsController contacts = new ContactsController(db, sessions, outbox, changes, policy);
     private final NotificationsController notifications = new NotificationsController(db, sessions, changes, true);
-    private final DirectRoomsController directRooms = new DirectRoomsController(db, sessions, outbox, manager, window, receipts, policy, roomMembers, roomSequence);
-    private final AttachmentsController attachments = new AttachmentsController(db, sessions, storage, manager, "3600", policy);
+    private final DirectRoomsController directRooms = new DirectRoomsController(db, sessions, outbox, manager, window, receipts, policy, roomMembers, roomSequence, messageSender);
+    private final AttachmentsController attachments = new AttachmentsController(db, sessions, storage, attachmentService, policy);
     private final BotTasks tasks = new BotTasks(db, routes, sessions, hosts, outbox, redis, window, policy, roomMembers, roomSequence);
     private final ChatMaintenance maintenance = new ChatMaintenance(db, storage, attachments);
 
@@ -516,24 +518,26 @@ class BotSharePolicyAndDescriptionDatabaseTest {
         assertEquals(200, tx.execute(s -> directRooms.direct(
                 json.valueToTree(fields("peerUserId", botId)), otherReq)).getStatusCode().value());
         assertProblem(403, "BOT_NOT_FRIEND", () -> directRooms.send(directRoom, textInput(), otherReq));
-        multipart(otherReq);
-        assertProblem(403, "BOT_NOT_FRIEND", () -> attachments.upload(directRoom, otherReq));
+        assertProblem(403, "BOT_NOT_FRIEND", () -> attachments.presign(directRoom, presignInput(), otherReq));
         verifyNoInteractions(storage);
 
-        // 3. Re-add friendship, switch to PRIVATE -> non-owner direct send/upload & group @Bot whole-message reject 403 BOT_PRIVATE; owner works!
+        // 3. Re-add friendship, switch to PRIVATE -> non-owner direct send/presign & group @Bot whole-message reject 403 BOT_PRIVATE; owner works!
         tx.execute(s -> contacts.request(json.valueToTree(fields("targetUserId", botId)), otherReq));
         tx.execute(s -> bots.patch(botId, json.valueToTree(fields("sharePolicy", "PRIVATE")), ownerReq));
         assertProblem(403, "BOT_PRIVATE", () -> directRooms.send(directRoom, textInput(), otherReq));
-        multipart(otherReq);
-        assertProblem(403, "BOT_PRIVATE", () -> attachments.upload(directRoom, otherReq));
+        assertProblem(403, "BOT_PRIVATE", () -> attachments.presign(directRoom, presignInput(), otherReq));
         verifyNoInteractions(storage);
         assertProblem(403, "BOT_PRIVATE", () -> directRooms.send(groupId, textInput(ownerId, botId), otherReq));
         assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM bot_task WHERE room_id=?", Integer.class, groupId));
 
-        // Owner triggers own PRIVATE bot (even without friendship!) in direct text, direct attachment, and group @Bot
+        // Owner triggers own PRIVATE bot (even without friendship!) in direct text, direct attachment presign, and group @Bot
         assertEquals(201, directRooms.send(ownerDirectRoom, textInput(), ownerReq).getStatusCode().value());
-        multipart(ownerReq);
-        assertEquals(201, attachments.upload(ownerDirectRoom, ownerReq).getStatusCode().value());
+        try {
+            when(storage.presignPut(any(), anyString(), anyLong(), anyString(), any())).thenReturn("https://oss.test/put");
+        } catch (java.io.IOException e) {
+            throw new RuntimeException(e);
+        }
+        assertEquals(201, attachments.presign(ownerDirectRoom, presignInput(), ownerReq).getStatusCode().value());
         assertEquals(201, directRooms.send(groupId, textInput(botId), ownerReq).getStatusCode().value());
 
         // 4. Switching to PRIVATE & removing friendship MUST NOT kill an already in-flight bot_task
@@ -567,9 +571,7 @@ class BotSharePolicyAndDescriptionDatabaseTest {
                 "mentions", List.of(mentions)));
     }
 
-    private static void multipart(MockHttpServletRequest req) {
-        req.setContentType("multipart/form-data; boundary=test");
-        req.setContent(("--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"doc.txt\"\r\n"
-                + "Content-Type: text/plain\r\n\r\npayload\r\n--test--\r\n").getBytes(StandardCharsets.UTF_8));
+    private JsonNode presignInput() {
+        return json.valueToTree(fields("fileName", "doc.txt", "contentType", "text/plain", "byteSize", 7));
     }
 }

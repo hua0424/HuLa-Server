@@ -39,21 +39,28 @@ class DirectRoomsController {
     private final TransactionTemplate sends;
     private final RoomMembersCache roomMembers;
     private final RoomSequence roomSequence;
+    private final MessageSender sender;
 
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
                           MessageWindow window, SendReceipts receipts, BotPolicy policy) {
-        this(db, sessions, outbox, transactions, window, receipts, policy, null, null);
+        this(db, sessions, outbox, transactions, window, receipts, policy, null, null, null);
     }
 
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
                           MessageWindow window, SendReceipts receipts, BotPolicy policy, RoomMembersCache roomMembers) {
-        this(db, sessions, outbox, transactions, window, receipts, policy, roomMembers, null);
+        this(db, sessions, outbox, transactions, window, receipts, policy, roomMembers, null, null);
+    }
+
+    DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
+                          MessageWindow window, SendReceipts receipts, BotPolicy policy,
+                          RoomMembersCache roomMembers, RoomSequence roomSequence) {
+        this(db, sessions, outbox, transactions, window, receipts, policy, roomMembers, roomSequence, null);
     }
 
     @Autowired
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
                           MessageWindow window, SendReceipts receipts, BotPolicy policy,
-                          RoomMembersCache roomMembers, RoomSequence roomSequence) {
+                          RoomMembersCache roomMembers, RoomSequence roomSequence, MessageSender sender) {
         this.policy = policy;
         this.window = window;
         this.receipts = receipts;
@@ -62,6 +69,7 @@ class DirectRoomsController {
         this.outbox = outbox;
         this.roomMembers = roomMembers;
         this.roomSequence = roomSequence;
+        this.sender = sender != null ? sender : new MessageSender(db, null, window, roomSequence);
         sends = new TransactionTemplate(transactions);
         sends.setTimeout(20);
         sends.setIsolationLevel(Isolation.READ_COMMITTED.value());
@@ -270,21 +278,8 @@ class DirectRoomsController {
         }
         String clientId = suppliedId.toLowerCase(Locale.ROOT);
         BigInteger epoch = sequence(text(input, "memberEpoch", 20, true));
-        String kind = text(input, "kind", 8, true);
-        if (!Set.of("TEXT", "IMAGE", "FILE").contains(kind)
-                || !input.path("body").isObject() || input.path("body").size() != 1) {
-            throw problem(400, "INVALID_ARGUMENT");
-        }
-        String attachment = null;
-        Map<String, Object> payload;
-        if ("TEXT".equals(kind)) {
-            String content = text(input.path("body"), "text", 32768, true);
-            if (content.isBlank()) throw problem(400, "INVALID_ARGUMENT");
-            payload = fields("text", content);
-        } else {
-            attachment = identifier(input.path("body"), "attachmentId");
-            payload = fields("attachmentId", attachment);
-        }
+        MessageBody.ParsedInput parsed = MessageBody.parseHumanSend(input);
+
         JsonNode mentions = input.path("mentions");
         var mentioned = new LinkedHashSet<String>();
         if (!mentions.isMissingNode()) {
@@ -293,28 +288,132 @@ class DirectRoomsController {
         }
         String reply = text(input, "inReplyTo", 64, false);
         if (reply != null) identifier(reply);
-        var canonical = fields("roomId", room, "memberEpoch", epoch.toString(), "kind", kind,
-                "body", payload, "inReplyTo", reply);
+        var canonical = fields("roomId", room, "memberEpoch", epoch.toString(), "kind", parsed.canonicalKind(),
+                "body", parsed.canonicalBody(), "inReplyTo", reply);
         // Keep legacy TEXT receipts with no mentions byte-compatible.
         if (!mentioned.isEmpty()) canonical.put("mentions", mentioned);
-        var pending = new PendingMessage(kind, payload, attachment, List.copyOf(mentioned), reply,
-                hash(outbox.encode(canonical)));
+        var pending = new PendingMessage(parsed, List.copyOf(mentioned), reply, hash(outbox.encode(canonical)));
 
         Access probe = access(room, actor, false, true);
-        boolean needsTx = pending.attachment != null
+        boolean hasAttachments = !pending.attachmentIds().isEmpty();
+        boolean needsTx = hasAttachments
                 || probe.botPeer()
                 || (probe.peer() == null && containsBotTarget(pending.mentions()));
         if (!needsTx) {
             return commitPlainTextSend(room, actor, clientId, epoch, pending, probe);
         }
-        return sends.execute(status -> commitTransactionalSend(room, actor, clientId, epoch, pending));
+        if (hasAttachments) {
+            return sendWithAttachments(room, actor, clientId, epoch, pending, probe);
+        }
+        return sends.execute(status -> commitTransactionalSend(room, actor, clientId, epoch, pending, List.of(), null));
     }
 
     @Autowired
     private BotTasks tasks;
 
-    private record PendingMessage(String kind, Map<String, Object> payload, String attachment,
-                                  List<String> mentions, String reply, String digest) {}
+    private record PendingMessage(MessageBody.ParsedInput input, List<String> mentions, String reply, String digest) {
+        String text() { return input.text(); }
+        List<String> attachmentIds() { return input.attachmentIds(); }
+        boolean isPureText() { return input.isPureText(); }
+    }
+
+    private ResponseEntity<?> sendWithAttachments(String room, String actor, String clientId, BigInteger epoch,
+                                                  PendingMessage pending, Access probe) {
+        if (!probe.epoch.equals(epoch)) throw problem(409, "MEMBER_EPOCH_STALE");
+        ChatApi.Problem probeDenied = checkPreliminaryBotPolicy(probe, actor, pending);
+        if (probeDenied != null) {
+            var probed = receipts.probe(actor, clientId, pending.digest);
+            if (probed.receipt() != null) {
+                var prior = probed.receipt();
+                return replay(room, actor, probe, clientId, prior.path("messageId").asText(),
+                        prior.path("seq").asText(), prior.path("committedAt").asText());
+            }
+            var durableReplay = checkDurableBotTaskReplay(room, actor, probe, clientId, pending.digest, null);
+            if (durableReplay != null) return durableReplay;
+            validateMentions(room, pending.mentions, false);
+            throw probeDenied;
+        }
+
+        // Idempotency-first invariant: MUST check SendReceipts BEFORE any staging statObject/copyObject/bind!
+        var claim = receipts.acquire(actor, clientId, pending.digest);
+        if (claim.receipt() != null) {
+            var prior = claim.receipt();
+            return replay(room, actor, probe, clientId, prior.path("messageId").asText(),
+                    prior.path("seq").asText(), prior.path("committedAt").asText());
+        }
+        var durableReplay = checkDurableBotTaskReplay(room, actor, probe, clientId, pending.digest, claim);
+        if (durableReplay != null) return durableReplay;
+
+        try {
+            if (probe.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
+            validateMentions(room, pending.mentions, true);
+            // Strictly OUTSIDE any DB transaction/lock: statObject + 12B magic sniff + copyObject(staging -> attachments).
+            List<AttachmentService.StagedAttachment> staged = sender.stageAttachments(pending.attachmentIds(), room, actor, epoch);
+            return sends.execute(status -> commitTransactionalSend(room, actor, clientId, epoch, pending, staged, claim));
+        } catch (RuntimeException failure) {
+            releaseClaimSafely(claim);
+            throw failure;
+        }
+    }
+
+    private ChatApi.Problem checkPreliminaryBotPolicy(Access probe, String actor, PendingMessage pending) {
+        if (probe.botPeer()) {
+            if (!probe.botAvailable()) throw problem(404, "USER_NOT_FOUND");
+            var botRow = db.queryForList("""
+                    SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=?
+                    """, probe.peer()).stream().findFirst().orElseGet(Map::of);
+            var directBot = BotPolicy.BotInfo.fromRow(botRow);
+            boolean hasFriendship = directBot.isOwner(actor)
+                    || ContactsController.isFriend(db, ContactsController.Pair.of(actor, probe.peer()));
+            return policy.checkDirectTrigger(actor, directBot, hasFriendship, pending.isPureText());
+        }
+        if (probe.peer() == null && !pending.mentions().isEmpty()) {
+            var mentionedBots = new ArrayList<BotPolicy.BotInfo>();
+            for (String target : pending.mentions().stream().sorted().toList()) {
+                var botRow = db.queryForList("""
+                        SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=?
+                        """, target).stream().findFirst().orElse(null);
+                if (botRow != null && !botRow.isEmpty()) {
+                    mentionedBots.add(BotPolicy.BotInfo.fromRow(botRow));
+                }
+            }
+            if (!mentionedBots.isEmpty()) {
+                if (!policy.allowsGroup()) {
+                    return BotPolicy.denied();
+                }
+                for (var botInfo : mentionedBots) {
+                    if (!botInfo.enabled()) continue;
+                    var denied = policy.checkGroupTrigger(actor, botInfo);
+                    if (denied != null) return denied;
+                }
+            }
+        }
+        return null;
+    }
+
+    private ResponseEntity<?> checkDurableBotTaskReplay(String room, String actor, Access access, String clientId,
+                                                        String digest, SendReceipts.Claim claim) {
+        var prior = db.queryForList("""
+                SELECT DISTINCT message_id,message_seq,trigger_request_digest,trigger_committed_at
+                FROM bot_task WHERE trigger_user_id=? AND trigger_client_message_id=?
+                """, actor, clientId);
+        if (prior.isEmpty()) return null;
+        var old = prior.getFirst();
+        if (claim != null && claim.owner() != null) releaseClaimSafely(claim);
+        if (prior.size() != 1 || !digest.equals(old.get("trigger_request_digest"))
+                || old.get("trigger_committed_at") == null) throw problem(409, "SEND_KEY_CONFLICT");
+        return replay(room, actor, access, clientId, old.get("message_id").toString(),
+                old.get("message_seq").toString(), time(old.get("trigger_committed_at")));
+    }
+
+    private void releaseClaimSafely(SendReceipts.Claim claim) {
+        if (claim == null || claim.owner() == null) return;
+        try {
+            receipts.release(claim);
+        } catch (RuntimeException unavailable) {
+            LOG.warn("chat.claim_release deferred to TTL error={}", unavailable.getClass().getSimpleName());
+        }
+    }
 
     private boolean containsBotTarget(List<String> mentions) {
         if (mentions.isEmpty()) return false;
@@ -334,18 +433,8 @@ class DirectRoomsController {
             return replay(room, actor, access, clientId, prior.path("messageId").asText(),
                     prior.path("seq").asText(), prior.path("committedAt").asText());
         }
-        var prior = db.queryForList("""
-                SELECT DISTINCT message_id,message_seq,trigger_request_digest,trigger_committed_at
-                FROM bot_task WHERE trigger_user_id=? AND trigger_client_message_id=?
-                """, actor, clientId);
-        if (!prior.isEmpty()) {
-            var old = prior.getFirst();
-            if (claim.owner() != null) receipts.release(claim);
-            if (prior.size() != 1 || !pending.digest.equals(old.get("trigger_request_digest"))
-                    || old.get("trigger_committed_at") == null) throw problem(409, "SEND_KEY_CONFLICT");
-            return replay(room, actor, access, clientId, old.get("message_id").toString(),
-                    old.get("message_seq").toString(), time(old.get("trigger_committed_at")));
-        }
+        var durableReplay = checkDurableBotTaskReplay(room, actor, access, clientId, pending.digest, claim);
+        if (durableReplay != null) return durableReplay;
 
         boolean slotWritten = false;
         BigInteger seq = null;
@@ -353,15 +442,12 @@ class DirectRoomsController {
             if (access.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
             validateReplyTarget(room, access, pending.reply);
             validateMentions(room, pending.mentions);
-            seq = allocateSeq(room, access.last);
-            String messageId = id("m_");
-            String committedAt = HumanSession.time(Instant.now());
-            var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
-                    "kind", pending.kind, "body", pending.payload, "mentions", pending.mentions, "inReplyTo", pending.reply,
-                    "committedAt", committedAt, "clientMessageId", clientId);
-            window.write(room, seq, message, null);
+            var sent = sender.commitMessage(room, actor, "HUMAN", epoch, pending.text(), List.of(),
+                    pending.mentions(), pending.reply, clientId, null, false, access.last, false);
+            seq = sent.seq();
+            window.write(room, seq, sent.message(), null);
             slotWritten = true;
-            boolean published = window.publish(room, message, null, false);
+            boolean published = window.publish(room, sent.message(), null, false);
             if (!published) {
                 // Q1: 3 plain Redis DEL/ZREM commands (no rollback Lua script), return HTTP 503.
                 window.deleteSlot(room, seq);
@@ -369,13 +455,14 @@ class DirectRoomsController {
                 throw problem(503, "MESSAGE_DELIVERY_UNAVAILABLE");
             }
             try {
-                receipts.complete(claim, room, epoch.toString(), messageId, seq.toString(), committedAt);
+                receipts.complete(claim, room, epoch.toString(), sent.messageId(), seq.toString(), sent.committedAtIso());
             } catch (RuntimeException failure) {
                 LOG.warn("chat.receipt_upgrade_unconfirmed roomId={} messageId={} seq={} error={}",
-                        hash(room).substring(0, 12), hash(messageId).substring(0, 12), seq,
+                        hash(room).substring(0, 12), hash(sent.messageId()).substring(0, 12), seq,
                         failure instanceof Problem ? "MESSAGE_CACHE_UNAVAILABLE" : failure.getClass().getSimpleName());
             }
-            return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, committedAt, message, actor));
+            return ResponseEntity.status(201).body(result(sent.messageId(), seq.toString(), clientId,
+                    sent.committedAtIso(), sent.message(), actor));
         } catch (RuntimeException failure) {
             if (!slotWritten && claim.owner() != null) {
                 receipts.deleteKey(claim);
@@ -385,7 +472,9 @@ class DirectRoomsController {
     }
 
     private ResponseEntity<?> commitTransactionalSend(String room, String actor, String clientId, BigInteger epoch,
-                                                      PendingMessage pending) {
+                                                      PendingMessage pending,
+                                                      List<AttachmentService.StagedAttachment> staged,
+                                                      SendReceipts.Claim existingClaim) {
         Access candidate = access(room, actor, false, true);
         List<String> targets = candidate.peer() == null ? pending.mentions()
                 : candidate.botPeer() ? List.of(candidate.peer()) : List.of();
@@ -427,7 +516,7 @@ class DirectRoomsController {
             var directBot = BotPolicy.BotInfo.fromRow(directBotRows.getFirst());
             boolean hasFriendship = directBot.isOwner(actor)
                     || ContactsController.isFriend(db, ContactsController.Pair.of(actor, access.peer()));
-            deniedProblem = policy.checkDirectTrigger(actor, directBot, hasFriendship, "TEXT".equals(pending.kind));
+            deniedProblem = policy.checkDirectTrigger(actor, directBot, hasFriendship, pending.isPureText());
         } else if (!mentionedBots.isEmpty()) {
             if (!policy.allowsGroup()) {
                 deniedProblem = BotPolicy.denied();
@@ -439,25 +528,19 @@ class DirectRoomsController {
                 }
             }
         }
-        var claim = deniedProblem != null ? receipts.probe(actor, clientId, pending.digest)
-                : receipts.acquire(actor, clientId, pending.digest);
-        if (claim.receipt() != null) {
-            var prior = claim.receipt();
-            return replay(room, actor, access, clientId, prior.path("messageId").asText(),
-                    prior.path("seq").asText(), prior.path("committedAt").asText());
-        }
-        // Even a plain TEXT sent to a different room may reuse a durable task key.
-        var prior = db.queryForList("""
-                SELECT DISTINCT message_id,message_seq,trigger_request_digest,trigger_committed_at
-                FROM bot_task WHERE trigger_user_id=? AND trigger_client_message_id=?
-                """, actor, clientId);
-        if (!prior.isEmpty()) {
-            var old = prior.getFirst();
-            if (prior.size() != 1 || !pending.digest.equals(old.get("trigger_request_digest"))
-                    || old.get("trigger_committed_at") == null) throw problem(409, "SEND_KEY_CONFLICT");
-            if (claim.owner() != null) receipts.release(claim);
-            return replay(room, actor, access, clientId, old.get("message_id").toString(),
-                    old.get("message_seq").toString(), time(old.get("trigger_committed_at")));
+
+        SendReceipts.Claim claim = existingClaim;
+        if (claim == null) {
+            claim = deniedProblem != null ? receipts.probe(actor, clientId, pending.digest)
+                    : receipts.acquire(actor, clientId, pending.digest);
+            if (claim.receipt() != null) {
+                var prior = claim.receipt();
+                return replay(room, actor, access, clientId, prior.path("messageId").asText(),
+                        prior.path("seq").asText(), prior.path("committedAt").asText());
+            }
+            // Even a plain TEXT sent to a different room may reuse a durable task key.
+            var durableReplay = checkDurableBotTaskReplay(room, actor, access, clientId, pending.digest, claim);
+            if (durableReplay != null) return durableReplay;
         }
 
         if (deniedProblem != null) {
@@ -471,21 +554,16 @@ class DirectRoomsController {
         if (tasks != null && !targets.isEmpty()) {
             tasks.ensureNoInFlightLegacy(room, actor, epoch, targets);
         }
-        BigInteger seq = allocateSeq(room, access.last);
-        String messageId = id("m_");
-        var payload = pending.attachment == null ? pending.payload
-                : AttachmentsController.bind(db, pending.attachment, room, actor, epoch, pending.kind, messageId, seq);
-        Timestamp committed = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
-        var message = fields("messageId", messageId, "seq", seq.toString(), "senderId", actor, "senderType", "HUMAN",
-                "kind", pending.kind, "body", payload, "mentions", pending.mentions, "inReplyTo", pending.reply,
-                "committedAt", time(committed), "clientMessageId", clientId);
+        var sent = sender.commitMessage(room, actor, "HUMAN", epoch, pending.text(), staged,
+                pending.mentions(), pending.reply, clientId, null, access.botPeer(), access.last, true);
         // Synchronizations run in registration order: finalize the receipt before publishing.
-        receipts.onCommit(claim, room, epoch.toString(), messageId, seq.toString(), time(committed));
-        window.stage(room, seq, message, null, access.botPeer());
+        receipts.onCommit(claim, room, epoch.toString(), sent.messageId(), sent.seq().toString(), sent.committedAtIso());
         if (tasks != null && !targets.isEmpty()) {
-            tasks.enqueue(room, actor, epoch, messageId, seq, targets, clientId, pending.digest, committed);
+            tasks.enqueue(room, actor, epoch, sent.messageId(), sent.seq(), targets, clientId,
+                    pending.digest, sent.committedAt());
         }
-        return ResponseEntity.status(201).body(result(messageId, seq.toString(), clientId, time(committed), message, actor));
+        return ResponseEntity.status(201).body(result(sent.messageId(), sent.seq().toString(), clientId,
+                sent.committedAtIso(), sent.message(), actor));
     }
 
     private BigInteger allocateSeq(String room, BigInteger fallbackLast) {
@@ -578,8 +656,9 @@ class DirectRoomsController {
         node.put("seq", row.get("seq").toString());
         node.put("senderId", (String) row.get("sender_id"));
         node.put("senderType", (String) row.get("sender_type"));
-        node.put("kind", (String) row.get("kind"));
-        node.set("body", outbox.parse((String) row.get("body_json")));
+        String kind = (String) row.get("kind");
+        node.put("kind", kind);
+        node.set("body", MessageBody.sanitizeForOutput(kind, outbox.parse((String) row.get("body_json")), null));
         String mentionsJson = (String) row.get("mentions_json");
         node.set("mentions", mentionsJson == null ? outbox.parse("[]") : outbox.parse(mentionsJson));
         String inReplyTo = (String) row.get("in_reply_to");
@@ -624,6 +703,11 @@ class DirectRoomsController {
 
     private static ObjectNode project(ObjectNode row, String actor) {
         if (!actor.equals(row.path("senderId").asText())) row.remove("clientMessageId");
+        JsonNode body = row.path("body");
+        JsonNode sanitized = MessageBody.sanitizeForOutput(row.path("kind").asText(), body, null);
+        if (sanitized != body) {
+            row.set("body", sanitized);
+        }
         return row;
     }
 

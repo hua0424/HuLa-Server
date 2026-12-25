@@ -7,13 +7,10 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.transaction.PlatformTransactionManager;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -42,8 +39,7 @@ class HostAttachmentAccessTest {
         storage = mock(ObjectStoragePort.class);
         hosts = mock(Hosts.class);
         tasks = mock(BotTasks.class);
-        controller = new AttachmentsController(db, humans, storage, mock(PlatformTransactionManager.class),
-                "259200", new BotPolicy("ALL"));
+        controller = new AttachmentsController(db, humans, storage, "259200", new BotPolicy("ALL"));
         ReflectionTestUtils.setField(controller, "hosts", hosts);
         ReflectionTestUtils.setField(controller, "tasks", tasks);
 
@@ -64,30 +60,36 @@ class HostAttachmentAccessTest {
     }
 
     @Test
-    void allowsBoundRoomAttachmentWithinVisibleRangeWithoutChatMessageArchive() throws Exception {
-        byte[] content = "png-bytes".getBytes(StandardCharsets.UTF_8);
-        when(storage.getObject(ATTACHMENTS, "att_quoted")).thenReturn(new ByteArrayInputStream(content));
+    void allowsBoundRoomAttachmentVia302PresignedGetAndHead200WithoutOssCall() throws Exception {
+        when(storage.presignGet(eq(ATTACHMENTS), eq("att_quoted"), any(Duration.class), anyMap()))
+                .thenReturn("https://oss.example.com/aichat-v2/attachments/att_quoted?sig=ok");
 
         Instant now = Instant.parse("2026-12-25T02:00:00Z");
         Map<String, Object> attRow = attachmentRow("att_quoted", "design.png", "image/png",
-                content.length, Timestamp.from(now.plusSeconds(3600)));
+                9L, Timestamp.from(now.plusSeconds(3600)));
         when(db.queryForList(contains("FROM attachment a"), any(Object[].class))).thenReturn(List.of(attRow));
         when(db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class)).thenReturn(Timestamp.from(now));
 
         var response = controller.hostContent("del_1", "att_quoted", request);
-        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        assertThat(response.getStatusCode().value()).isEqualTo(302);
         assertThat(response.getHeaders().getFirst("Cache-Control")).isEqualTo("private, no-store");
-        assertThat(response.getHeaders().getContentLength()).isEqualTo(content.length);
+        assertThat(response.getHeaders().getFirst("Location"))
+                .isEqualTo("https://oss.example.com/aichat-v2/attachments/att_quoted?sig=ok");
 
-        var out = new ByteArrayOutputStream();
-        response.getBody().writeTo(out);
-        assertThat(out.toByteArray()).isEqualTo(content);
+        // HEAD returns 200 directly without calling OSS or returning 302.
+        clearInvocations(storage);
+        request.setMethod("HEAD");
+        var head = controller.hostContent("del_1", "att_quoted", request);
+        assertThat(head.getStatusCode().value()).isEqualTo(200);
+        assertThat(head.getHeaders().getFirst("Cache-Control")).isEqualTo("private, no-store");
+        assertThat(head.getHeaders().getContentLength()).isEqualTo(9L);
+        verifyNoInteractions(storage);
 
         // Verify SQL joins room_member with active=1, member_epoch, state='BOUND', join_after_seq < seq <= task.message_seq
         // and does NOT touch chat_message or user_block.
         var sqlCaptor = ArgumentCaptor.forClass(String.class);
         var argsCaptor = ArgumentCaptor.forClass(Object[].class);
-        verify(db).queryForList(sqlCaptor.capture(), argsCaptor.capture());
+        verify(db, times(2)).queryForList(sqlCaptor.capture(), argsCaptor.capture());
         assertThat(sqlCaptor.getValue())
                 .contains("JOIN room_member bm")
                 .contains("bm.active = 1")
@@ -104,7 +106,7 @@ class HostAttachmentAccessTest {
 
     @Test
     void returns404AttachmentNotFoundWhenOutOfRangeUnboundCrossRoomStaleEpochOrWrongHost() {
-        // 1. SQL returns empty (covers cross-room, seq <= join_after_seq, seq > task.message_seq, state='UPLOADED', stale epoch).
+        // 1. SQL returns empty (covers cross-room, seq <= join_after_seq, seq > task.message_seq, state='PENDING', stale epoch).
         when(db.queryForList(contains("FROM attachment a"), any(Object[].class))).thenReturn(List.of());
         assertThatThrownBy(() -> controller.hostContent("del_1", "att_other", request))
                 .isInstanceOf(ChatApi.Problem.class)
@@ -172,7 +174,6 @@ class HostAttachmentAccessTest {
         row.put("file_name", fileName);
         row.put("content_type", contentType);
         row.put("byte_size", byteSize);
-        row.put("sha256", "0".repeat(64));
         row.put("expires_at", expiresAt);
         return row;
     }

@@ -9,8 +9,10 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
@@ -52,6 +54,10 @@ public class WebSocketListener implements SmartLifecycle {
     // and before LettuceConnectionFactory (phase = 0) so readiness, /internal/v2/ws/deliver-batch, and Redis DEL remain available.
     static final int SHUTDOWN_PHASE = SmartLifecycle.DEFAULT_PHASE;
     static final long DEFAULT_DRAIN_POLL_INTERVAL_MS = 500L;
+    public static final int WRITE_BUFFER_LOW_WATER_MARK = 256 * 1024;
+    public static final int WRITE_BUFFER_HIGH_WATER_MARK = 512 * 1024;
+    static final WriteBufferWaterMark WS_WRITE_BUFFER_WATER_MARK =
+            new WriteBufferWaterMark(WRITE_BUFFER_LOW_WATER_MARK, WRITE_BUFFER_HIGH_WATER_MARK);
 
     private final int port;
     private final ChatRoutes routes;
@@ -111,6 +117,7 @@ public class WebSocketListener implements SmartLifecycle {
             listener = new ServerBootstrap()
                     .group(acceptors, connections)
                     .channel(NioServerSocketChannel.class)
+                    .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, WS_WRITE_BUFFER_WATER_MARK)
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel channel) {
