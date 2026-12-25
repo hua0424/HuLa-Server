@@ -86,13 +86,25 @@ class AttachmentsController {
     ResponseEntity<?> upload(@PathVariable String room, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
         var access = DirectRoomsController.access(db, identifier(room), actor, false, true);
-        if (access.botPeer() && !policy.allowsDirect(false)) throw BotPolicy.denied();
+        if (access.botPeer()) requireDirectBotUpload(actor, access);
         if (!uploads.tryAcquire()) throw problem(429, "RATE_LIMITED");
         try {
             return streamUpload(room, actor, access.epoch(), request);
         } finally {
             uploads.release();
         }
+    }
+
+    private void requireDirectBotUpload(String actor, DirectRoomsController.Access access) {
+        if (!policy.allowsDirect(false)) throw BotPolicy.denied();
+        if (!access.botAvailable()) throw problem(404, "USER_NOT_FOUND");
+        var botRow = db.queryForList("""
+                SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=?
+                """, access.peer()).stream().findFirst().orElseGet(Map::of);
+        var botInfo = BotPolicy.BotInfo.fromRow(botRow);
+        boolean hasFriendship = botInfo.isOwner(actor)
+                || ContactsController.isFriend(db, ContactsController.Pair.of(actor, access.peer()));
+        policy.requireDirectTrigger(actor, botInfo, hasFriendship, false);
     }
 
     private ResponseEntity<?> streamUpload(String room, String actor, BigInteger epoch, HttpServletRequest request) {
@@ -135,6 +147,7 @@ class AttachmentsController {
                 if (System.nanoTime() - deadline >= 0) throw problem(400, "INVALID_ARGUMENT");
                 var current = DirectRoomsController.access(db, room, actor, true, true);
                 if (!epoch.equals(current.epoch())) throw problem(409, "MEMBER_EPOCH_STALE");
+                if (current.botPeer()) requireDirectBotUpload(actor, current);
                 db.update("""
                         INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,
                           content_type,byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)

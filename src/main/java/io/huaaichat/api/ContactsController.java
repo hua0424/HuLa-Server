@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,12 +22,19 @@ class ContactsController {
     private final HumanSession sessions;
     private final Outbox outbox;
     private final GroupChanges changes;
+    private final BotPolicy policy;
 
     ContactsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, GroupChanges changes) {
+        this(db, sessions, outbox, changes, new BotPolicy("ALL"));
+    }
+
+    @Autowired
+    ContactsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, GroupChanges changes, BotPolicy policy) {
         this.db = db;
         this.sessions = sessions;
         this.outbox = outbox;
         this.changes = changes;
+        this.policy = policy;
     }
 
     record Pair(String low, String high) {
@@ -49,9 +57,8 @@ class ContactsController {
                                  @RequestParam(defaultValue = "50") int limit, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
         limit(limit, 100);
-        var rows = db.queryForList("""
-                SELECT a.id,a.username,a.display_name,a.avatar_url,a.account_type,
-                  IF(f.pair_low_id=?,f.low_remark,f.high_remark) remark
+        var rows = db.queryForList("SELECT " + AccountController.publicColumns("a") + """
+                , IF(f.pair_low_id=?,f.low_remark,f.high_remark) remark
                 FROM friendship f JOIN account a ON a.id=IF(f.pair_low_id=?,f.pair_high_id,f.pair_low_id)
                 WHERE (f.pair_low_id=? OR f.pair_high_id=?) AND a.id>? AND a.status='ACTIVE'
                 ORDER BY a.id LIMIT ?
@@ -67,17 +74,41 @@ class ContactsController {
         String actor = sessions.require(request).userId();
         String target = identifier(input, "targetUserId");
         Pair pair = Pair.of(actor, target);
-        if (GroupChanges.lockBot(db, target)) {
+        var botRow = GroupChanges.lockBotRow(db, target, true);
+        if (botRow != null) {
             GroupChanges.lockHuman(db, actor);
-            text(input, "greeting", 256, false);
+            String greeting = text(input, "greeting", 256, false);
             if (blocked(db, pair)) throw problem(403, "USER_BLOCKED");
+            var botInfo = BotPolicy.BotInfo.fromRow(botRow);
+            var decision = policy.requireContactAdd(actor, botInfo);
+            if (decision == BotPolicy.Decision.AUTO_ACCEPT) {
+                db.update("""
+                        INSERT INTO friendship(pair_low_id,pair_high_id,created_by,created_at,updated_at)
+                        VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                        ON DUPLICATE KEY UPDATE pair_low_id=pair_low_id
+                        """, pair.low, pair.high, actor);
+                var user = db.queryForMap("SELECT " + AccountController.publicColumns(null) + " FROM account WHERE id=?", target);
+                return ResponseEntity.ok(fields("autoAccepted", true, "contact", fields("user", AccountController.publicUser(user))));
+            }
+            if (isFriend(db, pair)) throw problem(409, "ALREADY_CONTACTS");
+            if (db.queryForObject("SELECT COUNT(*) FROM contact_request WHERE active_key=?", Integer.class, pair.key()) > 0) {
+                throw problem(409, "CONTACT_REQUEST_PENDING");
+            }
+            String requestId = id("cr_");
             db.update("""
-                    INSERT INTO friendship(pair_low_id,pair_high_id,created_by,created_at,updated_at)
-                    VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                    ON DUPLICATE KEY UPDATE pair_low_id=pair_low_id
-                    """, pair.low, pair.high, actor);
-            var user = db.queryForMap("SELECT id,username,display_name,avatar_url,account_type FROM account WHERE id=?", target);
-            return ResponseEntity.ok(fields("autoAccepted", true, "contact", fields("user", AccountController.publicUser(user))));
+                    INSERT INTO contact_request
+                      (id,requester_id,target_id,pair_low_id,pair_high_id,active_key,greeting,status,created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,'PENDING',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """, requestId, actor, target, pair.low, pair.high, pair.key(), greeting);
+            var payload = fields("targetBotId", target, "targetBotName", botRow.get("display_name"));
+            if (greeting != null && !greeting.isEmpty()) payload.put("greeting", greeting);
+            String notice = id("n_");
+            db.update("""
+                    INSERT INTO notification(id,recipient_id,kind,subject_id,actor_id,payload_json,status,created_at,updated_at)
+                    VALUES (?,?,'CONTACT_REQUEST',?,?,?,'PENDING',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """, notice, botInfo.ownerId(), requestId, actor, outbox.encode(payload));
+            notificationEvent(notice, botInfo.ownerId(), "PENDING", "1");
+            return ResponseEntity.status(201).body(Map.of("contactRequest", projection(findRequestById(requestId))));
         }
         lockPair(pair);
         if (blocked(db, pair)) throw problem(403, "USER_BLOCKED");
@@ -98,7 +129,7 @@ class ContactsController {
                 VALUES (?,?,'CONTACT_REQUEST',?,?,'PENDING',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 """, notice, target, requestId, actor);
         notificationEvent(notice, target, "PENDING", "1");
-        return ResponseEntity.status(201).body(Map.of("contactRequest", projection(findRequest(requestId, target))));
+        return ResponseEntity.status(201).body(Map.of("contactRequest", projection(findRequestById(requestId))));
     }
 
     @PutMapping("/contact-requests/{requestId}/decision")
@@ -111,19 +142,44 @@ class ContactsController {
             case "decline" -> "DECLINED";
             default -> throw problem(400, "INVALID_ARGUMENT");
         };
-        var found = findRequest(identifier(requestId), actor);
-        Pair pair = Pair.of((String) found.get("requester_id"), actor);
-        lockPair(pair);
+        var found = findRequestById(identifier(requestId));
+        String requesterId = (String) found.get("requester_id");
+        String targetId = (String) found.get("target_id");
+        var botPre = db.queryForList("SELECT owner_id FROM bot WHERE bot_id=?", targetId);
+        boolean targetIsBot = !botPre.isEmpty();
+        if (targetIsBot) {
+            if (!actor.equals(botPre.getFirst().get("owner_id"))) throw problem(404, "CONTACT_REQUEST_NOT_FOUND");
+        } else if (!actor.equals(targetId)) {
+            throw problem(404, "CONTACT_REQUEST_NOT_FOUND");
+        }
+        Pair pair = Pair.of(requesterId, targetId);
+        Map<String, Object> botRow = Map.of();
+        java.util.List<Map<String, Object>> accounts = java.util.List.of();
+        if (targetIsBot) {
+            botRow = db.queryForList("""
+                    SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=? FOR UPDATE
+                    """, targetId).stream().findFirst().orElseGet(Map::of);
+            if (!actor.equals(botRow.get("owner_id"))) throw problem(404, "CONTACT_REQUEST_NOT_FOUND");
+            accounts = db.queryForList("SELECT id,status FROM account WHERE id IN (?,?) ORDER BY id FOR UPDATE",
+                    pair.low(), pair.high());
+        } else {
+            lockPair(pair);
+        }
         var current = db.queryForMap("SELECT * FROM contact_request WHERE id=? FOR UPDATE", requestId);
         if (status.equals(current.get("status"))) return Map.of("contactRequest", projection(current));
         if (!"PENDING".equals(current.get("status"))) throw problem(409, "CONTACT_REQUEST_DECIDED");
         if (status.equals("ACCEPTED")) {
+            if (targetIsBot && (!Hosts.enabled(botRow)
+                    || !GroupChanges.accountActive(accounts, targetId)
+                    || !GroupChanges.accountActive(accounts, requesterId))) {
+                throw problem(409, "CONTACT_REQUEST_EXPIRED");
+            }
             if (blocked(db, pair)) throw problem(403, "USER_BLOCKED");
             db.update("""
                     INSERT INTO friendship(pair_low_id,pair_high_id,created_by,created_at,updated_at)
                     VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                     ON DUPLICATE KEY UPDATE pair_low_id=pair_low_id
-                    """, pair.low, pair.high, found.get("requester_id"));
+                    """, pair.low, pair.high, requesterId);
         }
         db.update("""
                 UPDATE contact_request SET status=?,active_key=NULL,decided_at=UTC_TIMESTAMP(3),
@@ -131,11 +187,11 @@ class ContactsController {
                 """, status, requestId);
         db.update("""
                 UPDATE notification SET status=?,version=version+1,updated_at=UTC_TIMESTAMP(3)
-                WHERE recipient_id=? AND kind='CONTACT_REQUEST' AND subject_id=?
-                """, status, actor, requestId);
-        db.queryForList("SELECT id,version FROM notification WHERE recipient_id=? AND kind='CONTACT_REQUEST' AND subject_id=?",
-                actor, requestId).forEach(notice -> notificationEvent(notice.get("id").toString(), actor, status,
-                notice.get("version").toString()));
+                WHERE kind='CONTACT_REQUEST' AND subject_id=?
+                """, status, requestId);
+        db.queryForList("SELECT id,recipient_id,version FROM notification WHERE kind='CONTACT_REQUEST' AND subject_id=?",
+                requestId).forEach(notice -> notificationEvent(notice.get("id").toString(),
+                notice.get("recipient_id").toString(), status, notice.get("version").toString()));
         current.put("status", status);
         return Map.of("contactRequest", projection(current));
     }
@@ -231,8 +287,8 @@ class ContactsController {
                 """, Boolean.class, pair.low, pair.high);
     }
 
-    private Map<String, Object> findRequest(String id, String target) {
-        return db.queryForList("SELECT * FROM contact_request WHERE id=? AND target_id=?", id, target)
+    private Map<String, Object> findRequestById(String id) {
+        return db.queryForList("SELECT * FROM contact_request WHERE id=?", id)
                 .stream().findFirst().orElseThrow(() -> problem(404, "CONTACT_REQUEST_NOT_FOUND"));
     }
 

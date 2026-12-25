@@ -92,8 +92,8 @@ class GroupRoomsController {
         String actor = sessions.require(request).userId();
         limit(limit, 100);
         var access = DirectRoomsController.access(db, identifier(room), actor, false, false);
-        var rows = db.queryForList("""
-                SELECT a.id,a.username,a.display_name,a.avatar_url,a.account_type,m.role,m.member_epoch,m.nickname_in_room
+        var rows = db.queryForList("SELECT " + AccountController.publicColumns("a") + """
+                ,m.role,m.member_epoch,m.nickname_in_room
                 FROM room_member m JOIN account a ON a.id=m.user_id
                 WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
                 """, room, cursor.isEmpty() ? cursor : identifier(cursor), limit + 1);
@@ -134,7 +134,8 @@ class GroupRoomsController {
         String target = identifier(input, "targetUserId");
         group(room, false);
         member(room, actor);
-        boolean bot = GroupChanges.lockBot(db, target);
+        var botRow = GroupChanges.lockBotRow(db, target, true);
+        boolean bot = botRow != null;
         var group = group(room, true);
         member(room, actor);
         if (bot) GroupChanges.lockHuman(db, actor);
@@ -142,11 +143,16 @@ class GroupRoomsController {
         if (!actor.equals(target) && ContactsController.blocked(db, ContactsController.Pair.of(actor, target))) {
             throw problem(403, "USER_BLOCKED");
         }
-        if (bot && !policy.allowsGroup()) throw BotPolicy.denied();
+        BotPolicy.Decision botDecision = null;
+        BotPolicy.BotInfo botInfo = null;
+        if (bot) {
+            botInfo = BotPolicy.BotInfo.fromRow(botRow);
+            botDecision = policy.requireGroupInvite(actor, botInfo);
+        }
         if (active(room, target)) {
             return ResponseEntity.ok(fields("roomId", room, "targetUserId", target, "status", "ALREADY_MEMBER"));
         }
-        if (bot) {
+        if (bot && botDecision == BotPolicy.Decision.AUTO_ACCEPT) {
             String joinAfter = effectiveLastSeq(room, group.get("last_seq").toString());
             String epoch = join(room, target, "BOT", joinAfter);
             return ResponseEntity.ok(fields("roomId", room, "targetUserId", target, "status", "JOINED",
@@ -160,12 +166,19 @@ class GroupRoomsController {
                 INSERT INTO room_invite(id,room_id,inviter_id,invitee_id,active_key,status,created_at,updated_at)
                 VALUES (?,?,?,?,?,'PENDING',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 """, invite, room, actor, target, activeKey);
+        String recipient = bot ? botInfo.ownerId() : target;
+        String payloadJson = null;
+        if (bot) {
+            var payload = fields("targetBotId", target, "targetBotName", botRow.get("display_name"));
+            if (group.get("name") != null) payload.put("roomName", group.get("name"));
+            payloadJson = changes.encode(payload);
+        }
         String notice = id("n_");
         db.update("""
-                INSERT INTO notification(id,recipient_id,kind,subject_id,actor_id,room_id,status,created_at,updated_at)
-                VALUES (?,?,'ROOM_INVITE',?,?,?,'PENDING',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                """, notice, target, invite, actor, room);
-        changes.notice(notice, target, "ROOM_INVITE", "PENDING", "1", null);
+                INSERT INTO notification(id,recipient_id,kind,subject_id,actor_id,room_id,payload_json,status,created_at,updated_at)
+                VALUES (?,?,'ROOM_INVITE',?,?,?,?,'PENDING',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                """, notice, recipient, invite, actor, room, payloadJson);
+        changes.notice(notice, recipient, "ROOM_INVITE", "PENDING", "1", null);
         return ResponseEntity.status(201).body(invitation(invite, room, target, "PENDING"));
     }
 
@@ -177,31 +190,52 @@ class GroupRoomsController {
             case "decline" -> "DECLINED";
             default -> throw problem(400, "INVALID_ARGUMENT");
         };
-        var found = db.queryForList("SELECT room_id,inviter_id FROM room_invite WHERE id=? AND invitee_id=?",
-                identifier(invite), actor).stream().findFirst()
+        var found = db.queryForList("SELECT room_id,inviter_id,invitee_id FROM room_invite WHERE id=?",
+                identifier(invite)).stream().findFirst()
                 .orElseThrow(() -> problem(404, "INVITE_NOT_FOUND"));
         String room = found.get("room_id").toString();
+        String inviterId = found.get("inviter_id").toString();
+        String inviteeId = found.get("invitee_id").toString();
+        var botPre = db.queryForList("SELECT owner_id FROM bot WHERE bot_id=?", inviteeId);
+        boolean inviteeIsBot = !botPre.isEmpty();
+        if (inviteeIsBot) {
+            if (!actor.equals(botPre.getFirst().get("owner_id"))) throw problem(404, "INVITE_NOT_FOUND");
+        } else if (!actor.equals(inviteeId)) {
+            throw problem(404, "INVITE_NOT_FOUND");
+        }
+        Map<String, Object> botRow = Map.of();
+        if (inviteeIsBot) {
+            botRow = db.queryForList("""
+                    SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=? FOR UPDATE
+                    """, inviteeId).stream().findFirst().orElseGet(Map::of);
+            if (!actor.equals(botRow.get("owner_id"))) throw problem(404, "INVITE_NOT_FOUND");
+        }
         var group = group(room, true);
-        var pair = ContactsController.Pair.of(actor, found.get("inviter_id").toString());
-        db.queryForList("SELECT id FROM account WHERE id IN (?,?) ORDER BY id FOR UPDATE", String.class,
+        var pair = ContactsController.Pair.of(inviteeId, inviterId);
+        var accounts = db.queryForList("SELECT id,status FROM account WHERE id IN (?,?) ORDER BY id FOR UPDATE",
                 pair.low(), pair.high());
-        var row = db.queryForList("SELECT status,inviter_id FROM room_invite WHERE id=? AND invitee_id=? FOR UPDATE",
-                invite, actor).stream().findFirst().orElseThrow(() -> problem(404, "INVITE_NOT_FOUND"));
+        var row = db.queryForList("SELECT status,inviter_id,invitee_id FROM room_invite WHERE id=? FOR UPDATE",
+                invite).stream().findFirst().orElseThrow(() -> problem(404, "INVITE_NOT_FOUND"));
         String current = (String) row.get("status");
-        if (status.equals(current)) return invitation(invite, room, actor, status);
+        if (status.equals(current)) return invitation(invite, room, inviteeId, status);
         if ("EXPIRED".equals(current)) throw problem(409, "INVITE_EXPIRED");
         if (!"PENDING".equals(current)) throw problem(409, "INVITE_ALREADY_DECIDED");
         String inviter = (String) row.get("inviter_id");
-        if (!active(room, inviter) || ContactsController.blocked(db, ContactsController.Pair.of(actor, inviter))) {
+        if (!active(room, inviter) || ContactsController.blocked(db, ContactsController.Pair.of(inviteeId, inviter))) {
             throw problem(409, "INVITE_EXPIRED");
         }
-        if ("ACCEPTED".equals(status) && !active(room, actor)) {
-            String joinAfter = effectiveLastSeq(room, group.get("last_seq").toString());
-            join(room, actor, "MEMBER", joinAfter);
-            changed(room, "MEMBER_JOINED", null);
+        if ("ACCEPTED".equals(status)) {
+            if (inviteeIsBot && (!Hosts.enabled(botRow) || !GroupChanges.accountActive(accounts, inviteeId))) {
+                throw problem(409, "INVITE_EXPIRED");
+            }
+            if (!active(room, inviteeId)) {
+                String joinAfter = effectiveLastSeq(room, group.get("last_seq").toString());
+                join(room, inviteeId, inviteeIsBot ? "BOT" : "MEMBER", joinAfter);
+                changed(room, "MEMBER_JOINED", null);
+            }
         }
-        changes.finishInvite(invite, actor, status);
-        return invitation(invite, room, actor, status);
+        changes.finishInvite(invite, status);
+        return invitation(invite, room, inviteeId, status);
     }
 
     @PostMapping("/rooms/{room}/leave")
@@ -272,7 +306,7 @@ class GroupRoomsController {
                 String.class, room, actor);
     }
 
-    private String remove(String room, String actor, String reason) {
+    String remove(String room, String actor, String reason) {
         db.update("""
                 UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
                 WHERE room_id=? AND user_id=?
@@ -310,17 +344,36 @@ class GroupChanges {
     }
 
     static boolean lockBot(JdbcTemplate db, String target, boolean requireAvailable) {
+        return lockBotRow(db, target, requireAvailable) != null;
+    }
+
+    static Map<String, Object> lockBotRow(JdbcTemplate db, String target, boolean requireAvailable) {
         var types = db.queryForList("SELECT account_type FROM account WHERE id=?", String.class, target);
-        if (types.isEmpty() || !"BOT".equals(types.getFirst())) return false;
+        if (types.isEmpty() || !"BOT".equals(types.getFirst())) return null;
         var instance = db.queryForList("""
-                SELECT enabled,deleted_at FROM bot WHERE bot_id=? FOR UPDATE
+                SELECT bot_id,owner_id,display_name,enabled,deleted_at,share_policy FROM bot WHERE bot_id=? FOR UPDATE
                 """, target);
         if (requireAvailable && (instance.isEmpty() || !bool(instance.getFirst().get("enabled"))
                 || instance.getFirst().get("deleted_at") != null
                 || db.queryForList("SELECT id FROM account WHERE id=? AND status='ACTIVE'", target).isEmpty())) {
             throw problem(404, "USER_NOT_FOUND");
         }
-        return true;
+        return instance.isEmpty() ? Map.of() : instance.getFirst();
+    }
+
+    static boolean accountActive(java.util.List<Map<String, Object>> accounts, String id) {
+        for (var account : accounts) {
+            if (id.equals(account.get("id")) && "ACTIVE".equals(account.get("status"))) return true;
+        }
+        return false;
+    }
+
+    String encode(Object value) {
+        return outbox.encode(value);
+    }
+
+    JsonNode parse(String value) {
+        return outbox.parse(value);
     }
 
     static void lockHuman(JdbcTemplate db, String actor) {
@@ -355,25 +408,26 @@ class GroupChanges {
 
     void expireInvites(String filter, Object... args) {
         for (var row : db.queryForList("""
-                SELECT id,invitee_id FROM room_invite WHERE status='PENDING' AND (
+                SELECT id FROM room_invite WHERE status='PENDING' AND (
                 """ + filter + ") ORDER BY id FOR UPDATE", args)) {
-            finishInvite(row.get("id").toString(), row.get("invitee_id").toString(), "EXPIRED");
+            finishInvite(row.get("id").toString(), "EXPIRED");
         }
     }
 
-    void finishInvite(String invite, String target, String status) {
+    void finishInvite(String invite, String status) {
         db.update("""
                 UPDATE room_invite SET status=?,active_key=NULL,decided_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
                 WHERE id=? AND status='PENDING'
                 """, status, invite);
         db.update("""
                 UPDATE notification SET status=?,version=version+1,updated_at=UTC_TIMESTAMP(3)
-                WHERE recipient_id=? AND kind='ROOM_INVITE' AND subject_id=?
-                """, status, target, invite);
+                WHERE kind='ROOM_INVITE' AND subject_id=?
+                """, status, invite);
         for (var row : db.queryForList("""
-                SELECT id,version FROM notification WHERE recipient_id=? AND kind='ROOM_INVITE' AND subject_id=?
-                """, target, invite)) {
-            notice(row.get("id").toString(), target, "ROOM_INVITE", status, row.get("version").toString(), null);
+                SELECT id,recipient_id,version FROM notification WHERE kind='ROOM_INVITE' AND subject_id=?
+                """, invite)) {
+            notice(row.get("id").toString(), row.get("recipient_id").toString(),
+                    "ROOM_INVITE", status, row.get("version").toString(), null);
         }
     }
 }
