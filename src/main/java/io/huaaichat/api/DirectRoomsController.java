@@ -120,14 +120,15 @@ class DirectRoomsController {
         }
         pageArgs.add(limit + 1);
         var rows = db.queryForList("""
-                SELECT r.id,r.updated_at,r.room_type,r.name,r.avatar_url,r.owner_id,r.membership_version,r.last_seq,me.member_epoch,me.read_seq,
-                  me.join_after_seq,me.pinned,me.muted,peer.user_id AS peer_id,
+                SELECT r.id,r.updated_at,r.room_type,r.name,r.avatar_url,r.owner_id,r.all_muted,r.membership_version,r.last_seq,
+                  me.role,me.speak_muted_until,me.member_epoch,me.read_seq,
+                  me.join_after_seq,me.pinned,me.muted,UTC_TIMESTAMP(3) AS db_now,peer.user_id AS peer_id,
                   IF(f.pair_low_id=me.user_id,f.low_remark,f.high_remark) AS remark
                 FROM room r JOIN room_member me ON me.room_id=r.id AND me.user_id=? AND me.active=1
                 LEFT JOIN room_member peer ON r.room_type='DIRECT' AND peer.room_id=r.id AND peer.user_id<>me.user_id AND peer.active=1
                 LEFT JOIN friendship f ON f.pair_low_id=LEAST(me.user_id,peer.user_id)
                   AND f.pair_high_id=GREATEST(me.user_id,peer.user_id)
-                WHERE (r.room_type='GROUP' OR (peer.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                WHERE r.dissolved_at IS NULL AND (r.room_type='GROUP' OR (peer.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
                   (b.blocker_id=me.user_id AND b.blocked_id=peer.user_id) OR
                   (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id))))
                 """ + filter + " ORDER BY me.pinned DESC,r.updated_at DESC,r.id ASC LIMIT ?",
@@ -164,6 +165,9 @@ class DirectRoomsController {
                 item.put("name", row.get("name"));
                 item.put("avatarUrl", row.get("avatar_url"));
                 item.put("ownerId", row.get("owner_id"));
+                item.put("myRole", row.get("role"));
+                item.put("allMuted", bool(row.get("all_muted")));
+                item.put("mySpeakMutedUntil", activeMuteUntil(row.get("speak_muted_until"), row.get("db_now")));
             }
             return item;
         }).toList();
@@ -457,13 +461,13 @@ class DirectRoomsController {
         }
 
         if (deniedProblem != null) {
-            validateMentions(room, pending.mentions);
+            validateMentions(room, pending.mentions, false);
             throw deniedProblem;
         }
 
         if (access.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
         validateReplyTarget(room, access, pending.reply);
-        validateMentions(room, pending.mentions);
+        validateMentions(room, pending.mentions, true);
         if (tasks != null && !targets.isEmpty()) {
             tasks.ensureNoInFlightLegacy(room, actor, epoch, targets);
         }
@@ -502,17 +506,37 @@ class DirectRoomsController {
     }
 
     private void validateMentions(String room, List<String> mentions) {
+        validateMentions(room, mentions, true);
+    }
+
+    private void validateMentions(String room, List<String> mentions, boolean checkBotMuted) {
+        boolean anyBotMuted = false;
         for (String mentioned : mentions) {
-            if (!Boolean.TRUE.equals(db.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM room_member m
-                    JOIN room r ON r.id=m.room_id AND r.room_type='GROUP'
+            var rows = db.queryForList("""
+                    SELECT a.account_type,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now
+                    FROM room_member m
+                    JOIN room r ON r.id=m.room_id AND r.room_type='GROUP' AND r.dissolved_at IS NULL
                     JOIN account a ON a.id=m.user_id AND a.status='ACTIVE'
                     LEFT JOIN bot i ON i.bot_id=a.id AND i.enabled=1 AND i.deleted_at IS NULL
                     WHERE m.room_id=? AND m.user_id=? AND m.active=1
-                    AND (a.account_type='HUMAN' OR i.bot_id IS NOT NULL))
-                    """, Boolean.class, room, mentioned))) {
+                    AND (a.account_type='HUMAN' OR i.bot_id IS NOT NULL)
+                    """, room, mentioned);
+            if (rows.isEmpty()) {
                 throw problem(400, "INVALID_ARGUMENT");
             }
+            if (checkBotMuted) {
+                var row = rows.getFirst();
+                if ("BOT".equals(row.get("account_type"))) {
+                    Instant dbNow = toUtcInstant(row.get("db_now"));
+                    Instant mutedUntil = toUtcInstant(row.get("speak_muted_until"));
+                    if (GroupPolicy.isSpeakMuted(mutedUntil, dbNow != null ? dbNow : Instant.now())) {
+                        anyBotMuted = true;
+                    }
+                }
+            }
+        }
+        if (anyBotMuted) {
+            throw problem(403, "BOT_MUTED");
         }
     }
 
@@ -649,11 +673,13 @@ class DirectRoomsController {
     }
 
     static Access access(JdbcTemplate db, RoomSequence roomSequence, String room, String actor, boolean lock, boolean sending) {
-        if (lock && db.queryForList("SELECT id FROM room WHERE id=? FOR UPDATE", room).isEmpty()) {
+        if (lock && db.queryForList("SELECT id FROM room WHERE id=? AND dissolved_at IS NULL FOR UPDATE", room).isEmpty()) {
             throw problem(404, "ROOM_FORBIDDEN");
         }
         Access raw = db.query("""
-                SELECT r.last_seq,r.membership_version,m.member_epoch,m.join_after_seq,m.read_seq,
+                SELECT r.room_type,r.all_muted,r.last_seq,r.membership_version,
+                  m.role,m.speak_muted_until,m.member_epoch,m.join_after_seq,m.read_seq,
+                  UTC_TIMESTAMP(3) AS db_now,
                   peer.user_id AS direct_peer,peer_account.account_type='BOT' AS bot_peer,
                   (peer_account.status='ACTIVE' AND EXISTS (SELECT 1 FROM bot i
                    WHERE i.bot_id=peer.user_id AND i.enabled=1 AND i.deleted_at IS NULL)) AS bot_available,
@@ -663,9 +689,18 @@ class DirectRoomsController {
                 FROM room r JOIN room_member m ON m.room_id=r.id AND m.user_id=? AND m.active=1
                 LEFT JOIN room_member peer ON r.room_type='DIRECT' AND peer.room_id=r.id AND peer.user_id<>m.user_id AND peer.active=1
                 LEFT JOIN account peer_account ON peer_account.id=peer.user_id
-                WHERE r.id=? AND (r.room_type='GROUP' OR peer.user_id IS NOT NULL)
+                WHERE r.id=? AND r.dissolved_at IS NULL AND (r.room_type='GROUP' OR peer.user_id IS NOT NULL)
                 """, (rs, index) -> {
             if (rs.getBoolean("blocked")) throw sending ? problem(403, "USER_BLOCKED") : problem(404, "ROOM_FORBIDDEN");
+            if (sending) {
+                Instant dbNow = toUtcInstant(rs.getObject("db_now"));
+                GroupPolicy.requireCanSpeak(
+                        rs.getString("room_type"),
+                        rs.getString("role"),
+                        rs.getBoolean("all_muted"),
+                        toUtcInstant(rs.getObject("speak_muted_until")),
+                        dbNow != null ? dbNow : Instant.now());
+            }
             return new Access(new BigInteger(rs.getString("member_epoch")),
                     new BigInteger(rs.getString("join_after_seq")), new BigInteger(rs.getString("read_seq")),
                     new BigInteger(rs.getString("last_seq")), rs.getString("membership_version"),
@@ -690,6 +725,27 @@ class DirectRoomsController {
     static String time(Object value) {
         if (value instanceof LocalDateTime local) return HumanSession.time(local.toInstant(ZoneOffset.UTC));
         return HumanSession.time(((Timestamp) value).toInstant());
+    }
+
+    static Instant toUtcInstant(Object value) {
+        if (value == null) return null;
+        if (value instanceof Instant instant) return instant;
+        if (value instanceof LocalDateTime local) return local.toInstant(ZoneOffset.UTC);
+        if (value instanceof Timestamp ts) return ts.toInstant();
+        return Instant.parse(value.toString());
+    }
+
+    static String nullableTime(Object value) {
+        return value == null ? null : time(value);
+    }
+
+    static String activeMuteUntil(Object speakMutedUntil, Object dbNow) {
+        Instant until = toUtcInstant(speakMutedUntil);
+        Instant now = toUtcInstant(dbNow);
+        if (!GroupPolicy.isSpeakMuted(until, now != null ? now : Instant.now())) {
+            return null;
+        }
+        return HumanSession.time(until);
     }
 
     static boolean bool(Object value) {

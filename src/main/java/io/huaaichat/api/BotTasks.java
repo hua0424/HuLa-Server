@@ -257,7 +257,7 @@ class BotTasks {
                   JOIN account ha ON ha.id=? AND ha.status='ACTIVE'
                   JOIN account pa ON pa.id=p.user_id AND pa.status='ACTIVE'
                   JOIN bot i ON i.bot_id=p.user_id AND i.host_id=? AND i.enabled=1 AND i.deleted_at IS NULL
-                  WHERE p.room_id=?
+                  WHERE p.room_id=? AND r.dissolved_at IS NULL
                     AND ((? AND r.room_type='GROUP') OR EXISTS (
                         SELECT 1 FROM room_member h WHERE h.room_id=p.room_id AND h.user_id=ha.id
                           AND h.member_epoch=? AND h.active=1 AND h.join_after_seq<?))
@@ -328,6 +328,7 @@ class BotTasks {
                 JOIN room_member pm ON pm.room_id = t.room_id AND pm.user_id = t.target_bot_id
                   AND pm.active = 1 AND pm.member_epoch = t.target_member_epoch AND pm.join_after_seq < t.message_seq
                 WHERE t.run_id = ?
+                  AND r.dissolved_at IS NULL
                   AND (r.room_type = 'GROUP' OR EXISTS (
                     SELECT 1 FROM room_member hm
                     WHERE hm.room_id = t.room_id AND hm.user_id = t.trigger_user_id

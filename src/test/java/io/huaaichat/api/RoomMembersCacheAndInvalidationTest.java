@@ -236,10 +236,12 @@ class RoomMembersCacheAndInvalidationTest {
 
         // Entry 4: GroupRoomsController.kick (via remove) + Redis failure during afterCommit does not throw
         when(humans.require(req)).thenReturn(new HumanSession.Session("s_1", "u_owner", "WINDOWS", Instant.MAX, Map.of()));
+        when(db.queryForList(eq("SELECT role FROM room_member WHERE room_id=? AND user_id=? AND active=1"),
+                eq(String.class), eq("r_grp"), eq("u_owner"))).thenReturn(List.of("OWNER"));
         when(db.queryForList(eq("SELECT account_type FROM account WHERE id=?"), eq(String.class), eq("u_member")))
                 .thenReturn(List.of("HUMAN"));
-        when(db.queryForList(eq("SELECT active FROM room_member WHERE room_id=? AND user_id=?"), eq("r_grp"), eq("u_member")))
-                .thenReturn(List.of(Map.of("active", 1)));
+        when(db.queryForList(eq("SELECT active,role FROM room_member WHERE room_id=? AND user_id=?"), eq("r_grp"), eq("u_member")))
+                .thenReturn(List.of(Map.of("active", 1, "role", "MEMBER")));
 
         kv.put(RoomMembersCache.key("r_grp"), "[{\"userId\":\"u_member\",\"memberEpoch\":\"1\",\"joinAfterSeq\":\"0\"}]");
         runInSyncTx(true, () -> groupRooms.kick("r_grp", "u_member", req));
