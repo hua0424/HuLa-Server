@@ -159,7 +159,7 @@ class BotTasks {
                     || expected == null || !expected.equals(parent.get("active_connection_epoch"))
                     || !canExecute(task)) continue;
             var view = message.deepCopy();
-            if (view instanceof com.fasterxml.jackson.databind.node.ObjectNode node) node.remove(List.of("clientMessageId", "senderType", "inReplyTo"));
+            if (view instanceof com.fasterxml.jackson.databind.node.ObjectNode node) node.remove("clientMessageId");
             boolean group = "GROUP".equals(task.get("room_type"));
             var scope = group ? fields("kind", "group", "groupId", task.get("room_id"), "topicId", null)
                     : fields("kind", "direct", "peerAccountId", task.get("trigger_user_id"));
@@ -169,6 +169,7 @@ class BotTasks {
                             "ownerAccountId", instance.get("owner_id"), "frameworkId", instance.get("framework_id"),
                             "modelId", instance.get("model_id"), "reasoningEffort", instance.get("reasoning_effort"),
                             "persona", instance.get("persona"), "contextGeneration", instance.get("context_generation").toString(),
+                            "targetMemberEpoch", task.get("target_member_epoch").toString(),
                             "handoverDeadline", DirectRoomsController.time(task.get("handover_deadline")),
                             "triggerUserId", task.get("trigger_user_id"), "message", view), batches);
         }

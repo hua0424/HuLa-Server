@@ -637,6 +637,80 @@ class AcceptedGroupTaskDatabaseTest {
         verify(routes, never()).dispatch(anyMap());
     }
 
+    @Test void botContextAssemblerAndQuotedAttachmentEndToEndAgainstMysqlAndRedis() throws Exception {
+        db.update("UPDATE room SET name='测试研发群' WHERE id=?", room);
+        db.update("UPDATE room_member SET nickname_in_room='群昵称Bot' WHERE room_id=? AND user_id=?", room, target);
+        db.update("UPDATE room_member SET nickname_in_room='群昵称Owner' WHERE room_id=? AND user_id=?", room, owner);
+
+        var storage = mock(ObjectStoragePort.class);
+        var files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
+        ReflectionTestUtils.setField(files, "hosts", instances);
+        ReflectionTestUtils.setField(files, "tasks", tasks);
+        var configStore = new SystemConfigStore(db, redis, json);
+        var assembler = new BotContextAssembler(db, instances, tasks, window, configStore, json);
+
+        // 1. Owner sends an IMAGE message (seq 2, unarchived in chat_message) in the group.
+        String quotedAtt = id("att_");
+        byte[] imgBytes = "real-png-data".getBytes(StandardCharsets.UTF_8);
+        when(storage.getObject(ATTACHMENTS, quotedAtt)).thenReturn(new ByteArrayInputStream(imgBytes));
+        db.update("""
+                INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,content_type,
+                  byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
+                VALUES (?,?,?,?,1,'diagram.png','image/png',?,?,'UPLOADED',
+                  UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL 1 HOUR,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                """, quotedAtt, ATTACHMENTS.key(quotedAtt), room, owner, imgBytes.length, hash("real-png-data"));
+        var imgResp = json.valueToTree(rooms.send(room, json.valueToTree(fields(
+                "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
+                "kind", "IMAGE", "body", fields("attachmentId", quotedAtt))), admin).getBody());
+        String quotedMsgId = imgResp.at("/message/messageId").asText();
+
+        // 2. Sender replies to that unarchived IMAGE message and mentions target bot (seq 3).
+        send(json.valueToTree(fields(
+                "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
+                "kind", "TEXT", "body", fields("text", "@bot 看下这张图"),
+                "mentions", List.of(target), "inReplyTo", quotedMsgId)));
+
+        try {
+            // 3. BotContextAssembler reads V3 system_config, Redis history + independent quotedMessage.
+            var ctx = json.valueToTree(assembler.context(delivery, "0", host));
+            assertEquals("GROUP", ctx.path("roomType").asText());
+            assertEquals("测试研发群", ctx.path("roomName").asText());
+            assertEquals("群昵称Bot", ctx.path("botDisplayName").asText());
+            assertEquals("1", ctx.path("targetMemberEpoch").asText());
+            assertTrue(ctx.path("promptTemplate").asText().contains("{{contextMessages}}"));
+            assertTrue(ctx.path("promptTemplate").asText().contains("{{quotedMessage}}"));
+            assertEquals(2, ctx.path("contextMessages").size());
+            assertEquals(quotedMsgId, ctx.at("/contextMessages/1/messageId").asText());
+            assertEquals("群昵称Owner", ctx.at("/contextMessages/1/senderDisplayName").asText());
+            assertEquals(quotedAtt, ctx.at("/contextMessages/1/body/attachmentId").asText());
+            assertEquals(quotedMsgId, ctx.at("/quotedMessage/messageId").asText());
+            assertEquals("diagram.png", ctx.at("/quotedMessage/body/fileName").asText());
+
+            // 4. Host can download the quoted unarchived attachment via hostContent() (200 OK).
+            host.setMethod("GET");
+            var download = files.hostContent(delivery, quotedAtt, host);
+            assertEquals(200, download.getStatusCode().value());
+            var out = new ByteArrayOutputStream();
+            download.getBody().writeTo(out);
+            assertArrayEquals(imgBytes, out.toByteArray());
+
+            // 5. Expired visible attachment returns 410 ATTACHMENT_EXPIRED.
+            db.update("UPDATE attachment SET expires_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE id=?", quotedAtt);
+            var expired = assertThrows(Problem.class, () -> files.hostContent(delivery, quotedAtt, host));
+            assertEquals(410, expired.status);
+            assertEquals("ATTACHMENT_EXPIRED", expired.getMessage());
+
+            // 6. Pre-join attachment (message_seq <= join_after_seq) returns 404 ATTACHMENT_NOT_FOUND.
+            db.update("UPDATE attachment SET expires_at=UTC_TIMESTAMP(3)+INTERVAL 1 HOUR WHERE id=?", quotedAtt);
+            db.update("UPDATE room_member SET join_after_seq=2 WHERE room_id=? AND user_id=?", room, target);
+            var hidden = assertThrows(Problem.class, () -> files.hostContent(delivery, quotedAtt, host));
+            assertEquals(404, hidden.status);
+            assertEquals("ATTACHMENT_NOT_FOUND", hidden.getMessage());
+        } finally {
+            redis.delete(SystemConfigStore.cacheKey(SystemConfigStore.GROUP_BOT_CONTEXT));
+        }
+    }
+
     @Nested
     class TaskStatusAudience {
         private final String observer = id("u_");

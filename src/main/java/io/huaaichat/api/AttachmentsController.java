@@ -283,8 +283,21 @@ class AttachmentsController {
             throw problem(404, "ATTACHMENT_NOT_FOUND");
         }
         var row = db.queryForList("""
-                SELECT * FROM attachment WHERE id=? AND room_id=? AND message_id=? AND message_seq=?
-                """, identifier(attachment), task.get("room_id"), task.get("message_id"), task.get("message_seq"))
+                SELECT a.*
+                FROM attachment a
+                JOIN room_member bm
+                  ON bm.room_id = a.room_id
+                 AND bm.user_id = ?
+                 AND bm.active = 1
+                 AND bm.member_epoch = ?
+                WHERE a.id = ?
+                  AND a.room_id = ?
+                  AND a.state = 'BOUND'
+                  AND a.message_seq IS NOT NULL
+                  AND a.message_seq > bm.join_after_seq
+                  AND a.message_seq <= ?
+                """, task.get("target_bot_id"), task.get("target_member_epoch"),
+                identifier(attachment), task.get("room_id"), task.get("message_seq"))
                 .stream().findFirst().orElseThrow(() -> problem(404, "ATTACHMENT_NOT_FOUND"));
         return stream(attachment, request, row);
     }
