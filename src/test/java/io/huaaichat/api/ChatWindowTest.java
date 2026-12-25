@@ -16,7 +16,6 @@ import java.net.SocketTimeoutException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static io.huaaichat.api.ChatApi.fields;
 import static io.huaaichat.api.DirectRoomsController.page;
@@ -35,23 +34,16 @@ class ChatWindowTest {
 
     @Test void provesOnlyContiguousInspectedSequences() {
         var upper = BigInteger.valueOf(18);
-        var none = Set.<String>of();
-        assertNull(page(List.of(), "u", none, upper, 1).start());
-        assertNull(page(List.of(row(17)), "u", none, upper, 1).start());
-        var gap = page(List.of(row(18), row(16)), "u", none, upper, 2);
+        assertNull(page(List.of(), "u", upper, 1).start());
+        assertNull(page(List.of(row(17)), "u", upper, 1).start());
+        var gap = page(List.of(row(18), row(16)), "u", upper, 2);
         assertNull(gap.start());
         assertEquals("16", gap.messages().getFirst().path("seq").asText());
         assertFalse(gap.messages().getLast().has("clientMessageId"));
-        var fallback = page(List.of(row(18), row(17)), "u", none, upper, 2, true);
+        var fallback = page(List.of(row(18), row(17)), "u", upper, 2, true);
         assertNull(fallback.start());
         assertEquals(2, fallback.messages().size());
-        var filtered = page(List.of(row(18), row(17), row(16)), "u", Set.of("u17"), upper, 2);
-        assertEquals("16", filtered.start());
-        assertEquals(2, filtered.messages().size());
-        var hidden = page(List.of(row(18), row(17)), "u", Set.of("u18", "u17"), upper, 1);
-        assertTrue(hidden.messages().isEmpty());
-        assertEquals("17", hidden.start());
-        var limited = page(List.of(row(17), row(16)), "u17", none, upper.subtract(BigInteger.ONE), 1);
+        var limited = page(List.of(row(17), row(16)), "u17", upper.subtract(BigInteger.ONE), 1);
         assertEquals("17", limited.start());
         assertTrue(limited.more());
         assertTrue(limited.messages().getFirst().has("clientMessageId"));

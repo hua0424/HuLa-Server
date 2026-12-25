@@ -224,19 +224,26 @@ class BotAdmissionDatabaseTest {
         assertEquals("UPLOADED", db.queryForObject("SELECT state FROM attachment WHERE id=?", String.class, file));
     }
 
-    @ParameterizedTest @ValueSource(strings = {"missing", "inactive", "disabled", "deleted", "blocked", "reverse"})
+    @ParameterizedTest @ValueSource(strings = {"missing", "inactive", "disabled", "deleted"})
     void invalidMentionTakesPriorityOverPolicy(String reason) {
         switch (reason) {
             case "inactive" -> db.update("UPDATE room_member SET active=0 WHERE room_id=? AND user_id=?", room, target);
             case "disabled" -> db.update("UPDATE bot SET enabled=0 WHERE bot_id=?", target);
             case "deleted" -> db.update("UPDATE bot SET deleted_at=NOW(3) WHERE bot_id=?", target);
-            case "blocked", "reverse" -> db.update("INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,NOW(3))",
-                    reason.equals("blocked") ? sender : target, reason.equals("blocked") ? target : sender);
         }
         var message = input("TEXT", target, reason.equals("missing") ? id("u_") : owner);
         var error = assertThrows(Problem.class, () -> rooms.send(room, message, member));
         assertEquals(400, error.status);
         assertEquals("INVALID_ARGUMENT", error.getMessage());
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"blocked", "reverse"})
+    void blockedGroupMentionIsValidAndRespectsBotPolicy(String reason) {
+        db.update("INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,NOW(3))",
+                reason.equals("blocked") ? sender : target, reason.equals("blocked") ? target : sender);
+        denied(() -> rooms.send(room, input("TEXT", target, owner), member));
+        mode(BotMode.ALL);
+        assertEquals(201, rooms.send(room, input("TEXT", target, owner), member).getStatusCode().value());
     }
 
     @ParameterizedTest @EnumSource(BotMode.class)

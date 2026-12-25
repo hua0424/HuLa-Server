@@ -90,7 +90,7 @@ class RoomSequenceAndWindowTest {
         when(values.get("aichat:v2:seq:r_1")).thenReturn("25");
         when(values.multiGet(List.of("aichat:v2:seq:r_1"))).thenReturn(List.of("25"));
 
-        // 1. GET /api/v2/rooms uses Redis seq=25, passes limit=10 (preserves multi-unread & blocked-latest preview), keeps SQL sort untouched.
+        // 1. GET /api/v2/rooms uses Redis seq=25, passes limit=10, includes all group senders without user_block filtering, keeps SQL sort untouched.
         Map<String, Object> roomRow = new LinkedHashMap<>();
         roomRow.put("id", "r_1");
         roomRow.put("updated_at", Timestamp.from(Instant.parse("2026-12-24T10:00:00Z")));
@@ -109,19 +109,18 @@ class RoomSequenceAndWindowTest {
         roomRow.put("remark", null);
         when(db.queryForList(contains("ORDER BY me.pinned DESC,r.updated_at DESC,r.id ASC"), any(Object[].class)))
                 .thenReturn(List.of(roomRow));
-        when(db.queryForList(contains("FROM user_block"), eq(String.class), eq("u_1"), eq("u_1")))
-                .thenReturn(List.of("u_blocked"));
-        ObjectNode blockedLatest = json.createObjectNode().put("messageId", "m_25").put("seq", "25").put("senderId", "u_blocked");
+        ObjectNode latest = json.createObjectNode().put("messageId", "m_25").put("seq", "25").put("senderId", "u_blocked");
         ObjectNode preview = json.createObjectNode().put("messageId", "m_24").put("seq", "24").put("senderId", "u_2");
         ObjectNode olderUnread = json.createObjectNode().put("messageId", "m_23").put("seq", "23").put("senderId", "u_2");
-        when(window.read(anyList())).thenReturn(Map.of("r_1", List.of(blockedLatest, preview, olderUnread)));
+        when(window.read(anyList())).thenReturn(Map.of("r_1", List.of(latest, preview, olderUnread)));
 
         var roomsResp = direct.rooms(50, "", req);
         var items = (List<Map<String, Object>>) roomsResp.get("items");
         assertThat(items).hasSize(1);
         assertThat(items.getFirst().get("roomLastSeq")).isEqualTo("25");
-        assertThat(((ObjectNode) items.getFirst().get("previewMessage")).path("messageId").asText()).isEqualTo("m_24");
-        assertThat(items.getFirst().get("visibleUnreadCount")).isEqualTo(2L);
+        assertThat(((ObjectNode) items.getFirst().get("previewMessage")).path("messageId").asText()).isEqualTo("m_25");
+        assertThat(items.getFirst().get("visibleUnreadCount")).isEqualTo(3L);
+        verify(db, never()).queryForList(contains("FROM user_block"), eq(String.class), any(Object[].class));
         var rangesCaptor = ArgumentCaptor.forClass(List.class);
         verify(window).read(rangesCaptor.capture());
         MessageWindow.Range roomsRange = (MessageWindow.Range) rangesCaptor.getValue().getFirst();

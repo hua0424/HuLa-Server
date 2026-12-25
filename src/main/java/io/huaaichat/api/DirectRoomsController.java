@@ -146,12 +146,11 @@ class DirectRoomsController {
             return new MessageWindow.Range(roomId, sequence(row.get("join_after_seq").toString()),
                     effectiveLastSeqs.get(roomId), 10);
         }).toList());
-        var blocked = blocked(actor);
         var items = page.stream().map(row -> {
             var room = (String) row.get("id");
             var read = sequence(row.get("read_seq").toString());
             var roomLast = effectiveLastSeqs.get(room);
-            var visible = windows.get(room).stream().filter(msg -> !blocked.contains(msg.path("senderId").asText())).toList();
+            var visible = windows.get(room);
             var preview = visible.isEmpty() ? null : project(visible.getFirst(), actor);
             long unread = visible.stream().filter(msg -> !actor.equals(msg.path("senderId").asText())
                     && sequence(msg.path("seq").asText()).compareTo(read) > 0).count();
@@ -214,31 +213,26 @@ class DirectRoomsController {
         Access access = access(identifier(room), actor, false);
         BigInteger upper = beforeSeq == null || beforeSeq.isEmpty() ? access.last
                 : access.last.min(sequence(beforeSeq).subtract(BigInteger.ONE));
-        var blocked = blocked(actor);
         var redisRows = window.read(new MessageWindow.Range(room, access.joinAfter, upper, 0));
-        int visibleRedis = 0;
-        for (var row : redisRows) {
-            if (!blocked.contains(row.path("senderId").asText())) visibleRedis++;
-        }
         boolean coveredToJoinAfter = upper.compareTo(access.joinAfter) <= 0
                 || isContiguousDownTo(redisRows, upper, access.joinAfter.add(BigInteger.ONE));
         boolean fellBackToDb = false;
         List<ObjectNode> combined = redisRows;
-        if (visibleRedis < limit + 1 && !coveredToJoinAfter) {
+        if (redisRows.size() < limit + 1 && !coveredToJoinAfter) {
             BigInteger dbBeforeSeq = upper.add(BigInteger.ONE);
             if (dbBeforeSeq.compareTo(access.joinAfter.add(BigInteger.ONE)) > 0) {
                 fellBackToDb = true;
-                var dbRows = loadArchivedMessages(room, actor, access.joinAfter, dbBeforeSeq, limit + 1);
+                var dbRows = loadArchivedMessages(room, access.joinAfter, dbBeforeSeq, limit + 1);
                 if (!dbRows.isEmpty()) {
                     combined = mergeNewestFirst(redisRows, dbRows);
                 }
             }
         }
-        var page = page(combined, actor, blocked, upper, limit, fellBackToDb);
+        var page = page(combined, actor, upper, limit, fellBackToDb);
         return fields("roomId", room, "memberEpoch", access.epoch.toString(), "membershipVersion", access.version,
                 "roomLastSeq", access.last.toString(), "readSeq", access.read.toString(), "historyStartSeq", page.start,
                 "messages", page.messages,
-                "activeRuns", tasks == null ? List.of() : tasks.activeRuns(room, actor, access.joinAfter), "hasMore", page.more);
+                "activeRuns", tasks == null ? List.of() : tasks.activeRuns(room, access.joinAfter), "hasMore", page.more);
     }
 
     @PutMapping("/{room}/read-position")
@@ -353,8 +347,8 @@ class DirectRoomsController {
         BigInteger seq = null;
         try {
             if (access.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
-            validateReplyTarget(room, actor, access, pending.reply);
-            validateMentions(room, actor, pending.mentions);
+            validateReplyTarget(room, access, pending.reply);
+            validateMentions(room, pending.mentions);
             seq = allocateSeq(room, access.last);
             String messageId = id("m_");
             String committedAt = HumanSession.time(Instant.now());
@@ -444,13 +438,13 @@ class DirectRoomsController {
         }
 
         if (policyDenied) {
-            validateMentions(room, actor, pending.mentions);
+            validateMentions(room, pending.mentions);
             throw BotPolicy.denied();
         }
 
         if (access.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
-        validateReplyTarget(room, actor, access, pending.reply);
-        validateMentions(room, actor, pending.mentions);
+        validateReplyTarget(room, access, pending.reply);
+        validateMentions(room, pending.mentions);
         if (tasks != null && !targets.isEmpty()) {
             tasks.ensureNoInFlightLegacy(room, actor, epoch, targets);
         }
@@ -475,22 +469,20 @@ class DirectRoomsController {
         return roomSequence == null ? fallbackLast.add(BigInteger.ONE) : roomSequence.nextSeq(room);
     }
 
-    private void validateReplyTarget(String room, String actor, Access access, String reply) {
+    private void validateReplyTarget(String room, Access access, String reply) {
         if (reply == null) return;
-        var denied = blocked(actor);
         boolean inWindow = window.read(new MessageWindow.Range(room, access.joinAfter, access.last, 0)).stream()
-                .anyMatch(m -> reply.equals(m.path("messageId").asText())
-                        && !denied.contains(m.path("senderId").asText()));
+                .anyMatch(m -> reply.equals(m.path("messageId").asText()));
         if (inWindow) return;
         var archived = db.queryForList("""
                 SELECT sender_id FROM chat_message WHERE room_id=? AND id=? AND seq>? AND seq<=?
                 """, String.class, room, reply, access.joinAfter, access.last);
-        if (archived.isEmpty() || denied.contains(archived.getFirst())) {
+        if (archived.isEmpty()) {
             throw problem(400, "INVALID_ARGUMENT");
         }
     }
 
-    private void validateMentions(String room, String actor, List<String> mentions) {
+    private void validateMentions(String room, List<String> mentions) {
         for (String mentioned : mentions) {
             if (!Boolean.TRUE.equals(db.queryForObject("""
                     SELECT EXISTS(SELECT 1 FROM room_member m
@@ -498,11 +490,8 @@ class DirectRoomsController {
                     JOIN account a ON a.id=m.user_id AND a.status='ACTIVE'
                     LEFT JOIN bot i ON i.bot_id=a.id AND i.enabled=1 AND i.deleted_at IS NULL
                     WHERE m.room_id=? AND m.user_id=? AND m.active=1
-                    AND (a.account_type='HUMAN' OR i.bot_id IS NOT NULL)
-                    AND NOT EXISTS (SELECT 1 FROM user_block b
-                        WHERE (b.blocker_id=? AND b.blocked_id=m.user_id)
-                           OR (b.blocked_id=? AND b.blocker_id=m.user_id)))
-                    """, Boolean.class, room, mentioned, actor, actor))) {
+                    AND (a.account_type='HUMAN' OR i.bot_id IS NOT NULL))
+                    """, Boolean.class, room, mentioned))) {
                 throw problem(400, "INVALID_ARGUMENT");
             }
         }
@@ -524,25 +513,15 @@ class DirectRoomsController {
         return ResponseEntity.ok(result(messageId, seq, clientId, committedAt, original, actor));
     }
 
-    private Set<String> blocked(String actor) {
-        return new HashSet<>(db.queryForList("""
-                SELECT blocked_id FROM user_block WHERE blocker_id=?
-                UNION ALL SELECT blocker_id FROM user_block WHERE blocked_id=?
-                """, String.class, actor, actor));
-    }
-
-    private List<ObjectNode> loadArchivedMessages(String room, String actor, BigInteger joinAfter,
+    private List<ObjectNode> loadArchivedMessages(String room, BigInteger joinAfter,
                                                   BigInteger beforeSeq, int needed) {
         var rows = db.queryForList("""
                 SELECT id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
                   in_reply_to,source_run_id,client_message_id,committed_at
                 FROM chat_message
                 WHERE room_id=? AND seq<? AND seq>?
-                  AND NOT EXISTS (SELECT 1 FROM user_block b
-                    WHERE (b.blocker_id=? AND b.blocked_id=chat_message.sender_id)
-                       OR (b.blocked_id=? AND b.blocker_id=chat_message.sender_id))
                 ORDER BY seq DESC LIMIT ?
-                """, room, beforeSeq, joinAfter, actor, actor, needed);
+                """, room, beforeSeq, joinAfter, needed);
         var out = new ArrayList<ObjectNode>(rows.size());
         for (var row : rows) {
             out.add(toMessageNode(row));
@@ -607,11 +586,11 @@ class DirectRoomsController {
 
     record Page(List<ObjectNode> messages, String start, boolean more) {}
 
-    static Page page(List<ObjectNode> rows, String actor, Set<String> blocked, BigInteger upper, int limit) {
-        return page(rows, actor, blocked, upper, limit, false);
+    static Page page(List<ObjectNode> rows, String actor, BigInteger upper, int limit) {
+        return page(rows, actor, upper, limit, false);
     }
 
-    static Page page(List<ObjectNode> rows, String actor, Set<String> blocked, BigInteger upper, int limit,
+    static Page page(List<ObjectNode> rows, String actor, BigInteger upper, int limit,
                      boolean fellBackToDb) {
         var messages = new ArrayList<ObjectNode>();
         String start = null;
@@ -619,13 +598,9 @@ class DirectRoomsController {
         boolean hasGap = false;
         BigInteger expected = upper;
         for (var row : rows) {
-            boolean visible = !blocked.contains(row.path("senderId").asText());
             if (messages.size() == limit) {
-                if (visible) {
-                    more = true;
-                    break;
-                }
-                continue;
+                more = true;
+                break;
             }
             var seq = sequence(row.path("seq").asText());
             if (!hasGap && seq.equals(expected)) {
@@ -634,7 +609,7 @@ class DirectRoomsController {
             } else {
                 hasGap = true;
             }
-            if (visible) messages.add(project(row, actor));
+            messages.add(project(row, actor));
         }
         Collections.reverse(messages);
         // Hard red line: conservatively output historyStartSeq = null on any cross-layer DB fallback or seq gap.

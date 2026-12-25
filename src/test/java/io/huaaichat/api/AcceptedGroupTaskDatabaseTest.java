@@ -247,18 +247,22 @@ class AcceptedGroupTaskDatabaseTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"targetEpoch", "removedTarget", "disabled", "blocked", "direct"})
+    @ValueSource(strings = {"targetEpoch", "removedTarget", "disabled", "direct", "directBlocked"})
     void otherRestrictionsStillApply(String reason) {
         String run = acknowledge();
-        kick();
+        if (!reason.equals("directBlocked")) kick();
         switch (reason) {
             case "targetEpoch" -> db.update("UPDATE room_member SET member_epoch=2 WHERE room_id=? AND user_id=?", room, target);
             case "removedTarget" -> tx.executeWithoutResult(status -> groups.kick(room, target, admin));
             case "disabled" -> db.update("UPDATE account SET status='DISABLED' WHERE id=?", sender);
-            case "blocked" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", target, sender);
             case "direct" -> db.update("UPDATE room SET room_type='DIRECT' WHERE id=?", room);
+            case "directBlocked" -> {
+                db.update("UPDATE room SET room_type='DIRECT' WHERE id=?", room);
+                db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", target, sender);
+            }
         }
         assertEquals("NOT_FOUND", tx.execute(status -> tasks.receipt(conn, ack)).get("status"));
+        assertEquals("REJECTED_PERMISSION", tasks.findDelivery(delivery).get("state"));
         assertEquals(404, assertThrows(Problem.class, () -> finish(run)).status);
     }
 
@@ -619,8 +623,8 @@ class AcceptedGroupTaskDatabaseTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"kickedBot", "disabledBotAccount", "blockedBot"})
-    void progressBlocksKickedDisabledOrBlockedBotInSingleReadOnlyQuery(String reason) {
+    @ValueSource(strings = {"kickedBot", "disabledBotAccount", "directBlockedBot"})
+    void progressBlocksKickedDisabledOrDirectBlockedBotInSingleReadOnlyQuery(String reason) {
         String run = acknowledge();
         var progressFrame = json.valueToTree(fields("runId", run, "chunkSeq", 1, "text", "working..."));
         clearInvocations(routes);
@@ -631,10 +635,163 @@ class AcceptedGroupTaskDatabaseTest {
         switch (reason) {
             case "kickedBot" -> tx.executeWithoutResult(status -> groups.kick(room, target, admin));
             case "disabledBotAccount" -> db.update("UPDATE account SET status='DISABLED' WHERE id=?", target);
-            case "blockedBot" -> db.update("INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,NOW(3))", sender, target);
+            case "directBlockedBot" -> {
+                db.update("UPDATE room SET room_type='DIRECT' WHERE id=?", room);
+                db.update("INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,NOW(3))", sender, target);
+            }
         }
         tasks.progress(conn, json.valueToTree(fields("runId", run, "chunkSeq", 2, "text", "should be blocked")));
         verify(routes, never()).dispatch(anyMap());
+    }
+
+    @Test void groupBlockKeepsAllGroupVisibilityWhileDirectAndInvitesStayBlocked() throws Exception {
+        var storage = mock(ObjectStoragePort.class);
+        var files = new AttachmentsController(db, humans, storage, manager, "3600", policy);
+        var contacts = new ContactsController(db, humans, outbox, new GroupChanges(db, outbox));
+        var pair = ContactsController.Pair.of(owner, sender);
+        String directRoom = null;
+        String otherGroup = id("r_");
+        String groupAtt = id("att_");
+        String directAtt = id("att_");
+        try {
+            // Setup friendship, a DIRECT room between owner & sender, and a second group for invite block checks.
+            db.update("""
+                    INSERT INTO friendship(pair_low_id,pair_high_id,created_by,created_at,updated_at)
+                    VALUES (?,?,?,NOW(3),NOW(3))
+                    """, pair.low(), pair.high(), owner);
+            directRoom = json.valueToTree(tx.execute(s -> rooms.direct(json.valueToTree(fields("peerUserId", sender)), admin)).getBody())
+                    .path("roomId").asText();
+            db.update("INSERT INTO room(id,room_type,owner_id,created_at,updated_at) VALUES (?,'GROUP',?,NOW(3),NOW(3))", otherGroup, owner);
+            db.update("INSERT INTO room_member(room_id,user_id,role,joined_at,updated_at) VALUES (?,?,'OWNER',NOW(3),NOW(3))", otherGroup, owner);
+
+            // Upload and bind an attachment in DIRECT before blocking.
+            byte[] data = "secret".getBytes(StandardCharsets.UTF_8);
+            when(storage.getObject(ATTACHMENTS, directAtt)).thenReturn(new ByteArrayInputStream(data));
+            when(storage.getObject(ATTACHMENTS, groupAtt)).thenReturn(new ByteArrayInputStream(data));
+            db.update("""
+                    INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,content_type,
+                      byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
+                    VALUES (?,?,?,?,1,'direct.txt','text/plain',?,?,'UPLOADED',
+                      UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL 1 HOUR,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """, directAtt, ATTACHMENTS.key(directAtt), directRoom, sender, data.length, hash("secret"));
+            rooms.send(directRoom, json.valueToTree(fields(
+                    "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
+                    "kind", "FILE", "body", fields("attachmentId", directAtt))), member);
+
+            // Create a pending group invite from owner to sender in otherGroup (must expire on block).
+            var invited = json.valueToTree(tx.execute(s -> groups.invite(otherGroup, json.valueToTree(fields("targetUserId", sender)), admin)).getBody());
+            String inviteId = invited.path("inviteId").asText();
+
+            // Owner blocks sender -> rooms.changed emitted ONLY for DIRECT room, NOT for shared GROUP room; pending invite expired.
+            db.update("DELETE FROM outbox_event WHERE sharding_key IN (?,?)", room, directRoom);
+            tx.execute(s -> contacts.block(sender, json.valueToTree(fields("blocked", true)), admin));
+            assertEquals(0, db.queryForObject(
+                    "SELECT COUNT(*) FROM outbox_event WHERE sharding_key=? AND tag='rooms.changed'", Integer.class, room));
+            assertEquals(2, db.queryForObject(
+                    "SELECT COUNT(*) FROM outbox_event WHERE sharding_key=? AND tag='rooms.changed'", Integer.class, directRoom));
+            assertEquals("EXPIRED", db.queryForObject("SELECT status FROM room_invite WHERE id=?", String.class, inviteId));
+
+            // 1v1 invariants stay blocked: DIRECT rooms list/history/send/attachment and group invite between blocked humans.
+            var ownerRooms = json.valueToTree(rooms.rooms(50, "", admin)).path("items");
+            for (JsonNode item : ownerRooms) {
+                assertNotEquals(directRoom, item.path("roomId").asText());
+            }
+            String finalDirectRoom = directRoom;
+            assertEquals(404, assertThrows(Problem.class, () -> rooms.messages(finalDirectRoom, null, 20, admin)).status);
+            var sendDirectErr = assertThrows(Problem.class, () -> rooms.send(finalDirectRoom, json.valueToTree(fields(
+                    "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
+                    "kind", "TEXT", "body", fields("text", "blocked dm"))), admin));
+            assertEquals(403, sendDirectErr.status);
+            assertEquals("USER_BLOCKED", sendDirectErr.getMessage());
+            admin.setMethod("GET");
+            assertEquals(404, assertThrows(Problem.class, () -> files.content(directAtt, admin)).status);
+            var inviteErr = assertThrows(Problem.class, () -> tx.execute(s ->
+                    groups.invite(otherGroup, json.valueToTree(fields("targetUserId", sender)), admin)));
+            assertEquals(403, inviteErr.status);
+            assertEquals("USER_BLOCKED", inviteErr.getMessage());
+
+            // Sender also blocks target bot, then sends a FILE message in the shared GROUP room.
+            db.update("INSERT INTO user_block(blocker_id,blocked_id,created_at) VALUES (?,?,NOW(3))", sender, target);
+            db.update("""
+                    INSERT INTO attachment(id,object_key,room_id,uploader_id,uploader_member_epoch,file_name,content_type,
+                      byte_size,sha256,state,uploaded_at,expires_at,created_at,updated_at)
+                    VALUES (?,?,?,?,1,'group.txt','text/plain',?,?,'UPLOADED',
+                      UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)+INTERVAL 1 HOUR,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """, groupAtt, ATTACHMENTS.key(groupAtt), room, sender, data.length, hash("secret"));
+            var groupFileSent = json.valueToTree(rooms.send(room, json.valueToTree(fields(
+                    "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
+                    "kind", "FILE", "body", fields("attachmentId", groupAtt))), member).getBody());
+            String groupFileMsgId = groupFileSent.at("/message/messageId").asText();
+
+            // Shared GROUP room: owner sees sender's preview & unread, history, attachment download, reply & @mention (human + bot).
+            JsonNode groupItem = null;
+            for (JsonNode item : json.valueToTree(rooms.rooms(50, "", admin)).path("items")) {
+                if (room.equals(item.path("roomId").asText())) groupItem = item;
+            }
+            assertNotNull(groupItem);
+            assertEquals(groupFileMsgId, groupItem.at("/previewMessage/messageId").asText());
+            assertEquals(2L, groupItem.path("visibleUnreadCount").asLong());
+
+            admin.setMethod("GET");
+            assertEquals(200, files.content(groupAtt, admin).getStatusCode().value());
+
+            // Archive seq=1 into MySQL and clear Redis slot(1) so owner reads blocked sender's archived message via tiered fallback.
+            db.update("""
+                    INSERT INTO chat_message(id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,committed_at)
+                    VALUES (?,?,1,?,'HUMAN','TEXT','{\"text\":\"test\"}','[]',UTC_TIMESTAMP(3))
+                    """, message.path("messageId").asText(), room, sender);
+            redis.delete(slot(1));
+            var historyForOwner = json.valueToTree(rooms.messages(room, null, 10, admin)).path("messages");
+            assertEquals(2, historyForOwner.size());
+            assertEquals(message.path("messageId").asText(), historyForOwner.get(0).path("messageId").asText());
+            assertEquals(groupFileMsgId, historyForOwner.get(1).path("messageId").asText());
+
+            // Owner can reply to blocked sender's message and @mention blocked sender; sender can trigger & finish blocked bot in group.
+            var replyResp = rooms.send(room, json.valueToTree(fields(
+                    "clientMessageId", UUID.randomUUID().toString(), "memberEpoch", "1",
+                    "kind", "TEXT", "body", fields("text", "replying to blocked"),
+                    "inReplyTo", groupFileMsgId, "mentions", List.of(sender, target))), admin);
+            assertEquals(201, replyResp.getStatusCode().value());
+
+            String run = acknowledge();
+            clearInvocations(routes);
+            tasks.progress(conn, json.valueToTree(fields("runId", run, "chunkSeq", 1, "text", "group progress")));
+            verify(routes, times(1)).dispatch(anyMap());
+            assertEquals(List.of(fields("messageId", message.get("messageId").asText(),
+                    "targetBotId", target, "state", "BUSY")), tasks.activeRuns(room, java.math.BigInteger.ZERO));
+            assertEquals("COMPLETED", finish(run).get("state"));
+
+            // Unblock also emits rooms.changed ONLY for DIRECT room.
+            db.update("DELETE FROM outbox_event WHERE sharding_key IN (?,?)", room, directRoom);
+            tx.execute(s -> contacts.block(sender, json.valueToTree(fields("blocked", false)), admin));
+            assertEquals(0, db.queryForObject(
+                    "SELECT COUNT(*) FROM outbox_event WHERE sharding_key=? AND tag='rooms.changed'", Integer.class, room));
+            assertEquals(2, db.queryForObject(
+                    "SELECT COUNT(*) FROM outbox_event WHERE sharding_key=? AND tag='rooms.changed'", Integer.class, directRoom));
+        } finally {
+            String finalDirect = directRoom;
+            if (finalDirect != null) {
+                redis.delete(List.of(RoomMembersCache.key(finalDirect), RoomSequence.key(finalDirect), "aichat:v2:recent:" + finalDirect));
+            }
+            redis.delete(List.of(RoomMembersCache.key(otherGroup), RoomSequence.key(otherGroup), "aichat:v2:recent:" + otherGroup));
+            tx.executeWithoutResult(status -> {
+                db.update("DELETE FROM user_block WHERE blocker_id IN (?,?,?) OR blocked_id IN (?,?,?)",
+                        owner, sender, target, owner, sender, target);
+                db.update("DELETE FROM notification WHERE room_id=?", otherGroup);
+                db.update("DELETE FROM room_invite WHERE room_id=?", otherGroup);
+                db.update("DELETE FROM outbox_event WHERE sharding_key IN (?,?)", otherGroup, finalDirect == null ? "" : finalDirect);
+                db.update("DELETE FROM attachment WHERE id IN (?,?)", groupAtt, directAtt);
+                if (finalDirect != null) {
+                    for (String table : List.of("chat_message", "attachment", "bot_task", "room_member")) {
+                        db.update("DELETE FROM " + table + " WHERE room_id=?", finalDirect);
+                    }
+                    db.update("DELETE FROM room WHERE id=?", finalDirect);
+                }
+                db.update("DELETE FROM room_member WHERE room_id=?", otherGroup);
+                db.update("DELETE FROM room WHERE id=?", otherGroup);
+                db.update("DELETE FROM friendship WHERE pair_low_id=? AND pair_high_id=?", pair.low(), pair.high());
+            });
+        }
     }
 
     @Test void botContextAssemblerAndQuotedAttachmentEndToEndAgainstMysqlAndRedis() throws Exception {
@@ -810,7 +967,7 @@ class AcceptedGroupTaskDatabaseTest {
             running(run);
             relay(latestChange());
             assertEquals(List.of(fields("messageId", message.get("messageId").asText(),
-                    "targetBotId", target, "state", "BUSY")), tasks.activeRuns(room, sender, java.math.BigInteger.ZERO));
+                    "targetBotId", target, "state", "BUSY")), tasks.activeRuns(room, java.math.BigInteger.ZERO));
             if (terminal.equals("COMPLETED")) {
                 assertEquals(terminal, finish(run).get("state"));
             } else {
@@ -873,7 +1030,7 @@ class AcceptedGroupTaskDatabaseTest {
             observe();
             String run = acknowledge();
             var busy = latestChange();
-            db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", sender, target);
+            db.update("UPDATE bot SET enabled=0 WHERE bot_id=?", target);
             relay(busy);
             running(run);
             assertEquals("REJECTED_PERMISSION", tasks.findDelivery(delivery).get("state"));
@@ -884,8 +1041,7 @@ class AcceptedGroupTaskDatabaseTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"late", "removed", "rejoined", "disabled", "blocksSender", "blockedBySender",
-                "blocksTarget", "blockedByTarget", "direct"})
+        @ValueSource(strings = {"late", "removed", "rejoined", "disabled", "direct"})
         void excludedObserverGetsNeitherBusyNorDone(String reason) {
             db.update("""
                     INSERT INTO account(id,username,display_name,account_type,created_at,updated_at)
@@ -906,10 +1062,6 @@ class AcceptedGroupTaskDatabaseTest {
                             """, room, observer);
                 }
                 case "disabled" -> db.update("UPDATE account SET status='DISABLED' WHERE id=?", observer);
-                case "blocksSender" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", observer, sender);
-                case "blockedBySender" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", sender, observer);
-                case "blocksTarget" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", observer, target);
-                case "blockedByTarget" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", target, observer);
                 // Keep an otherwise eligible extra row to isolate the room type predicate.
                 case "direct" -> db.update("UPDATE room SET room_type='DIRECT' WHERE id=?", room);
             }
@@ -919,6 +1071,38 @@ class AcceptedGroupTaskDatabaseTest {
             noUpdates("desktop");
             noUpdates(conn.epoch());
             assertEquals(2, frames("phone", "chat.task.updated").size());
+            assertEquals(List.of(), frames("phone", "chat.run.status"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"blocksSender", "blockedBySender", "blocksTarget", "blockedByTarget"})
+        void blockedGroupObserverStillGetsBusyAndDone(String reason) {
+            db.update("""
+                    INSERT INTO account(id,username,display_name,account_type,created_at,updated_at)
+                    VALUES (?,?,?,'HUMAN',NOW(3),NOW(3))
+                    """, observer, observer, observer);
+            db.update("""
+                    INSERT INTO room_member(room_id,user_id,role,member_epoch,joined_at,updated_at)
+                    VALUES (?,?,'MEMBER',7,NOW(3),NOW(3))
+                    """, room, observer);
+            connect(observer, "desktop");
+            String run = acknowledge();
+            switch (reason) {
+                case "blocksSender" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", observer, sender);
+                case "blockedBySender" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", sender, observer);
+                case "blocksTarget" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", observer, target);
+                case "blockedByTarget" -> db.update("INSERT INTO user_block VALUES (?,?,NOW(3))", target, observer);
+            }
+            relay(latestChange());
+            assertObserver("desktop", "BUSY", "2");
+            assertEquals(List.of(fields("messageId", message.get("messageId").asText(),
+                    "targetBotId", target, "state", "BUSY")), tasks.activeRuns(room, java.math.BigInteger.ZERO));
+            batches.clear();
+            assertEquals("COMPLETED", finish(run).get("state"));
+            relay(latestChange());
+            assertObserver("desktop", "DONE", "3");
+            noUpdates(conn.epoch());
+            assertEquals(1, frames("phone", "chat.task.updated").size());
             assertEquals(List.of(), frames("phone", "chat.run.status"));
         }
     }

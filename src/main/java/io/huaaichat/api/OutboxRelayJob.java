@@ -263,11 +263,9 @@ class OutboxRelayJob implements SmartLifecycle {
             String sender = data.path("senderId").asText();
             String room = event.path("roomId").asText();
             BigInteger messageSeq = sequence(data.path("seq").asText());
-            var blocked = roomMembers.blockedWith(sender);
             for (var member : roomMembers.activeHumans(room)) {
                 if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
                 String actor = member.userId();
-                if (blocked.contains(actor)) continue;
                 ObjectNode view = data.deepCopy();
                 if (!actor.equals(sender)) view.remove("clientMessageId");
                 routes.deliver(eventId, actor, null, "chat.message",

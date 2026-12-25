@@ -223,8 +223,6 @@ class MessageArchiveAndTieredReadTest {
             when(rs.getString("membership_version")).thenReturn("1");
             return List.of(inv.<RowMapper<?>>getArgument(1).mapRow(rs, 0));
         });
-        when(db.queryForList(contains("FROM user_block"), eq(String.class), eq("u_alice"), eq("u_alice")))
-                .thenReturn(List.of("u_blocked"));
 
         // Redis has a middle hole: [1005, 1003] (1004 missing in Redis while archived in MySQL).
         ObjectNode redis1005 = json.createObjectNode()
@@ -281,15 +279,15 @@ class MessageArchiveAndTieredReadTest {
         assertThat(messages.get(1).path("clientMessageId").asText()).isEqualTo("cid_alice_1004");
         assertThat(messages.get(2).path("messageId").asText()).isEqualTo("m_1005");
 
-        // Verify fallback SQL uses upper+1 (1006), limit+1 (4), and NOT EXISTS user_block (no NOT IN).
+        // Verify fallback SQL uses upper+1 (1006), limit+1 (4), and has NO user_block or NOT IN clause.
         var sqlCaptor = ArgumentCaptor.forClass(String.class);
         var argsCaptor = ArgumentCaptor.forClass(Object[].class);
         verify(db).queryForList(sqlCaptor.capture(), argsCaptor.capture());
         assertThat(sqlCaptor.getValue())
-                .contains("NOT EXISTS (SELECT 1 FROM user_block")
+                .doesNotContain("user_block")
                 .doesNotContain("NOT IN");
         assertThat(argsCaptor.getValue()).containsExactly(
-                "r_1", BigInteger.valueOf(1006), BigInteger.ZERO, "u_alice", "u_alice", 4);
+                "r_1", BigInteger.valueOf(1006), BigInteger.ZERO, 4);
 
         // Now ask with limit=4: m_4 (from Bob) MUST strip Bob's clientMessageId!
         var pageWithBob = direct.messages("r_1", null, 4, req);

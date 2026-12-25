@@ -251,9 +251,9 @@ class BotTasks {
                         SELECT 1 FROM room_member h WHERE h.room_id=p.room_id AND h.user_id=ha.id
                           AND h.member_epoch=? AND h.active=1 AND h.join_after_seq<?))
                     AND p.user_id=? AND p.member_epoch=? AND p.active=1 AND p.join_after_seq<?
-                    AND NOT EXISTS(SELECT 1 FROM user_block b WHERE
+                    AND (r.room_type='GROUP' OR NOT EXISTS(SELECT 1 FROM user_block b WHERE
                         (b.blocker_id=ha.id AND b.blocked_id=p.user_id) OR
-                        (b.blocker_id=p.user_id AND b.blocked_id=ha.id)))
+                        (b.blocker_id=p.user_id AND b.blocked_id=ha.id))))
                 """, Boolean.class, task.get("trigger_user_id"), task.get("host_id"), task.get("room_id"), executing,
                 task.get("trigger_member_epoch"), task.get("message_seq"), task.get("target_bot_id"),
                 task.get("target_member_epoch"), task.get("message_seq")));
@@ -304,7 +304,7 @@ class BotTasks {
         if (!routes.currentHost(conn)) return;
 
         var rows = db.queryForList("""
-                SELECT t.room_id, t.message_id, t.message_seq, t.trigger_user_id, t.target_bot_id, t.host_id, t.state
+                SELECT t.room_id, r.room_type, t.message_id, t.message_seq, t.trigger_user_id, t.target_bot_id, t.host_id, t.state
                 FROM bot_task t
                 JOIN room r ON r.id = t.room_id
                 JOIN bot b ON b.bot_id = t.target_bot_id AND b.host_id = t.host_id AND b.enabled = 1 AND b.deleted_at IS NULL
@@ -319,11 +319,11 @@ class BotTasks {
                     WHERE hm.room_id = t.room_id AND hm.user_id = t.trigger_user_id
                       AND hm.active = 1 AND hm.member_epoch = t.trigger_member_epoch AND hm.join_after_seq < t.message_seq
                   ))
-                  AND NOT EXISTS (
+                  AND (r.room_type = 'GROUP' OR NOT EXISTS (
                     SELECT 1 FROM user_block ub
                     WHERE (ub.blocker_id = t.trigger_user_id AND ub.blocked_id = t.target_bot_id)
                        OR (ub.blocker_id = t.target_bot_id AND ub.blocked_id = t.trigger_user_id)
-                  )
+                  ))
                 """, runId);
         if (rows.isEmpty()) return;
         var task = rows.getFirst();
@@ -332,7 +332,6 @@ class BotTasks {
         String room = str(task, "room_id");
         String triggerMessageId = str(task, "message_id");
         String botId = str(task, "target_bot_id");
-        String triggerUserId = str(task, "trigger_user_id");
         BigInteger messageSeq = sequence(task.get("message_seq").toString());
         String text = truncateProgressTail(rawText);
 
@@ -342,13 +341,11 @@ class BotTasks {
                 "botId", botId,
                 "chunkSeq", chunkSeq,
                 "text", text)));
-        var blocked = roomMembers.blockedWithEither(triggerUserId, botId);
         Map<String, List<Map<String, Object>>> batches = new HashMap<>();
         String eventId = id("prg_");
         for (var member : roomMembers.activeHumans(room)) {
             if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
             String actor = member.userId();
-            if (blocked.contains(actor)) continue;
             routes.deliver(eventId, actor, null, "chat.run.progress", payload, batches);
         }
         routes.dispatch(batches);
@@ -394,14 +391,11 @@ class BotTasks {
         return fields("items", items);
     }
 
-    List<Map<String, Object>> activeRuns(String room, String actor, BigInteger after) {
+    List<Map<String, Object>> activeRuns(String room, BigInteger after) {
         return db.queryForList("""
                 SELECT t.* FROM bot_task t
                 WHERE room_id=? AND message_seq>? AND state IN ('QUEUED','RUNNING','UNKNOWN_AFTER_RESTART')
-                  AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
-                    (b.blocker_id=? AND b.blocked_id IN (t.trigger_user_id,t.target_bot_id)) OR
-                    (b.blocked_id=? AND b.blocker_id IN (t.trigger_user_id,t.target_bot_id)))
-                """, room, after, actor, actor).stream().filter(this::allowed)
+                """, room, after).stream().filter(this::allowed)
                 .map(t -> fields("messageId", t.get("message_id"), "targetBotId", t.get("target_bot_id"),
                         "state", "BUSY")).toList();
     }
@@ -550,11 +544,9 @@ class BotTasks {
         BigInteger messageSeq = sequence(task.get("message_seq").toString());
         boolean allowed = allowed(task);
         String state = event.path("status").textValue();
-        var blocked = roomMembers.blockedWithEither(sender, target);
         for (var member : roomMembers.activeHumans(room)) {
             if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
             String actor = member.userId();
-            if (blocked.contains(actor)) continue;
             String epoch = member.memberEpoch();
             if (actor.equals(sender) && allowed) {
                 routes.deliver(eventId, actor, null, "chat.task.updated", outbox.parse(outbox.encode(
