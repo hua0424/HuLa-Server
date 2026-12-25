@@ -159,7 +159,7 @@ class Bots {
         var groupList = db.queryForList("""
                 SELECT r.id AS room_id,r.name,r.avatar_url,m.joined_at
                 FROM room_member m JOIN room r ON r.id=m.room_id
-                WHERE m.user_id=? AND m.active=1 AND r.room_type='GROUP'
+                WHERE m.user_id=? AND m.active=1 AND r.room_type='GROUP' AND r.dissolved_at IS NULL
                 ORDER BY m.joined_at DESC,r.id ASC
                 """, botId).stream()
                 .map(row -> fields("roomId", row.get("room_id"), "name", row.get("name"),
@@ -175,7 +175,7 @@ class Bots {
     void removeGroup(@PathVariable String botId, @PathVariable String roomId, HttpServletRequest request) {
         owned(botId, humans.require(request).userId(), true);
         String room = identifier(roomId);
-        if (db.queryForList("SELECT id FROM room WHERE id=? AND room_type='GROUP' FOR UPDATE", room).isEmpty()) {
+        if (db.queryForList("SELECT id FROM room WHERE id=? AND room_type='GROUP' AND dissolved_at IS NULL FOR UPDATE", room).isEmpty()) {
             return;
         }
         var member = db.queryForList("SELECT active FROM room_member WHERE room_id=? AND user_id=?", room, botId);

@@ -65,7 +65,7 @@ class GroupRoomsController {
                 VALUES (?,'GROUP',?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 """, room, name, avatar, actor);
         join(room, actor, "OWNER", "0");
-        changes.roomEvent(room, "ROOM_CREATED", "1", null);
+        changes.roomEvent(room, "ROOM_CREATED", "1", (String) null);
         return ResponseEntity.status(201).body(fields("roomId", room, "roomType", "GROUP", "ownerId", actor,
                 "name", name, "avatarUrl", avatar, "memberEpoch", "1", "membershipVersion", "1"));
     }
@@ -73,16 +73,25 @@ class GroupRoomsController {
     @PatchMapping("/rooms/{room}")
     Map<String, Object> update(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
+        if (input == null || !input.isObject()) throw problem(400, "INVALID_ARGUMENT");
         var group = group(room, true);
-        owner(group, actor);
+        String actorRole = activeRole(room, actor);
+        boolean hasAllMuted = input.has("allMuted");
+        if (hasAllMuted) GroupPolicy.requireCanToggleAllMuted(actorRole);
+        GroupPolicy.requireCanEditGroup(actorRole);
         String name = input.has("name") ? name(input) : (String) group.get("name");
         String avatar = input.has("avatarUrl") ? avatars.avatarUrl(input) : (String) group.get("avatar_url");
+        boolean currentAllMuted = bool(group.get("all_muted"));
+        boolean allMuted = hasAllMuted ? requireBoolean(input, "allMuted") : currentAllMuted;
         String version = group.get("membership_version").toString();
-        if (!Objects.equals(name, group.get("name")) || !Objects.equals(avatar, group.get("avatar_url"))) {
-            db.update("UPDATE room SET name=?,avatar_url=? WHERE id=?", name, avatar, room);
+        if (!Objects.equals(name, group.get("name"))
+                || !Objects.equals(avatar, group.get("avatar_url"))
+                || allMuted != currentAllMuted) {
+            db.update("UPDATE room SET name=?,avatar_url=?,all_muted=? WHERE id=?", name, avatar, allMuted, room);
             version = changed(room, "ROOM_UPDATED", null);
         }
-        return fields("roomId", room, "name", name, "avatarUrl", avatar, "membershipVersion", version);
+        return fields("roomId", room, "name", name, "avatarUrl", avatar,
+                "allMuted", allMuted, "membershipVersion", version);
     }
 
     @GetMapping("/rooms/{room}/members")
@@ -93,7 +102,7 @@ class GroupRoomsController {
         limit(limit, 100);
         var access = DirectRoomsController.access(db, identifier(room), actor, false, false);
         var rows = db.queryForList("SELECT " + AccountController.publicColumns("a") + """
-                ,m.role,m.member_epoch,m.nickname_in_room
+                ,m.role,m.member_epoch,m.nickname_in_room,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now
                 FROM room_member m JOIN account a ON a.id=m.user_id
                 WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
                 """, room, cursor.isEmpty() ? cursor : identifier(cursor), limit + 1);
@@ -101,6 +110,7 @@ class GroupRoomsController {
         return fields("roomId", room, "membershipVersion", access.version(),
                 "items", page.stream().map(row -> fields("userId", row.get("id"), "role", row.get("role"),
                         "memberEpoch", row.get("member_epoch").toString(), "nicknameInRoom", row.get("nickname_in_room"),
+                        "speakMutedUntil", DirectRoomsController.activeMuteUntil(row.get("speak_muted_until"), row.get("db_now")),
                         "user", AccountController.publicUser(row))).toList(),
                 "nextCursor", rows.size() > limit ? page.getLast().get("id") : null);
     }
@@ -123,7 +133,7 @@ class GroupRoomsController {
                     UPDATE room_member SET nickname_in_room=?,updated_at=UTC_TIMESTAMP(3)
                     WHERE room_id=? AND user_id=?
                     """, nickname, room, actor);
-            changes.roomEvent(room, "MEMBER_PROFILE_CHANGED", null, null);
+            changes.roomEvent(room, "MEMBER_PROFILE_CHANGED", null, (String) null);
         }
         return fields("roomId", room, "memberEpoch", access.epoch().toString(), "nicknameInRoom", nickname);
     }
@@ -210,7 +220,7 @@ class GroupRoomsController {
                     """, inviteeId).stream().findFirst().orElseGet(Map::of);
             if (!actor.equals(botRow.get("owner_id"))) throw problem(404, "INVITE_NOT_FOUND");
         }
-        var group = group(room, true);
+        var group = groupIncludingDissolved(room, true);
         var pair = ContactsController.Pair.of(inviteeId, inviterId);
         var accounts = db.queryForList("SELECT id,status FROM account WHERE id IN (?,?) ORDER BY id FOR UPDATE",
                 pair.low(), pair.high());
@@ -221,7 +231,8 @@ class GroupRoomsController {
         if ("EXPIRED".equals(current)) throw problem(409, "INVITE_EXPIRED");
         if (!"PENDING".equals(current)) throw problem(409, "INVITE_ALREADY_DECIDED");
         String inviter = (String) row.get("inviter_id");
-        if (!active(room, inviter) || ContactsController.blocked(db, ContactsController.Pair.of(inviteeId, inviter))) {
+        if (group.get("dissolved_at") != null || !active(room, inviter)
+                || ContactsController.blocked(db, ContactsController.Pair.of(inviteeId, inviter))) {
             throw problem(409, "INVITE_EXPIRED");
         }
         if ("ACCEPTED".equals(status)) {
@@ -253,25 +264,217 @@ class GroupRoomsController {
     Map<String, Object> kick(@PathVariable String room, @PathVariable String target, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
         identifier(target);
-        owner(group(room, false), actor);
-        if (!target.equals(actor)) GroupChanges.lockBot(db, target, false);
+        group(room, false);
+        String preRole = activeRole(room, actor);
+        if (!GroupPolicy.isManager(preRole) || actor.equals(target)) {
+            throw problem(403, "GROUP_PERMISSION_DENIED");
+        }
+        GroupChanges.lockBot(db, target, false);
         var group = group(room, true);
-        owner(group, actor);
-        if (actor.equals(target)) throw problem(409, "GROUP_OWNER_CANNOT_LEAVE");
-        var member = db.queryForList("SELECT active FROM room_member WHERE room_id=? AND user_id=?", room, target)
+        String actorRole = activeRole(room, actor);
+        if (!GroupPolicy.isManager(actorRole) || actor.equals(target)) {
+            throw problem(403, "GROUP_PERMISSION_DENIED");
+        }
+        var member = db.queryForList("SELECT active,role FROM room_member WHERE room_id=? AND user_id=?", room, target)
                 .stream().findFirst().orElseThrow(() -> problem(404, "MEMBER_NOT_FOUND"));
+        GroupPolicy.requireCanManageTarget(actorRole, actor, (String) member.get("role"), target);
         String version = bool(member.get("active")) ? remove(room, target, "MEMBER_REMOVED")
                 : group.get("membership_version").toString();
         return fields("roomId", room, "removedUserId", target, "membershipVersion", version);
     }
 
+    @PutMapping("/rooms/{room}/admins/{target}")
+    Map<String, Object> setAdmin(@PathVariable String room, @PathVariable String target, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        identifier(target);
+        var group = group(room, true);
+        GroupPolicy.requireOwner(activeRole(room, actor));
+        if (actor.equals(target)) throw problem(400, "INVALID_ARGUMENT");
+        var row = activeMemberWithAccount(room, target);
+        GroupPolicy.requireEligibleHumanTarget(actor, target, (String) row.get("account_type"));
+        if (!"ACTIVE".equals(row.get("status"))) throw problem(404, "MEMBER_NOT_FOUND");
+        String version = group.get("membership_version").toString();
+        if (!"ADMIN".equals(row.get("role")) || row.get("speak_muted_until") != null) {
+            db.update("""
+                    UPDATE room_member SET role='ADMIN',speak_muted_until=NULL,updated_at=UTC_TIMESTAMP(3)
+                    WHERE room_id=? AND user_id=? AND active=1
+                    """, room, target);
+            version = changed(room, "ROOM_UPDATED", null);
+        }
+        return fields("roomId", room, "userId", target, "role", "ADMIN", "membershipVersion", version);
+    }
+
+    @DeleteMapping("/rooms/{room}/admins/{target}")
+    Map<String, Object> removeAdmin(@PathVariable String room, @PathVariable String target, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        identifier(target);
+        var group = group(room, true);
+        GroupPolicy.requireOwner(activeRole(room, actor));
+        if (actor.equals(target)) throw problem(400, "INVALID_ARGUMENT");
+        var row = activeMemberWithAccount(room, target);
+        GroupPolicy.requireEligibleHumanTarget(actor, target, (String) row.get("account_type"));
+        if (!"ACTIVE".equals(row.get("status"))) throw problem(404, "MEMBER_NOT_FOUND");
+        String version = group.get("membership_version").toString();
+        if ("ADMIN".equals(row.get("role"))) {
+            db.update("""
+                    UPDATE room_member SET role='MEMBER',updated_at=UTC_TIMESTAMP(3)
+                    WHERE room_id=? AND user_id=? AND active=1
+                    """, room, target);
+            version = changed(room, "ROOM_UPDATED", null);
+        }
+        return fields("roomId", room, "userId", target, "role", "MEMBER", "membershipVersion", version);
+    }
+
+    @PutMapping("/rooms/{room}/members/{target}/mute")
+    Map<String, Object> muteMember(@PathVariable String room, @PathVariable String target,
+                                   @RequestBody JsonNode input, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        identifier(target);
+        Long durationSeconds = GroupPolicy.parseMuteDurationSeconds(input);
+        var group = group(room, true);
+        String actorRole = activeRole(room, actor);
+        if (!GroupPolicy.isManager(actorRole) || actor.equals(target)) {
+            throw problem(403, "GROUP_PERMISSION_DENIED");
+        }
+        var rows = db.queryForList("""
+                SELECT role,speak_muted_until FROM room_member WHERE room_id=? AND user_id=? AND active=1
+                """, room, target);
+        if (rows.isEmpty()) throw problem(404, "MEMBER_NOT_FOUND");
+        var row = rows.getFirst();
+        GroupPolicy.requireCanManageTarget(actorRole, actor, (String) row.get("role"), target);
+        String version = group.get("membership_version").toString();
+        Object storedUntil = row.get("speak_muted_until");
+        if (durationSeconds == null) {
+            if (!GroupPolicy.PERMANENT_MUTE_UNTIL.equals(DirectRoomsController.toUtcInstant(storedUntil))) {
+                db.update("""
+                        UPDATE room_member SET speak_muted_until='9999-12-31 00:00:00.000',updated_at=UTC_TIMESTAMP(3)
+                        WHERE room_id=? AND user_id=? AND active=1
+                        """, room, target);
+                storedUntil = db.queryForObject(
+                        "SELECT speak_muted_until FROM room_member WHERE room_id=? AND user_id=?",
+                        Object.class, room, target);
+                version = changed(room, "ROOM_UPDATED", null);
+            }
+        } else {
+            db.update("""
+                    UPDATE room_member SET speak_muted_until=UTC_TIMESTAMP(3)+INTERVAL ? SECOND,updated_at=UTC_TIMESTAMP(3)
+                    WHERE room_id=? AND user_id=? AND active=1
+                    """, durationSeconds, room, target);
+            storedUntil = db.queryForObject(
+                    "SELECT speak_muted_until FROM room_member WHERE room_id=? AND user_id=?",
+                    Object.class, room, target);
+            version = changed(room, "ROOM_UPDATED", null);
+        }
+        return fields("roomId", room, "userId", target,
+                "speakMutedUntil", DirectRoomsController.nullableTime(storedUntil),
+                "membershipVersion", version);
+    }
+
+    @DeleteMapping("/rooms/{room}/members/{target}/mute")
+    Map<String, Object> unmuteMember(@PathVariable String room, @PathVariable String target, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        identifier(target);
+        var group = group(room, true);
+        String actorRole = activeRole(room, actor);
+        if (!GroupPolicy.isManager(actorRole) || actor.equals(target)) {
+            throw problem(403, "GROUP_PERMISSION_DENIED");
+        }
+        var rows = db.queryForList("""
+                SELECT role,speak_muted_until FROM room_member WHERE room_id=? AND user_id=? AND active=1
+                """, room, target);
+        if (rows.isEmpty()) throw problem(404, "MEMBER_NOT_FOUND");
+        var row = rows.getFirst();
+        GroupPolicy.requireCanManageTarget(actorRole, actor, (String) row.get("role"), target);
+        String version = group.get("membership_version").toString();
+        if (row.get("speak_muted_until") != null) {
+            db.update("""
+                    UPDATE room_member SET speak_muted_until=NULL,updated_at=UTC_TIMESTAMP(3)
+                    WHERE room_id=? AND user_id=? AND active=1
+                    """, room, target);
+            version = changed(room, "ROOM_UPDATED", null);
+        }
+        return fields("roomId", room, "userId", target, "speakMutedUntil", null, "membershipVersion", version);
+    }
+
+    @PutMapping("/rooms/{room}/owner")
+    Map<String, Object> transferOwner(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        String target = identifier(input, "targetUserId");
+        var group = group(room, true);
+        GroupPolicy.requireOwner(activeRole(room, actor));
+        if (actor.equals(target)) throw problem(400, "INVALID_ARGUMENT");
+        var row = activeMemberWithAccount(room, target);
+        GroupPolicy.requireEligibleHumanTarget(actor, target, (String) row.get("account_type"));
+        if (!"ACTIVE".equals(row.get("status"))) throw problem(404, "MEMBER_NOT_FOUND");
+        db.update("UPDATE room SET owner_id=? WHERE id=?", target, room);
+        db.update("""
+                UPDATE room_member SET role='OWNER',speak_muted_until=NULL,updated_at=UTC_TIMESTAMP(3)
+                WHERE room_id=? AND user_id=? AND active=1
+                """, room, target);
+        db.update("""
+                UPDATE room_member SET role='MEMBER',updated_at=UTC_TIMESTAMP(3)
+                WHERE room_id=? AND user_id=? AND active=1
+                """, room, actor);
+        String version = changed(room, "ROOM_UPDATED", null);
+        return fields("roomId", room, "ownerId", target, "membershipVersion", version);
+    }
+
+    @DeleteMapping("/rooms/{room}")
+    Map<String, Object> dissolve(@PathVariable String room, HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        group(room, true);
+        GroupPolicy.requireOwner(activeRole(room, actor));
+        var activeHumans = db.queryForList("""
+                SELECT m.user_id FROM room_member m JOIN account a ON a.id=m.user_id
+                WHERE m.room_id=? AND m.active=1 AND a.account_type='HUMAN' AND a.status='ACTIVE'
+                ORDER BY m.user_id
+                """, String.class, room);
+        db.update("""
+                UPDATE room SET dissolved_at=UTC_TIMESTAMP(3),membership_version=membership_version+1,
+                  updated_at=UTC_TIMESTAMP(3)
+                WHERE id=?
+                """, room);
+        String version = db.queryForObject("SELECT membership_version FROM room WHERE id=?", String.class, room);
+        db.update("""
+                UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                WHERE room_id=? AND active=1
+                """, room);
+        changes.expireInvites("room_id=?", room);
+        if (roomMembers != null) roomMembers.evictAfterCommit(room);
+        changes.roomEvent(room, "ROOM_DISSOLVED", version, activeHumans);
+        return fields("roomId", room, "dissolved", true, "membershipVersion", version);
+    }
+
     private Map<String, Object> group(String room, boolean lock) {
+        return db.queryForList("SELECT * FROM room WHERE id=? AND room_type='GROUP' AND dissolved_at IS NULL" + (lock ? " FOR UPDATE" : ""),
+                identifier(room)).stream().findFirst().orElseThrow(() -> problem(404, "ROOM_FORBIDDEN"));
+    }
+
+    private Map<String, Object> groupIncludingDissolved(String room, boolean lock) {
         return db.queryForList("SELECT * FROM room WHERE id=? AND room_type='GROUP'" + (lock ? " FOR UPDATE" : ""),
                 identifier(room)).stream().findFirst().orElseThrow(() -> problem(404, "ROOM_FORBIDDEN"));
     }
 
-    private static void owner(Map<String, Object> group, String actor) {
-        if (!actor.equals(group.get("owner_id"))) throw problem(404, "ROOM_FORBIDDEN");
+    private String activeRole(String room, String actor) {
+        var roles = db.queryForList(
+                "SELECT role FROM room_member WHERE room_id=? AND user_id=? AND active=1",
+                String.class, room, actor);
+        if (roles.isEmpty()) throw problem(404, "ROOM_FORBIDDEN");
+        return roles.getFirst();
+    }
+
+    private Map<String, Object> activeMemberWithAccount(String room, String target) {
+        return db.queryForList("""
+                SELECT m.role,m.speak_muted_until,a.account_type,a.status
+                FROM room_member m JOIN account a ON a.id=m.user_id
+                WHERE m.room_id=? AND m.user_id=? AND m.active=1
+                """, room, target).stream().findFirst().orElseThrow(() -> problem(404, "MEMBER_NOT_FOUND"));
+    }
+
+    private static boolean requireBoolean(JsonNode input, String field) {
+        JsonNode node = input.path(field);
+        if (!node.isBoolean()) throw problem(400, "INVALID_ARGUMENT");
+        return node.booleanValue();
     }
 
     private static String name(JsonNode input) {
@@ -299,7 +502,8 @@ class GroupRoomsController {
                 VALUES (?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 ON DUPLICATE KEY UPDATE active=1,role=VALUES(role),member_epoch=member_epoch+1,
                   join_after_seq=VALUES(join_after_seq),read_seq=VALUES(read_seq),pinned=0,muted=0,
-                  nickname_in_room=NULL,joined_at=VALUES(joined_at),left_at=NULL,updated_at=VALUES(updated_at)
+                  speak_muted_until=NULL,nickname_in_room=NULL,joined_at=VALUES(joined_at),left_at=NULL,
+                  updated_at=VALUES(updated_at)
                 """, room, actor, role, seq, seq);
         if (roomMembers != null) roomMembers.evictAfterCommit(room);
         return db.queryForObject("SELECT member_epoch FROM room_member WHERE room_id=? AND user_id=?",
@@ -395,6 +599,10 @@ class GroupChanges {
                 WHERE m.room_id=? AND (m.active=1 OR m.user_id=?) AND a.account_type='HUMAN' AND a.status='ACTIVE'
                 ORDER BY m.user_id
                 """, String.class, room, departed);
+        roomEvent(room, reason, version, targets);
+    }
+
+    void roomEvent(String room, String reason, String version, java.util.List<String> targets) {
         for (String target : targets) roomEvent(room, reason, version, target, null);
     }
 
