@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
@@ -12,6 +14,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.bind.annotation.*;
 
 import java.math.BigInteger;
@@ -25,8 +29,15 @@ import static io.huaaichat.api.ChatApi.*;
 @RestController
 @ConditionalOnRole(AichatRole.CORE)
 class BotTasks {
+    private static final Logger LOG = LoggerFactory.getLogger(BotTasks.class);
     private static final Set<String> RESULTS = Set.of("COMPLETED", "FAILED", "NO_REPLY", "CANCELLED");
     private static final Set<String> RUNNING = Set.of("QUEUED", "RUNNING", "UNKNOWN_AFTER_RESTART");
+    private static final Set<String> CANCELLABLE = Set.of(
+            "PENDING_HANDOVER", "QUEUED", "RUNNING", "UNKNOWN_AFTER_RESTART");
+    static final Set<String> PROGRESS_PHASES = Set.of(
+            "waiting_model", "thinking", "responding", "compacting",
+            "run_command", "read_file", "edit_file", "search",
+            "web", "fetch", "subagent", "mcp", "wait", "other");
     static final int PROGRESS_MAX_UTF8_BYTES = 16_384;
     private static final String PROGRESS_ELLIPSIS = "...";
     private final BotPolicy policy;
@@ -300,7 +311,10 @@ class BotTasks {
         long chunkSeq = chunkNode.asLong();
         if (chunkSeq < 1L) return;
         String rawText = input.path("text").textValue();
-        if (rawText == null || rawText.isEmpty()) return;
+        if (rawText == null) return;
+        String rawPhase = input.path("phase").textValue();
+        String phase = rawPhase != null && PROGRESS_PHASES.contains(rawPhase) ? rawPhase : null;
+        if (rawText.isEmpty() && phase == null) return;
         if (!routes.currentHost(conn)) return;
 
         var rows = db.queryForList("""
@@ -335,12 +349,16 @@ class BotTasks {
         BigInteger messageSeq = sequence(task.get("message_seq").toString());
         String text = truncateProgressTail(rawText);
 
-        JsonNode payload = outbox.parse(outbox.encode(fields(
+        var data = fields(
                 "roomId", room,
                 "triggerMessageId", triggerMessageId,
                 "botId", botId,
                 "chunkSeq", chunkSeq,
-                "text", text)));
+                "text", text);
+        if (phase != null) {
+            data.put("phase", phase);
+        }
+        JsonNode payload = outbox.parse(outbox.encode(data));
         Map<String, List<Map<String, Object>>> batches = new HashMap<>();
         String eventId = id("prg_");
         for (var member : roomMembers.activeHumans(room)) {
@@ -371,6 +389,82 @@ class BotTasks {
     Map<String, Object> result(@PathVariable String runId, @RequestBody JsonNode input, HttpServletRequest request) {
         var session = hosts.require(request);
         return finish(identifier(runId), session, input);
+    }
+
+    @PostMapping("/api/v2/rooms/{roomId}/messages/{messageId}/bot-tasks/{botId}/cancel")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Map<String, Object> cancelTask(@PathVariable String roomId, @PathVariable String messageId,
+                                   @PathVariable String botId, HttpServletRequest request) {
+        String actorId = humans.require(request).userId();
+        return cancel(actorId, roomId, messageId, botId);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Map<String, Object> cancel(String actorId, String roomId, String messageId, String targetBotId) {
+        String room = identifier(roomId);
+        String message = identifier(messageId);
+        String target = identifier(targetBotId);
+        var task = db.queryForList("""
+                SELECT * FROM bot_task WHERE room_id=? AND message_id=? AND target_bot_id=? FOR UPDATE
+                """, room, message, target).stream().findFirst().orElseGet(Map::of);
+        if (task.isEmpty()) throw problem(404, "TASK_NOT_FOUND");
+        String triggerUserId = str(task, "trigger_user_id");
+        String ownerId = str(bot(target, false), "owner_id");
+        if (actorId == null || (!actorId.equals(triggerUserId) && !actorId.equals(ownerId))) {
+            throw problem(403, "TASK_FORBIDDEN");
+        }
+        String previous = str(task, "state");
+        if (!CANCELLABLE.contains(previous)) {
+            return fields(
+                    "roomId", room,
+                    "messageId", message,
+                    "targetBotId", target,
+                    "state", previous,
+                    "stateVersion", ((Number) task.get("state_version")).longValue(),
+                    "cancelled", false);
+        }
+        String deliveryId = str(task, "delivery_id");
+        String hostId = str(task, "host_id");
+        String runId = str(task, "run_id");
+        db.update("""
+                UPDATE bot_task SET state='CANCELLED',state_version=state_version+1,result_digest=?,
+                  finished_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                WHERE delivery_id=?
+                """, hash("CANCELLED\n"), deliveryId);
+        var updated = findDelivery(deliveryId);
+        changed(updated, RUNNING.contains(previous) ? "DONE" : null);
+        dispatchRunCancelAfterCommit(hostId, deliveryId, runId);
+        return fields(
+                "roomId", room,
+                "messageId", message,
+                "targetBotId", target,
+                "state", "CANCELLED",
+                "stateVersion", ((Number) updated.get("state_version")).longValue(),
+                "cancelled", true);
+    }
+
+    private void dispatchRunCancelAfterCommit(String hostId, String deliveryId, String runId) {
+        Runnable dispatch = () -> {
+            try {
+                Map<String, List<Map<String, Object>>> batches = new HashMap<>();
+                routes.deliverHost(id("cnl_"), hostId, null, "run.cancel",
+                        fields("deliveryId", deliveryId, "runId", runId), batches);
+                routes.dispatch(batches);
+            } catch (RuntimeException failure) {
+                LOG.warn("Best-effort run.cancel dispatch failed hostId={} deliveryId={} error={}",
+                        hostId, deliveryId, failure.getClass().getSimpleName());
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    dispatch.run();
+                }
+            });
+        } else {
+            dispatch.run();
+        }
     }
 
     @PostMapping("/api/v2/rooms/{room}/bot-tasks/status")
