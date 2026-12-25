@@ -213,6 +213,89 @@ class DirectOssAttachmentPipelineTest {
         verify(db, never()).queryForList(contains("FROM attachment"), any(Object[].class));
     }
 
+    @Test
+    void transactionalSendRegistersReceiptOnCommitBeforeWindowStage() throws Exception {
+        stubHumanGroupAccess("u_1", "r_1");
+        when(roomSequence.effectiveLastSeq("r_1", BigInteger.ZERO)).thenReturn(BigInteger.ZERO);
+        when(roomSequence.nextSeq("r_1")).thenReturn(BigInteger.ONE);
+        var claim = new SendReceipts.Claim("k", "owner", "d", null);
+        when(receipts.acquire(eq("u_1"), eq(CLIENT_ID), anyString())).thenReturn(claim);
+        when(db.queryForList(contains("FROM bot_task WHERE trigger_user_id=?"), eq("u_1"), eq(CLIENT_ID)))
+                .thenReturn(List.of());
+        var row = pendingRow("att_1", "r_1", "u_1", 1, "doc.txt", "text/plain", 10L, now.plusSeconds(300));
+        when(db.queryForList("SELECT * FROM attachment WHERE id=?", "att_1")).thenReturn(List.of(row));
+        when(storage.statObject(STAGING, "att_1")).thenReturn(new ObjectStoragePort.ObjectStat(10L, "text/plain"));
+        when(db.queryForList(contains("ORDER BY id ASC FOR UPDATE"), eq("att_1"))).thenReturn(List.of(row));
+        when(db.update(contains("SET state='BOUND'"), any(Object[].class))).thenReturn(1);
+
+        var reqBody = json.valueToTree(fields(
+                "clientMessageId", CLIENT_ID,
+                "memberEpoch", "1",
+                "body", fields("attachmentIds", List.of("att_1"))));
+        var resp = roomsController.send("r_1", reqBody, request);
+        assertThat(resp.getStatusCode().value()).isEqualTo(201);
+
+        // MF-2: receipts.onCommit MUST be registered BEFORE window.stage so receipt upgrades before MQ publish.
+        var ordered = inOrder(receipts, window);
+        ordered.verify(receipts).onCommit(eq(claim), eq("r_1"), eq("1"), anyString(), eq("1"), anyString());
+        ordered.verify(window).stage(eq("r_1"), eq(BigInteger.ONE), anyMap(), isNull(), eq(false));
+    }
+
+    @Test
+    void multiAttachmentSecondFailureInvalidReplyAndExpiredPendingPreventPermanentOrphans() throws Exception {
+        // 1. Multi-attachment where 2nd fails statObject size check -> ZERO copyObject even for 1st valid attachment.
+        when(db.queryForList("SELECT * FROM attachment WHERE id=?", "att_ok"))
+                .thenReturn(List.of(pendingRow("att_ok", "r_1", "u_1", 1, "ok.txt", "text/plain", 10L, now.plusSeconds(300))));
+        when(db.queryForList("SELECT * FROM attachment WHERE id=?", "att_bad"))
+                .thenReturn(List.of(pendingRow("att_bad", "r_1", "u_1", 1, "bad.txt", "text/plain", 20L, now.plusSeconds(300))));
+        when(storage.statObject(STAGING, "att_ok")).thenReturn(new ObjectStoragePort.ObjectStat(10L, "text/plain"));
+        when(storage.statObject(STAGING, "att_bad")).thenReturn(new ObjectStoragePort.ObjectStat(99L, "text/plain"));
+
+        assertThatThrownBy(() -> attachmentService.verifyAndStage(List.of("att_ok", "att_bad"), "r_1", "u_1", BigInteger.ONE))
+                .isInstanceOf(ChatApi.Problem.class)
+                .satisfies(ex -> {
+                    assertThat(((ChatApi.Problem) ex).status).isEqualTo(400);
+                    assertThat(ex.getMessage()).isEqualTo("INVALID_ARGUMENT");
+                });
+        verify(storage, never()).copyObject(any(), any(), any(), any());
+
+        // 2. Invalid inReplyTo fails BEFORE stageAttachments -> ZERO statObject / copyObject calls.
+        clearInvocations(storage);
+        stubHumanGroupAccess("u_1", "r_1");
+        when(roomSequence.effectiveLastSeq("r_1", BigInteger.ZERO)).thenReturn(BigInteger.TEN);
+        var claim = new SendReceipts.Claim("k", "owner", "d", null);
+        when(receipts.acquire(eq("u_1"), eq(CLIENT_ID), anyString())).thenReturn(claim);
+        when(db.queryForList(contains("FROM bot_task WHERE trigger_user_id=?"), eq("u_1"), eq(CLIENT_ID)))
+                .thenReturn(List.of());
+        when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of());
+        when(db.queryForList(contains("FROM chat_message WHERE room_id=?"), eq(String.class),
+                eq("r_1"), eq("m_missing"), eq(BigInteger.ZERO), eq(BigInteger.TEN))).thenReturn(List.of());
+
+        var badReplyBody = json.valueToTree(fields(
+                "clientMessageId", CLIENT_ID,
+                "memberEpoch", "1",
+                "inReplyTo", "m_missing",
+                "body", fields("attachmentIds", List.of("att_ok"))));
+        assertThatThrownBy(() -> roomsController.send("r_1", badReplyBody, request))
+                .isInstanceOf(ChatApi.Problem.class)
+                .satisfies(ex -> {
+                    assertThat(((ChatApi.Problem) ex).status).isEqualTo(400);
+                    assertThat(ex.getMessage()).isEqualTo("INVALID_ARGUMENT");
+                });
+        verifyNoInteractions(storage);
+        verify(receipts).release(claim);
+
+        // 3. AttachmentsController.registered() excludes expired PENDING rows so reclaimOrphan cleans orphan objects.
+        var sqlCaptor = ArgumentCaptor.forClass(String.class);
+        when(db.queryForList(sqlCaptor.capture(), eq("attachments/att_expired_pending"))).thenReturn(List.of());
+        attachmentsController.reclaimOrphan("att_expired_pending");
+        assertThat(sqlCaptor.getValue())
+                .contains("WHERE object_key=?")
+                .contains("state IN ('UPLOADED','BOUND')")
+                .contains("state='PENDING' AND upload_by>UTC_TIMESTAMP(3)");
+        verify(storage).deleteObject(ATTACHMENTS, "att_expired_pending");
+    }
+
     @SuppressWarnings("unchecked")
     private void stubHumanGroupAccess(String actor, String room) {
         when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq(actor), eq(room))).thenAnswer(call -> {

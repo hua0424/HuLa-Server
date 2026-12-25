@@ -39,7 +39,7 @@ class HotPipelineHardeningTest {
     private final ObjectMapper json = new ObjectMapper();
 
     @Test
-    void messageArchiveConsumerSplitsBatchesBeforeExceeding2MiBAndArchivesMixed() {
+    void messageArchiveConsumerSplitsBatchesBeforeExceeding2MiBAndCommitsOnceAfterAllFlushed() {
         var db = mock(JdbcTemplate.class);
         var tx = mock(PlatformTransactionManager.class);
         when(tx.getTransaction(any())).thenAnswer(inv -> new SimpleTransactionStatus());
@@ -51,9 +51,9 @@ class HotPipelineHardeningTest {
                 "aichat_v2_events", "aichat_v2_archive", 30_000L, 500,
                 MessageArchiveConsumer.DEFAULT_MAX_BATCH_BYTES, "core-1");
 
-        // Each message is ~60 KiB UTF-8; 34 messages fit under 2 MiB, 35th pushes > 2 MiB and flushes prior 34 first!
+        // Each message is ~60 KiB UTF-8; 36 messages exceed 2 MiB and must split into 2 DB batches,
+        // with consumer.commitSync() invoked ONCE only after ALL batches succeed.
         String bigPayload = "中".repeat(20_000); // 60,000 UTF-8 bytes
-        int flushedBeforeLimit = 0;
         for (int i = 1; i <= 36; i++) {
             var event = json.valueToTree(fields(
                     "eventId", "ev_" + i,
@@ -72,38 +72,35 @@ class HotPipelineHardeningTest {
                             "mentions", List.of(),
                             "committedAt", "2026-12-25T10:00:00.000Z")));
             assertThat(archive.enqueue(event)).isTrue();
-            if (archive.bufferedCount() == 1 && i > 1) {
-                flushedBeforeLimit++;
-            }
-            assertThat(archive.bufferedBytes()).isLessThanOrEqualTo(MessageArchiveConsumer.DEFAULT_MAX_BATCH_BYTES);
         }
+        assertThat(archive.bufferedCount()).isEqualTo(36);
+        assertThat(archive.shouldFlush(System.currentTimeMillis())).isTrue();
+        verify(consumer, never()).commitSync();
 
-        // First batch flushed strictly before exceeding 2 MiB, remaining messages still buffered.
-        assertThat(flushedBeforeLimit).isEqualTo(1);
-        assertThat(archive.bufferedCount()).isGreaterThan(0).isLessThan(36);
-
-        var argsCaptor = ArgumentCaptor.forClass(Object[].class);
-        verify(db, times(1)).update(contains("INSERT INTO chat_message"), argsCaptor.capture());
-        verify(consumer, times(1)).commitSync();
-        int firstBatchCount = argsCaptor.getValue().length / 12;
-        assertThat(firstBatchCount).isGreaterThan(30).isLessThan(36);
-
-        // Flush remaining batch (including MIXED message #36).
-        int secondBatchCount = archive.flushBufferedAndCommit();
-        assertThat(firstBatchCount + secondBatchCount).isEqualTo(36);
+        int flushed = archive.flushBufferedAndCommit();
+        assertThat(flushed).isEqualTo(36);
         assertThat(archive.bufferedCount()).isZero();
         assertThat(archive.bufferedBytes()).isZero();
+
+        var argsCaptor = ArgumentCaptor.forClass(Object[].class);
+        var ordered = inOrder(db, consumer);
+        ordered.verify(db, times(2)).update(contains("INSERT INTO chat_message"), argsCaptor.capture());
+        ordered.verify(consumer, times(1)).commitSync();
+        int firstBatchCount = argsCaptor.getAllValues().get(0).length / 12;
+        int secondBatchCount = argsCaptor.getAllValues().get(1).length / 12;
+        assertThat(firstBatchCount).isGreaterThan(30).isLessThan(36);
+        assertThat(firstBatchCount + secondBatchCount).isEqualTo(36);
     }
 
     @Test
-    void pollOncePropagatesTransientFlushFailureDuringByteSplitInsteadOfSwallowingAsPoison() {
+    void pollOnceRetainsAllRecordsOnTransientBatchFailureAndRetriesWithoutDataLoss() {
         var db = mock(JdbcTemplate.class);
         var tx = mock(PlatformTransactionManager.class);
         when(tx.getTransaction(any())).thenAnswer(inv -> new SimpleTransactionStatus());
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "aichat_v2_events");
         var consumer = mock(DefaultLitePullConsumer.class);
 
-        // Small custom byte limit (500 bytes) to trigger mid-poll flush.
+        // Small custom byte limit (500 bytes) so [m1, m2] splits into two 1-record DB batches.
         var archive = new MessageArchiveConsumer(db, tx, outbox, consumer,
                 "aichat_v2_events", "aichat_v2_archive", 30_000L, 500, 500L, "core-1");
 
@@ -119,11 +116,25 @@ class HotPipelineHardeningTest {
                 .getBytes(StandardCharsets.UTF_8));
 
         when(consumer.poll(anyLong())).thenReturn(List.of(m1, m2));
-        when(db.update(anyString(), any(Object[].class))).thenThrow(new QueryTimeoutException("mysql busy"));
+        // 1st DB batch succeeds (m1), 2nd DB batch fails transiently (m2): m1 removed, m2 MUST remain, NO commitSync!
+        when(db.update(contains("INSERT INTO chat_message"), any(Object[].class)))
+                .thenReturn(1)
+                .thenThrow(new QueryTimeoutException("mysql busy on batch 2"))
+                .thenReturn(1);
 
         assertThatThrownBy(archive::pollOnce).isInstanceOf(QueryTimeoutException.class);
+        verify(consumer, times(1)).poll(anyLong());
         verify(consumer, never()).commitSync();
         assertThat(archive.bufferedCount()).isEqualTo(1);
+        assertThat(archive.bufferedBytes()).isGreaterThan(0L);
+        assertThat(archive.shouldFlush(System.currentTimeMillis())).isTrue();
+
+        // Next pollOnce hits backpressure (NO new poll), finishes flushing m2, and calls commitSync() ONCE!
+        archive.pollOnce();
+        verify(consumer, times(1)).poll(anyLong());
+        verify(consumer, times(1)).commitSync();
+        assertThat(archive.bufferedCount()).isZero();
+        assertThat(archive.bufferedBytes()).isZero();
     }
 
     @Test

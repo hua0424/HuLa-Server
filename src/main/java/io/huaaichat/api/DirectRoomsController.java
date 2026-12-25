@@ -346,6 +346,7 @@ class DirectRoomsController {
 
         try {
             if (probe.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
+            validateReplyTarget(room, probe, pending.reply);
             validateMentions(room, pending.mentions, true);
             // Strictly OUTSIDE any DB transaction/lock: statObject + 12B magic sniff + copyObject(staging -> attachments).
             List<AttachmentService.StagedAttachment> staged = sender.stageAttachments(pending.attachmentIds(), room, actor, epoch);
@@ -554,10 +555,12 @@ class DirectRoomsController {
         if (tasks != null && !targets.isEmpty()) {
             tasks.ensureNoInFlightLegacy(room, actor, epoch, targets);
         }
+        // Synchronizations run in registration order: finalize the receipt before staging/publishing.
+        var finalClaim = claim;
         var sent = sender.commitMessage(room, actor, "HUMAN", epoch, pending.text(), staged,
-                pending.mentions(), pending.reply, clientId, null, access.botPeer(), access.last, true);
-        // Synchronizations run in registration order: finalize the receipt before publishing.
-        receipts.onCommit(claim, room, epoch.toString(), sent.messageId(), sent.seq().toString(), sent.committedAtIso());
+                pending.mentions(), pending.reply, clientId, null, access.botPeer(), access.last, true,
+                committed -> receipts.onCommit(finalClaim, room, epoch.toString(),
+                        committed.messageId(), committed.seq().toString(), committed.committedAtIso()));
         if (tasks != null && !targets.isEmpty()) {
             tasks.enqueue(room, actor, epoch, sent.messageId(), sent.seq(), targets, clientId,
                     pending.digest, sent.committedAt());

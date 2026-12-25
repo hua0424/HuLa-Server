@@ -171,17 +171,19 @@ class AttachmentService {
                 resolvedContentType = sniffed != null ? sniffed : "application/octet-stream";
             }
             String kind = attachmentKindForContentType(resolvedContentType);
+            staged.add(new StagedAttachment(attachmentId, fileName, resolvedContentType, kind, declaredByteSize));
+        }
 
+        // Copy to persistent attachments/ ONLY after every attachment passes statObject & magic validation.
+        for (StagedAttachment item : staged) {
             try {
-                storage.copyObject(STAGING, attachmentId, ATTACHMENTS, attachmentId);
+                storage.copyObject(STAGING, item.attachmentId(), ATTACHMENTS, item.attachmentId());
             } catch (ObjectStoragePort.ObjectNotFoundException missing) {
                 throw problem(400, "INVALID_ARGUMENT");
             } catch (IOException failure) {
-                LOG.warn("Staging copyObject failed for {}", attachmentId, failure);
+                LOG.warn("Staging copyObject failed for {}", item.attachmentId(), failure);
                 throw problem(503, "ATTACHMENT_UNAVAILABLE");
             }
-
-            staged.add(new StagedAttachment(attachmentId, fileName, resolvedContentType, kind, declaredByteSize));
         }
         return staged;
     }

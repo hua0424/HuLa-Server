@@ -53,6 +53,16 @@ class MessageSender {
                               List<String> mentions, String inReplyTo, String clientMessageId,
                               String sourceRunId, boolean hasTasks, BigInteger fallbackLastSeq,
                               boolean stageInTransaction) {
+        return commitMessage(roomId, actorId, senderType, uploaderMemberEpoch, text, stagedAttachments,
+                mentions, inReplyTo, clientMessageId, sourceRunId, hasTasks, fallbackLastSeq,
+                stageInTransaction, null);
+    }
+
+    SentMessage commitMessage(String roomId, String actorId, String senderType, BigInteger uploaderMemberEpoch,
+                              String text, List<AttachmentService.StagedAttachment> stagedAttachments,
+                              List<String> mentions, String inReplyTo, String clientMessageId,
+                              String sourceRunId, boolean hasTasks, BigInteger fallbackLastSeq,
+                              boolean stageInTransaction, java.util.function.Consumer<SentMessage> beforeStage) {
         BigInteger seq = allocateSeq(roomId, fallbackLastSeq);
         String messageId = id("m_");
         Timestamp committedTs;
@@ -90,10 +100,14 @@ class MessageSender {
             message.put("clientMessageId", clientMessageId);
         }
 
+        var sent = new SentMessage(messageId, seq, built.kind(), built.body(), message, committedIso, committedTs);
+        if (beforeStage != null) {
+            beforeStage.accept(sent);
+        }
         if (stageInTransaction) {
             window.stage(roomId, seq, message, sourceRunId, hasTasks);
         }
-        return new SentMessage(messageId, seq, built.kind(), built.body(), message, committedIso, committedTs);
+        return sent;
     }
 
     BigInteger allocateSeq(String roomId, BigInteger fallbackLastSeq) {

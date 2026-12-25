@@ -93,7 +93,10 @@ class AttachmentsController {
     }
 
     static boolean registered(JdbcTemplate db, String attachment) {
-        return !db.queryForList("SELECT id FROM attachment WHERE object_key=?", ATTACHMENTS.key(attachment)).isEmpty();
+        return !db.queryForList("""
+                SELECT id FROM attachment WHERE object_key=?
+                  AND (state IN ('UPLOADED','BOUND') OR (state='PENDING' AND upload_by>UTC_TIMESTAMP(3)))
+                """, ATTACHMENTS.key(attachment)).isEmpty();
     }
 
     ResponseEntity<Void> content(String attachment, HttpServletRequest request) {

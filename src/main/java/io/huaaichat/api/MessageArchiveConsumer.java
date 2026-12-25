@@ -54,6 +54,7 @@ class MessageArchiveConsumer implements SmartLifecycle {
     private final long maxBatchBytes;
     private final List<ArchiveRecord> buffer = new ArrayList<>();
     private long bufferedBytes;
+    private boolean flushPending;
     private volatile long windowStartMs;
     private volatile boolean running;
     private Thread worker;
@@ -233,7 +234,7 @@ class MessageArchiveConsumer implements SmartLifecycle {
                     continue;
                 }
                 if (record != null) {
-                    enqueueRecord(record);
+                    bufferRecord(record);
                 }
             }
         }
@@ -252,25 +253,22 @@ class MessageArchiveConsumer implements SmartLifecycle {
     synchronized boolean enqueue(JsonNode event) {
         ArchiveRecord record = parseEvent(event);
         if (record == null) return false;
-        enqueueRecord(record);
+        bufferRecord(record);
         return true;
     }
 
-    private synchronized void enqueueRecord(ArchiveRecord record) {
-        long entryBytes = record.estimatedBytes();
-        if (bufferedBytes > 0 && bufferedBytes + entryBytes > maxBatchBytes) {
-            flushBufferedAndCommit();
-        }
+    private synchronized void bufferRecord(ArchiveRecord record) {
         if (buffer.isEmpty()) {
             windowStartMs = System.currentTimeMillis();
         }
         buffer.add(record);
-        bufferedBytes += entryBytes;
+        bufferedBytes += record.estimatedBytes();
     }
 
     synchronized boolean shouldFlush(long nowMs) {
         if (buffer.isEmpty()) return false;
-        return buffer.size() >= batchSize || bufferedBytes >= maxBatchBytes || (nowMs - windowStartMs) >= flushIntervalMs;
+        return flushPending || buffer.size() >= batchSize || bufferedBytes >= maxBatchBytes
+                || (nowMs - windowStartMs) >= flushIntervalMs;
     }
 
     synchronized int bufferedCount() {
@@ -283,15 +281,42 @@ class MessageArchiveConsumer implements SmartLifecycle {
 
     synchronized int flushBufferedAndCommit() {
         if (buffer.isEmpty()) return 0;
-        List<ArchiveRecord> batch = List.copyOf(buffer);
-        flushBatch(batch);
+        flushPending = true;
+        int totalFlushed = 0;
+        while (!buffer.isEmpty()) {
+            int sliceEnd = nextBatchEnd();
+            List<ArchiveRecord> batch = List.copyOf(buffer.subList(0, sliceEnd));
+            long sliceBytes = 0L;
+            for (ArchiveRecord r : batch) {
+                sliceBytes += r.estimatedBytes();
+            }
+            flushBatch(batch);
+            buffer.subList(0, sliceEnd).clear();
+            bufferedBytes = Math.max(0L, bufferedBytes - sliceBytes);
+            totalFlushed += batch.size();
+        }
         if (consumer != null) {
             consumer.commitSync();
         }
-        buffer.clear();
+        flushPending = false;
         bufferedBytes = 0L;
         windowStartMs = System.currentTimeMillis();
-        return batch.size();
+        return totalFlushed;
+    }
+
+    private int nextBatchEnd() {
+        int count = 0;
+        long bytes = 0L;
+        int limit = Math.min(buffer.size(), batchSize);
+        while (count < limit) {
+            long entryBytes = buffer.get(count).estimatedBytes();
+            if (count > 0 && bytes + entryBytes > maxBatchBytes) {
+                break;
+            }
+            bytes += entryBytes;
+            count++;
+        }
+        return Math.max(1, count);
     }
 
     // Intentionally ignores deliverUntil: archive must never drop messages older than 30 minutes.
