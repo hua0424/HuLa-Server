@@ -87,9 +87,8 @@ class RunProgressLightPathTest {
                 new RoomMembersCache.Member("u_member", "2", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_blocked", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_late", "1", BigInteger.valueOf(5))));
-        when(roomMembers.blockedWithEither("u_trigger", "bot_1")).thenReturn(Set.of("u_blocked"));
 
-        for (String u : List.of("u_trigger", "u_member")) {
+        for (String u : List.of("u_trigger", "u_member", "u_blocked")) {
             when(sets.members("aichat:v2:uconns:" + u)).thenReturn(Set.of("ce_" + u));
             when(values.multiGet(List.of("aichat:v2:conn:" + u + ":ce_" + u))).thenReturn(List.of(
                     "{\"sessionId\":\"s_" + u + "\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
@@ -104,9 +103,9 @@ class RunProgressLightPathTest {
         var batchesCaptor = org.mockito.ArgumentCaptor.forClass(Map.class);
         verify(routes).dispatch(batchesCaptor.capture());
         List<Map<String, Object>> gwBatch = (List<Map<String, Object>>) batchesCaptor.getValue().get("gw-1");
-        assertThat(gwBatch).hasSize(2);
+        assertThat(gwBatch).hasSize(3);
         assertThat(gwBatch).extracting(item -> item.get("actorId"))
-                .containsExactlyInAnyOrder("u_trigger", "u_member");
+                .containsExactlyInAnyOrder("u_trigger", "u_member", "u_blocked");
 
         JsonNode frame = json.valueToTree(gwBatch.getFirst().get("frame"));
         assertThat(frame.path("v").asInt()).isEqualTo(2);
@@ -134,13 +133,14 @@ class RunProgressLightPathTest {
         var sqlCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(db, times(1)).queryForList(sqlCaptor.capture(), eq("run_1"));
         assertThat(sqlCaptor.getValue())
+                .contains("r.room_type")
                 .contains("JOIN account pa")
                 .contains("pa.status = 'ACTIVE'")
                 .contains("JOIN room_member pm")
                 .contains("pm.active = 1")
                 .contains("pm.member_epoch = t.target_member_epoch")
                 .contains("pm.join_after_seq < t.message_seq")
-                .contains("NOT EXISTS")
+                .contains("r.room_type = 'GROUP' OR NOT EXISTS")
                 .contains("FROM user_block")
                 .doesNotContainIgnoringCase("FOR UPDATE");
 

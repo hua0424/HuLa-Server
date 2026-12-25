@@ -15,9 +15,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.math.BigInteger;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 import static io.huaaichat.api.ChatApi.fields;
 import static io.huaaichat.api.ChatApi.sequence;
@@ -68,20 +66,6 @@ class RoomMembersCache {
             }
         }
         return loaded;
-    }
-
-    Set<String> blockedWith(String actor) {
-        return new HashSet<>(db.queryForList("""
-                SELECT blocked_id FROM user_block WHERE blocker_id=?
-                UNION ALL SELECT blocker_id FROM user_block WHERE blocked_id=?
-                """, String.class, actor, actor));
-    }
-
-    Set<String> blockedWithEither(String first, String second) {
-        return new HashSet<>(db.queryForList("""
-                SELECT blocked_id FROM user_block WHERE blocker_id IN (?,?)
-                UNION ALL SELECT blocker_id FROM user_block WHERE blocked_id IN (?,?)
-                """, String.class, first, second, first, second));
     }
 
     void evictAfterCommit(String roomId) {

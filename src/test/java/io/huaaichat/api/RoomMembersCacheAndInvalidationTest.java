@@ -75,12 +75,6 @@ class RoomMembersCacheAndInvalidationTest {
                         Map.of("user_id", "u_ok", "member_epoch", BigInteger.TWO, "join_after_seq", BigInteger.ZERO),
                         Map.of("user_id", "u_blocked", "member_epoch", BigInteger.valueOf(3), "join_after_seq", BigInteger.ZERO)
                 ));
-        // Single light user_block query returns u_blocked.
-        when(db.queryForList(contains("FROM user_block WHERE blocker_id=?"), eq(String.class), eq("u_sender"), eq("u_sender")))
-                .thenReturn(List.of("u_blocked"));
-        when(db.queryForList(contains("FROM user_block WHERE blocker_id IN (?,?)"), eq(String.class),
-                eq("u_sender"), eq("bot_1"), eq("u_sender"), eq("bot_1")))
-                .thenReturn(List.of("u_blocked"));
 
         // 1. First chat.message.committed fanout populates aichat:v2:room:members:r_hot with 5m TTL.
         var relay = new OutboxRelayJob(db, routes, outbox, cache, "namesrv:9876", "events", "group", "core-1");
@@ -94,6 +88,11 @@ class RoomMembersCacheAndInvalidationTest {
         relay.consume("chat.message.committed", msgEvent);
         assertThat(kv).containsKey("aichat:v2:room:members:r_hot");
         assertThat(ttls.get("aichat:v2:room:members:r_hot")).isEqualTo(Duration.ofMinutes(5));
+        var msgBatchesCaptor = org.mockito.ArgumentCaptor.forClass(Map.class);
+        verify(routes, times(1)).dispatch(msgBatchesCaptor.capture());
+        assertThat((List<Map<String, Object>>) msgBatchesCaptor.getValue().get("gw-1"))
+                .extracting(item -> item.get("actorId"))
+                .containsExactlyInAnyOrder("u_sender", "u_ok", "u_blocked");
 
         // Second chat.message.committed fanout hits Redis cache (zero additional room_member DB query).
         relay.consume("chat.message.committed", msgEvent);
@@ -125,12 +124,14 @@ class RoomMembersCacheAndInvalidationTest {
 
         // Verify: room_member DB query executed ONLY ONCE across all 3 fanouts (2x chat.message + 1x bot.task.changed)!
         verify(db, times(1)).queryForList(contains("FROM room_member m JOIN account a ON a.id=m.user_id"), eq("r_hot"));
+        // Verify: WS fanout hot path performs ZERO user_block queries!
+        verify(db, never()).queryForList(contains("user_block"), eq(String.class), any(Object[].class));
         // Verify: sessions.byId was NEVER called during deliver (N+1 eliminated!).
         verify(humans, never()).byId(anyString());
-        // Verify: blocked user excluded from bot.task.changed fanout, u_sender gets chat.task.updated, u_ok gets chat.run.status.
+        // Verify: all active group humans receive fanout (u_sender gets chat.task.updated, u_ok and u_blocked get chat.run.status).
         var gwItems = statusBatches.get("gw-1");
-        assertThat(gwItems).hasSize(2);
-        assertThat(gwItems).extracting(item -> item.get("actorId")).containsExactlyInAnyOrder("u_sender", "u_ok");
+        assertThat(gwItems).hasSize(3);
+        assertThat(gwItems).extracting(item -> item.get("actorId")).containsExactlyInAnyOrder("u_sender", "u_ok", "u_blocked");
 
         // 3. Verify 4 invalidation entry points (direct create, group join, group leave, group kick):
         //    strictly DEL in afterCommit; rollback does NOT delete; Redis error in afterCommit does NOT throw.

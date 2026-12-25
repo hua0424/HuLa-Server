@@ -180,17 +180,9 @@ class ContactsController {
         if (!input.path("blocked").isBoolean()) throw problem(400, "INVALID_ARGUMENT");
         boolean blocked = input.path("blocked").booleanValue();
         boolean bot = GroupChanges.lockBot(db, peer, false);
-        var matchingRooms = db.queryForList("""
-                SELECT r.id FROM room r
-                WHERE r.direct_pair_key=? OR (r.room_type='GROUP' AND EXISTS (
-                  SELECT 1 FROM room_member a JOIN room_member b ON b.room_id=a.room_id AND b.active=1
-                  WHERE a.room_id=r.id AND a.active=1 AND a.user_id=? AND b.user_id=?))
-                ORDER BY r.id
-                """, String.class, pair.key(), actor, peer);
-        var rooms = new java.util.ArrayList<Map<String, Object>>();
-        for (String room : matchingRooms) {
-            rooms.add(db.queryForMap("SELECT id,membership_version FROM room WHERE id=? FOR UPDATE", room));
-        }
+        var rooms = db.queryForList("""
+                SELECT id,membership_version FROM room WHERE room_type='DIRECT' AND direct_pair_key=? FOR UPDATE
+                """, pair.key());
         if (bot) GroupChanges.lockHuman(db, actor);
         else lockPair(pair);
         if (blocked) {

@@ -259,8 +259,7 @@ class AttachmentsController {
         Object messageSeq = row.get("message_seq");
         boolean visible = messageSeq == null
                 ? actor.equals(uploader) && access.epoch().toString().equals(row.get("uploader_member_epoch").toString())
-                : sequence(messageSeq.toString()).compareTo(access.joinAfter()) > 0
-                  && (actor.equals(uploader) || !ContactsController.blocked(db, ContactsController.Pair.of(actor, uploader)));
+                : sequence(messageSeq.toString()).compareTo(access.joinAfter()) > 0;
         if (!visible) throw problem(404, "ATTACHMENT_NOT_FOUND");
         return stream(attachment, request, row);
     }
