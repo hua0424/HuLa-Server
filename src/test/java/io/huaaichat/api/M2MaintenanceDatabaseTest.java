@@ -38,6 +38,8 @@ class M2MaintenanceDatabaseTest {
         String pendingNotice = "n_p_" + batch;
         String contact = "cr_" + batch;
         String contactNotice = "n_c_" + batch;
+        String botOwnerContactNotice = "n_bo_c_" + batch;
+        String botOwnerInviteNotice = "n_bo_i_" + batch;
         String unrelatedInviteNotice = "n_ui_" + batch;
         String unrelatedContactNotice = "n_uc_" + batch;
         Timestamp now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
@@ -73,10 +75,14 @@ class M2MaintenanceDatabaseTest {
                     INSERT INTO notification(id,recipient_id,kind,subject_id,actor_id,status,seen_at,created_at,updated_at)
                     VALUES (?,?,'CONTACT_REQUEST',?,?,'DECLINED',?,?,?),
                            (?,?,'CONTACT_REQUEST',?,?,'DECLINED',?,?,?),
+                           (?,?,'ROOM_INVITE',?,?,'DECLINED',?,?,?),
+                           (?,?,'CONTACT_REQUEST',?,?,'DECLINED',?,?,?),
                            (?,?,'ROOM_INVITE',?,?,'DECLINED',?,?,?)
                     """, contactNotice, "u_target", contact, actor, now, terminalAt, now,
-                    unrelatedContactNotice, "u_other", contact, actor, now, terminalAt, now,
-                    unrelatedInviteNotice, "u_other", terminal, actor, now, terminalAt, now);
+                    botOwnerContactNotice, "u_bot_owner", contact, actor, now, terminalAt, now,
+                    botOwnerInviteNotice, "u_bot_owner", terminal, actor, now, terminalAt, now,
+                    unrelatedContactNotice, "u_other", "cr_other_" + batch, actor, now, terminalAt, now,
+                    unrelatedInviteNotice, "u_other", "ri_other_" + batch, actor, now, terminalAt, now);
 
             when(storage.listAttachments(anyString(), eq(200))).thenReturn(List.of());
             maintenance.cleanupAttachments(now);
@@ -98,7 +104,8 @@ class M2MaintenanceDatabaseTest {
             maintenance.clean(now);
             maintenance.clean(now);
             assertThat(db.queryForList("SELECT id FROM contact_request WHERE id=?", contact)).isEmpty();
-            assertThat(db.queryForList("SELECT id FROM notification WHERE id=?", contactNotice)).isEmpty();
+            assertThat(db.queryForList("SELECT id FROM notification WHERE id IN (?,?,?)",
+                    contactNotice, botOwnerContactNotice, botOwnerInviteNotice)).isEmpty();
             assertThat(db.queryForList("SELECT id FROM notification WHERE recipient_id=? AND id IN (?,?) ORDER BY id",
                     String.class, "u_other", unrelatedContactNotice, unrelatedInviteNotice))
                     .containsExactly(unrelatedContactNotice, unrelatedInviteNotice);
@@ -107,8 +114,9 @@ class M2MaintenanceDatabaseTest {
             assertThat(db.queryForList("SELECT id FROM notification WHERE id=?", pendingNotice)).hasSize(1);
             assertThat(db.queryForList("SELECT id FROM room_invite WHERE id=?", pending)).hasSize(1);
         } finally {
-            db.update("DELETE FROM notification WHERE id IN (?,?,?,?,?)",
-                    notice, pendingNotice, contactNotice, unrelatedContactNotice, unrelatedInviteNotice);
+            db.update("DELETE FROM notification WHERE id IN (?,?,?,?,?,?,?)",
+                    notice, pendingNotice, contactNotice, botOwnerContactNotice, botOwnerInviteNotice,
+                    unrelatedContactNotice, unrelatedInviteNotice);
             db.update("DELETE FROM contact_request WHERE id=?", contact);
             db.update("DELETE FROM room_invite WHERE id IN (?,?)", terminal, pending);
             db.update("DELETE FROM attachment WHERE id=?", old);

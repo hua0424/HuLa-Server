@@ -393,13 +393,17 @@ class DirectRoomsController {
         for (String host : hosts) {
             db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", host);
         }
-        boolean directBotLocked = candidate.botPeer() && !db.queryForList("""
-                SELECT bot_id FROM bot WHERE bot_id=? FOR UPDATE
-                """, candidate.peer()).isEmpty();
-        boolean mentionsBot = false;
+        var directBotRows = candidate.botPeer() ? db.queryForList("""
+                SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=? FOR UPDATE
+                """, candidate.peer()) : List.<Map<String, Object>>of();
+        boolean directBotLocked = !directBotRows.isEmpty();
+        var mentionedBots = new ArrayList<BotPolicy.BotInfo>();
         if (candidate.peer() == null) {
             for (String target : targets.stream().sorted().toList()) {
-                mentionsBot |= GroupChanges.lockBot(db, target, false);
+                var botRow = GroupChanges.lockBotRow(db, target, false);
+                if (botRow != null && !botRow.isEmpty()) {
+                    mentionedBots.add(BotPolicy.BotInfo.fromRow(botRow));
+                }
             }
         }
         Access access = access(room, actor, false, true);
@@ -414,9 +418,24 @@ class DirectRoomsController {
         }
 
         // A denied new send must still replay old keys, without ever reserving a new one.
-        boolean policyDenied = access.botPeer() && !policy.allowsDirect("TEXT".equals(pending.kind))
-                || mentionsBot && !policy.allowsGroup();
-        var claim = policyDenied ? receipts.probe(actor, clientId, pending.digest)
+        ChatApi.Problem deniedProblem = null;
+        if (access.botPeer()) {
+            var directBot = BotPolicy.BotInfo.fromRow(directBotRows.getFirst());
+            boolean hasFriendship = directBot.isOwner(actor)
+                    || ContactsController.isFriend(db, ContactsController.Pair.of(actor, access.peer()));
+            deniedProblem = policy.checkDirectTrigger(actor, directBot, hasFriendship, "TEXT".equals(pending.kind));
+        } else if (!mentionedBots.isEmpty()) {
+            if (!policy.allowsGroup()) {
+                deniedProblem = BotPolicy.denied();
+            } else {
+                for (var botInfo : mentionedBots) {
+                    if (!botInfo.enabled()) continue;
+                    deniedProblem = policy.checkGroupTrigger(actor, botInfo);
+                    if (deniedProblem != null) break;
+                }
+            }
+        }
+        var claim = deniedProblem != null ? receipts.probe(actor, clientId, pending.digest)
                 : receipts.acquire(actor, clientId, pending.digest);
         if (claim.receipt() != null) {
             var prior = claim.receipt();
@@ -437,9 +456,9 @@ class DirectRoomsController {
                     old.get("message_seq").toString(), time(old.get("trigger_committed_at")));
         }
 
-        if (policyDenied) {
+        if (deniedProblem != null) {
             validateMentions(room, pending.mentions);
-            throw BotPolicy.denied();
+            throw deniedProblem;
         }
 
         if (access.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");

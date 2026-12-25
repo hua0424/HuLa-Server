@@ -101,9 +101,15 @@ class AcceptedGroupTaskDatabaseTest {
                 VALUES (?,?,'fixture','unused',?,NOW(3),NOW(3))
                 """, hostId, owner, conn.epoch());
         db.update("""
-                INSERT INTO bot(bot_id,host_id,owner_id,display_name,framework_id,created_at,updated_at)
-                VALUES (?,?,?,'fixture','codex',NOW(3),NOW(3))
+                INSERT INTO bot(bot_id,host_id,owner_id,display_name,framework_id,share_policy,created_at,updated_at)
+                VALUES (?,?,?,'fixture','codex','PUBLIC',NOW(3),NOW(3))
                 """, target, hostId, owner);
+        var botPair = ContactsController.Pair.of(sender, target);
+        db.update("""
+                INSERT INTO friendship(pair_low_id,pair_high_id,created_by,created_at,updated_at)
+                VALUES (?,?,?,NOW(3),NOW(3))
+                ON DUPLICATE KEY UPDATE pair_low_id=pair_low_id
+                """, botPair.low(), botPair.high(), sender);
         send(textMessage());
     }
 
@@ -118,6 +124,7 @@ class AcceptedGroupTaskDatabaseTest {
         redis.delete(List.of(RoomMembersCache.key(room), RoomSequence.key(room), index()));
         tx.executeWithoutResult(status -> {
             db.update("DELETE FROM outbox_event WHERE sharding_key=?", room);
+            db.update("DELETE FROM friendship WHERE pair_low_id IN (?,?) OR pair_high_id IN (?,?)", sender, target, sender, target);
             db.update("DELETE FROM user_block WHERE blocker_id IN (?,?)", target, sender);
             for (String table : List.of("chat_message", "attachment", "bot_task", "room_member")) {
                 db.update("DELETE FROM " + table + " WHERE room_id=?", room);

@@ -159,10 +159,12 @@ class RoomSequenceAndWindowTest {
         // 4. Group join_after_seq (both bot invite and human invite accept) uses Redis seq=25.
         when(db.queryForList(contains("FROM room WHERE id=? AND room_type='GROUP'"), eq("r_1")))
                 .thenReturn(List.of(Map.of("id", "r_1", "last_seq", 10, "owner_id", "u_1", "membership_version", 1)));
-        when(db.queryForList(eq("SELECT room_id,inviter_id FROM room_invite WHERE id=? AND invitee_id=?"), eq("ri_1"), eq("u_1")))
-                .thenReturn(List.of(Map.of("room_id", "r_1", "inviter_id", "u_inv")));
-        when(db.queryForList(contains("FROM room_invite WHERE id=? AND invitee_id=? FOR UPDATE"), eq("ri_1"), eq("u_1")))
-                .thenReturn(List.of(Map.of("status", "PENDING", "inviter_id", "u_inv")));
+        when(db.queryForList(eq("SELECT room_id,inviter_id,invitee_id FROM room_invite WHERE id=?"), eq("ri_1")))
+                .thenReturn(List.of(Map.of("room_id", "r_1", "inviter_id", "u_inv", "invitee_id", "u_1")));
+        when(db.queryForList(eq("SELECT owner_id FROM bot WHERE bot_id=?"), eq("u_1")))
+                .thenReturn(List.of());
+        when(db.queryForList(contains("FROM room_invite WHERE id=? FOR UPDATE"), eq("ri_1")))
+                .thenReturn(List.of(Map.of("status", "PENDING", "inviter_id", "u_inv", "invitee_id", "u_1")));
         when(db.queryForList(eq("SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1"), eq("r_1"), eq("u_inv")))
                 .thenReturn(List.of(Map.of("user_id", "u_inv")));
         when(db.queryForList(eq("SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1"), eq("r_1"), eq("u_1")))
@@ -173,7 +175,7 @@ class RoomSequenceAndWindowTest {
         when(db.queryForObject(eq("SELECT membership_version FROM room WHERE id=?"), eq(String.class), eq("r_1"))).thenReturn("2");
         when(db.queryForList(contains("WHERE m.room_id=? AND (m.active=1 OR m.user_id=?)"), eq(String.class), eq("r_1"), isNull()))
                 .thenReturn(List.of());
-        when(db.queryForList(contains("FROM notification WHERE recipient_id=?"), eq("u_1"), eq("ri_1"))).thenReturn(List.of());
+        when(db.queryForList(contains("FROM notification WHERE kind='ROOM_INVITE' AND subject_id=?"), eq("ri_1"))).thenReturn(List.of());
 
         groups.decide("ri_1", json.valueToTree(fields("decision", "accept")), req);
         verify(db).update(contains("INSERT INTO room_member(room_id,user_id,role,join_after_seq,read_seq"),

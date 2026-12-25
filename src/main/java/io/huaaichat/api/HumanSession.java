@@ -71,16 +71,13 @@ public class HumanSession {
     }
 
     private Session lookup(String predicate, String value) {
-        return db.query("""
-                SELECT s.id AS session_id,s.client_type,s.expires_at,a.*
-                FROM login_session s JOIN account a ON a.id=s.account_id
+        return db.query("SELECT s.id AS session_id,s.client_type,s.expires_at," + AccountController.publicColumns("a") + """
+                 FROM login_session s JOIN account a ON a.id=s.account_id
                 WHERE s.revoked_at IS NULL AND s.expires_at>UTC_TIMESTAMP(3)
                   AND a.status='ACTIVE' AND a.account_type='HUMAN' AND
                 """ + " " + predicate, (rs, row) -> new Session(rs.getString("session_id"), rs.getString("id"),
                 rs.getString("client_type"), rs.getTimestamp("expires_at").toInstant(),
-                fields("id", rs.getString("id"), "username", rs.getString("username"),
-                        "displayName", rs.getString("display_name"), "avatarUrl", rs.getString("avatar_url"),
-                        "accountType", rs.getString("account_type"))), value).stream().findFirst().orElse(null);
+                AccountController.publicUser(rs)), value).stream().findFirst().orElse(null);
     }
 
     public void checkOrigin(String origin) {

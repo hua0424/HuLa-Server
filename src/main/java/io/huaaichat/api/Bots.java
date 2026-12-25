@@ -4,8 +4,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
@@ -21,12 +23,19 @@ class Bots {
     private final HumanSession humans;
     private final AvatarController avatars;
     private final Hosts hosts;
+    private final GroupRoomsController groups;
 
     Bots(JdbcTemplate db, HumanSession humans, AvatarController avatars, Hosts hosts) {
+        this(db, humans, avatars, hosts, null);
+    }
+
+    @Autowired
+    Bots(JdbcTemplate db, HumanSession humans, AvatarController avatars, Hosts hosts, GroupRoomsController groups) {
         this.db = db;
         this.humans = humans;
         this.avatars = avatars;
         this.hosts = hosts;
+        this.groups = groups;
     }
 
     @PostMapping("/api/v2/bots")
@@ -39,16 +48,21 @@ class Bots {
         if (!hosts.online(hosts.owned(host, owner, true))) throw problem(503, "HOST_OFFLINE");
         String name = Hosts.name(input, true);
         String avatar = avatars.avatarUrl(input);
+        String description = AccountController.description(input);
         String persona = option(input, "persona", 16000);
+        String sharePolicy = input.has("sharePolicy")
+                ? BotPolicy.SharePolicy.parse(text(input, "sharePolicy", 16, true)).name()
+                : BotPolicy.SharePolicy.PRIVATE.name();
         db.update("""
-                INSERT INTO account(id,username,display_name,avatar_url,account_type,status,created_at,updated_at)
-                VALUES (?,?,?,?,'BOT','ACTIVE',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
-                """, botId, botId, name, avatar);
+                INSERT INTO account(id,username,display_name,avatar_url,description,account_type,status,created_at,updated_at)
+                VALUES (?,?,?,?,?,'BOT','ACTIVE',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                """, botId, botId, name, avatar, description);
         db.update("""
                 INSERT INTO bot(bot_id,host_id,owner_id,display_name,avatar_url,persona,framework_id,model_id,
-                  reasoning_effort,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                  reasoning_effort,share_policy,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 """, botId, host, owner, name, avatar, persona, framework(input),
-                nonBlankOption(input, "modelId", 128), nonBlankOption(input, "reasoningEffort", 32));
+                nonBlankOption(input, "modelId", 128), nonBlankOption(input, "reasoningEffort", 32), sharePolicy);
         return fields("bot", project(row(botId, false)));
     }
 
@@ -71,7 +85,8 @@ class Bots {
         String owner = humans.require(request).userId();
         String filter = hostId == null || hostId.isEmpty() ? null : identifier(hostId);
         return fields("items", db.queryForList("""
-                SELECT * FROM bot WHERE owner_id=? AND deleted_at IS NULL AND (? IS NULL OR host_id=?) ORDER BY bot_id
+                SELECT b.*,a.description FROM bot b LEFT JOIN account a ON a.id=b.bot_id
+                WHERE b.owner_id=? AND b.deleted_at IS NULL AND (? IS NULL OR b.host_id=?) ORDER BY b.bot_id
                 """, owner, filter, filter).stream().map(Bots::project).toList());
     }
 
@@ -79,26 +94,38 @@ class Bots {
     @Transactional
     Map<String, Object> patch(@PathVariable String botId, @RequestBody JsonNode input, HttpServletRequest request) {
         var row = owned(botId, humans.require(request).userId(), true);
+        var descRows = db.queryForList("SELECT description FROM account WHERE id=?", String.class, botId);
+        String currentDescription = descRows.isEmpty() ? null : descRows.getFirst();
         String name = input.has("displayName") ? Hosts.name(input, true) : (String) row.get("display_name");
         String avatar = input.has("avatarUrl") ? avatars.avatarUrl(input) : (String) row.get("avatar_url");
+        String description = input.has("description") ? AccountController.description(input) : currentDescription;
         String persona = input.has("persona") ? option(input, "persona", 16000) : (String) row.get("persona");
+        String sharePolicy = input.has("sharePolicy")
+                ? BotPolicy.SharePolicy.parse(text(input, "sharePolicy", 16, true)).name()
+                : (String) row.get("share_policy");
         String framework = input.has("frameworkId") ? framework(input) : (String) row.get("framework_id");
         boolean reset = !Objects.equals(framework, row.get("framework_id"));
         String model = reset || input.has("modelId") ? nonBlankOption(input, "modelId", 128) : (String) row.get("model_id");
         String effort = reset && !input.has("modelId") ? null
                 : reset || input.has("reasoningEffort") ? nonBlankOption(input, "reasoningEffort", 32) : (String) row.get("reasoning_effort");
         boolean enabled = Hosts.enabled(input, Hosts.enabled(row));
-        if (reset || enabled != Hosts.enabled(row) || !Objects.equals(model, row.get("model_id"))
+        boolean runtimeChanged = reset || enabled != Hosts.enabled(row) || !Objects.equals(model, row.get("model_id"))
                 || !Objects.equals(effort, row.get("reasoning_effort")) || !Objects.equals(name, row.get("display_name"))
-                || !Objects.equals(avatar, row.get("avatar_url")) || !Objects.equals(persona, row.get("persona"))) {
+                || !Objects.equals(avatar, row.get("avatar_url")) || !Objects.equals(persona, row.get("persona"));
+        boolean sharePolicyChanged = !Objects.equals(sharePolicy, row.get("share_policy"));
+        boolean descriptionChanged = !Objects.equals(description, currentDescription);
+        if (runtimeChanged || sharePolicyChanged) {
             db.update("""
-                    UPDATE bot SET display_name=?,avatar_url=?,persona=?,enabled=?,framework_id=?,model_id=?,
-                      reasoning_effort=?,context_generation=context_generation+?,config_version=config_version+1,
+                    UPDATE bot SET display_name=?,avatar_url=?,persona=?,enabled=?,share_policy=?,framework_id=?,model_id=?,
+                      reasoning_effort=?,context_generation=context_generation+?,config_version=config_version+?,
                       updated_at=UTC_TIMESTAMP(3) WHERE bot_id=?
-                    """, name, avatar, persona, enabled, framework, model, effort, reset ? 1 : 0, botId);
+                    """, name, avatar, persona, enabled, sharePolicy, framework, model, effort,
+                    reset ? 1 : 0, runtimeChanged ? 1 : 0, botId);
+        }
+        if (runtimeChanged || descriptionChanged) {
             db.update("""
-                    UPDATE account SET display_name=?,avatar_url=?,status=?,updated_at=UTC_TIMESTAMP(3) WHERE id=?
-                    """, name, avatar, enabled ? "ACTIVE" : "DISABLED", botId);
+                    UPDATE account SET display_name=?,avatar_url=?,description=?,status=?,updated_at=UTC_TIMESTAMP(3) WHERE id=?
+                    """, name, avatar, description, enabled ? "ACTIVE" : "DISABLED", botId);
         }
         return fields("bot", project(row(botId, false)));
     }
@@ -115,6 +142,57 @@ class Bots {
         db.update("UPDATE account SET status='DISABLED',updated_at=UTC_TIMESTAMP(3) WHERE id=?", botId);
     }
 
+    @GetMapping("/api/v2/bots/{botId}/access")
+    @Transactional(readOnly = true)
+    Map<String, Object> access(@PathVariable String botId, HttpServletRequest request) {
+        String owner = humans.require(request).userId();
+        owned(botId, owner, false);
+        var friends = db.queryForList("SELECT " + AccountController.publicColumns("a") + """
+                ,f.created_at FROM friendship f
+                JOIN account a ON a.id=IF(f.pair_low_id=?,f.pair_high_id,f.pair_low_id)
+                WHERE (f.pair_low_id=? OR f.pair_high_id=?) AND a.id<>? AND a.status='ACTIVE'
+                ORDER BY f.created_at DESC,a.id ASC
+                """, botId, botId, botId, owner).stream()
+                .map(row -> fields("user", AccountController.publicUser(row),
+                        "createdAt", DirectRoomsController.time(row.get("created_at"))))
+                .toList();
+        var groupList = db.queryForList("""
+                SELECT r.id AS room_id,r.name,r.avatar_url,m.joined_at
+                FROM room_member m JOIN room r ON r.id=m.room_id
+                WHERE m.user_id=? AND m.active=1 AND r.room_type='GROUP'
+                ORDER BY m.joined_at DESC,r.id ASC
+                """, botId).stream()
+                .map(row -> fields("roomId", row.get("room_id"), "name", row.get("name"),
+                        "avatarUrl", row.get("avatar_url"),
+                        "joinedAt", DirectRoomsController.time(row.get("joined_at"))))
+                .toList();
+        return fields("friends", friends, "groups", groupList);
+    }
+
+    @DeleteMapping("/api/v2/bots/{botId}/groups/{roomId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    void removeGroup(@PathVariable String botId, @PathVariable String roomId, HttpServletRequest request) {
+        owned(botId, humans.require(request).userId(), true);
+        String room = identifier(roomId);
+        if (db.queryForList("SELECT id FROM room WHERE id=? AND room_type='GROUP' FOR UPDATE", room).isEmpty()) {
+            return;
+        }
+        var member = db.queryForList("SELECT active FROM room_member WHERE room_id=? AND user_id=?", room, botId);
+        if (!member.isEmpty() && DirectRoomsController.bool(member.getFirst().get("active"))) {
+            groups.remove(room, botId, "MEMBER_REMOVED");
+        }
+    }
+
+    @DeleteMapping("/api/v2/bots/{botId}/friends/{userId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    void removeFriend(@PathVariable String botId, @PathVariable String userId, HttpServletRequest request) {
+        owned(botId, humans.require(request).userId(), true);
+        var pair = ContactsController.Pair.of(botId, identifier(userId));
+        db.update("DELETE FROM friendship WHERE pair_low_id=? AND pair_high_id=?", pair.low(), pair.high());
+    }
+
     Map<String, Object> owned(String botId, String owner, boolean lock) {
         var row = row(identifier(botId), lock);
         if (!owner.equals(row.get("owner_id")) || row.get("deleted_at") != null) throw problem(404, "USER_NOT_FOUND");
@@ -122,13 +200,17 @@ class Bots {
     }
 
     Map<String, Object> row(String botId, boolean lock) {
-        return db.queryForList("SELECT * FROM bot WHERE bot_id=?" + (lock ? " FOR UPDATE" : ""), botId)
-                .stream().findFirst().orElseGet(Map::of);
+        String sql = lock
+                ? "SELECT * FROM bot WHERE bot_id=? FOR UPDATE"
+                : "SELECT b.*,a.description FROM bot b LEFT JOIN account a ON a.id=b.bot_id WHERE b.bot_id=?";
+        return db.queryForList(sql, botId).stream().findFirst().orElseGet(Map::of);
     }
 
     static Map<String, Object> project(Map<String, Object> row) {
         return fields("botId", row.get("bot_id"), "hostId", row.get("host_id"), "displayName", row.get("display_name"),
-                "avatarUrl", row.get("avatar_url"), "persona", row.get("persona"), "enabled", Hosts.enabled(row),
+                "avatarUrl", row.get("avatar_url"), "description", row.get("description"),
+                "persona", row.get("persona"), "enabled", Hosts.enabled(row),
+                "sharePolicy", row.get("share_policy"),
                 "frameworkId", row.get("framework_id"), "modelId", row.get("model_id"),
                 "reasoningEffort", row.get("reasoning_effort"), "contextGeneration", row.get("context_generation").toString(),
                 "configVersion", row.get("config_version").toString());

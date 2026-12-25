@@ -36,7 +36,6 @@ public class AccountController {
     private final boolean registrationEnabled;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
     private final String unusedPasswordHash = passwords.encode(id(""));
-    private static final String PUBLIC_FIELDS = "id,username,display_name,avatar_url,account_type";
 
     AccountController(JdbcTemplate db, HumanSession sessions, ApplicationEventPublisher events, AvatarController avatars,
                       @Value("${aichat.registration-enabled:true}") boolean registrationEnabled) {
@@ -146,13 +145,15 @@ public class AccountController {
         var session = sessions.require(request);
         String name = text(body, "displayName", 100, false);
         String avatar = avatars.avatarUrl(body);
-        if ((name == null && !body.has("avatarUrl")) || (name != null && name.isBlank())) {
+        boolean hasDescription = body.has("description");
+        String desc = hasDescription ? description(body) : null;
+        if ((name == null && !body.has("avatarUrl") && !hasDescription) || (name != null && name.isBlank())) {
             throw problem(400, "INVALID_ARGUMENT");
         }
         db.update("""
                 UPDATE account SET display_name=COALESCE(?,display_name),avatar_url=IF(?,?,avatar_url),
-                  updated_at=UTC_TIMESTAMP(3) WHERE id=?
-                """, name, body.has("avatarUrl"), avatar, session.userId());
+                  description=IF(?,?,description),updated_at=UTC_TIMESTAMP(3) WHERE id=?
+                """, name, body.has("avatarUrl"), avatar, hasDescription, desc, session.userId());
         return Map.of("account", account(session.userId()));
     }
 
@@ -190,11 +191,17 @@ public class AccountController {
         limit(limit, 100);
         if (q.isBlank() || q.length() > 100) throw problem(400, "INVALID_ARGUMENT");
         String pattern = "%" + q.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
-        var rows = db.queryForList("SELECT " + PUBLIC_FIELDS + """
-                 FROM account WHERE status='ACTIVE' AND id>? AND id<>?
-                  AND (id=CAST(? AS BINARY) OR display_name LIKE ? ESCAPE '!'
-                       OR (account_type='HUMAN' AND username LIKE ? ESCAPE '!')) ORDER BY id LIMIT ?
-                """, cursor.isEmpty() ? "" : identifier(cursor), session.userId(), q, pattern, pattern, limit + 1);
+        var rows = db.queryForList("SELECT " + publicColumns("a") + """
+                 FROM account a LEFT JOIN bot b ON b.bot_id=a.id
+                WHERE a.status='ACTIVE' AND a.id>? AND a.id<>?
+                  AND (a.account_type='HUMAN'
+                       OR (b.bot_id IS NOT NULL AND b.enabled=1 AND b.deleted_at IS NULL
+                           AND (b.owner_id=? OR b.share_policy<>'PRIVATE')))
+                  AND (a.id=CAST(? AS BINARY) OR a.display_name LIKE ? ESCAPE '!'
+                       OR (a.account_type='HUMAN' AND a.username LIKE ? ESCAPE '!'))
+                ORDER BY a.id LIMIT ?
+                """, cursor.isEmpty() ? "" : identifier(cursor), session.userId(), session.userId(),
+                q, pattern, pattern, limit + 1);
         var page = rows.subList(0, Math.min(limit, rows.size()));
         return fields("items", page.stream().map(AccountController::publicUser).toList(),
                 "nextCursor", rows.size() > limit ? page.getLast().get("id") : null);
@@ -210,20 +217,42 @@ public class AccountController {
         var users = fields();
         if (!ids.isEmpty()) {
             String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
-            db.queryForList("SELECT " + PUBLIC_FIELDS + " FROM account WHERE status='ACTIVE' AND id IN (" + placeholders + ")",
+            db.queryForList("SELECT " + publicColumns(null) + " FROM account WHERE status='ACTIVE' AND id IN (" + placeholders + ")",
                     ids.toArray()).forEach(row -> users.put((String) row.get("id"), publicUser(row)));
         }
         return Map.of("users", users);
     }
 
     private Map<String, Object> account(String id) {
-        return publicUser(db.queryForMap("SELECT " + PUBLIC_FIELDS + " FROM account WHERE id=?", id));
+        return publicUser(db.queryForMap("SELECT " + publicColumns(null) + " FROM account WHERE id=?", id));
+    }
+
+    static String publicColumns(String alias) {
+        String prefix = alias == null || alias.isEmpty() ? "" : alias + ".";
+        return prefix + "id," + prefix + "username," + prefix + "display_name," + prefix + "avatar_url,"
+                + prefix + "description," + prefix + "account_type";
     }
 
     static Map<String, Object> publicUser(Map<String, Object> account) {
         return fields("id", account.get("id"), "username", account.get("username"),
                 "displayName", account.get("display_name"), "avatarUrl", account.get("avatar_url"),
-                "accountType", account.get("account_type"));
+                "description", account.get("description"), "accountType", account.get("account_type"));
+    }
+
+    static Map<String, Object> publicUser(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return fields("id", rs.getString("id"), "username", rs.getString("username"),
+                "displayName", rs.getString("display_name"), "avatarUrl", rs.getString("avatar_url"),
+                "description", rs.getString("description"), "accountType", rs.getString("account_type"));
+    }
+
+    static String description(JsonNode body) {
+        JsonNode node = body.path("description");
+        if (node.isMissingNode() || node.isNull()) return null;
+        if (!node.isTextual()) throw problem(400, "INVALID_ARGUMENT");
+        String trimmed = node.textValue().trim();
+        if (trimmed.isEmpty()) return null;
+        if (trimmed.codePointCount(0, trimmed.length()) > 256) throw problem(400, "INVALID_ARGUMENT");
+        return trimmed;
     }
 
     private static String username(JsonNode body) {
