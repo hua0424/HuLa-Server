@@ -274,15 +274,7 @@ class HostBotCapabilityController {
         String hostId = hosts.require(request).actor();
         String bot = identifier(botId);
         String room = identifier(roomId);
-        var botRow = requireActiveBot(hostId, bot);
-        var access = DirectRoomsController.access(db, roomSequence, room, bot, false, true);
-        if (access.peer() == null) {
-            if (!policy.allowsGroup()) {
-                throw BotPolicy.denied();
-            }
-        } else {
-            requireBotDirectPolicy(selfBotInfo(bot, botRow), access.peer());
-        }
+        var access = requireSendAccess(hostId, bot, room);
         if (body == null || !body.isObject()) {
             throw problem(400, "INVALID_ARGUMENT");
         }
@@ -304,26 +296,56 @@ class HostBotCapabilityController {
                         room, bot, access.epoch())
                 : List.of();
         MessageSender.SentMessage sent = commitProactiveBotMessage(
-                room, bot, access, content.text(), staged, mentions, inReplyTo);
+                hostId, room, bot, access, content.text(), staged, mentions, inReplyTo);
         return ResponseEntity.status(201).body(fields(
                 "roomId", room,
                 "messageId", sent.messageId(),
                 "seq", sent.seq().toString()));
     }
 
-    private MessageSender.SentMessage commitProactiveBotMessage(String room, String botId,
-                                                                DirectRoomsController.Access access,
+    private DirectRoomsController.Access requireSendAccess(String hostId, String botId, String room) {
+        var botRow = requireActiveBot(hostId, botId);
+        var access = DirectRoomsController.access(db, roomSequence, room, botId, false, true);
+        if (access.peer() == null) {
+            if (!policy.allowsGroup()) {
+                throw BotPolicy.denied();
+            }
+        } else {
+            requireBotDirectPolicy(selfBotInfo(botId, botRow), access.peer());
+        }
+        return access;
+    }
+
+    private DirectRoomsController.Access revalidateStagedSendAccess(String hostId, String botId, String room,
+                                                                    DirectRoomsController.Access stagedAccess) {
+        var latest = requireSendAccess(hostId, botId, room);
+        if (!stagedAccess.epoch().equals(latest.epoch())) {
+            throw problem(404, "ROOM_FORBIDDEN");
+        }
+        return latest;
+    }
+
+    private MessageSender.SentMessage commitProactiveBotMessage(String hostId, String room, String botId,
+                                                                DirectRoomsController.Access stagedAccess,
                                                                 String text,
                                                                 List<AttachmentService.StagedAttachment> staged,
                                                                 List<String> mentions, String inReplyTo) {
-        if (staged.isEmpty() || transactions == null) {
-            return messageSender.commitMessage(room, botId, "BOT", access.epoch(),
-                    text, staged, mentions, inReplyTo, null, null, false, access.last(), true, null);
+        if (staged.isEmpty()) {
+            return messageSender.commitMessage(room, botId, "BOT", stagedAccess.epoch(),
+                    text, staged, mentions, inReplyTo, null, null, false, stagedAccess.last(), true, null);
+        }
+        if (transactions == null) {
+            var latest = revalidateStagedSendAccess(hostId, botId, room, stagedAccess);
+            return messageSender.commitMessage(room, botId, "BOT", latest.epoch(),
+                    text, staged, mentions, inReplyTo, null, null, false, latest.last(), true, null);
         }
         var tx = new TransactionTemplate(transactions);
         tx.setIsolationLevel(Isolation.READ_COMMITTED.value());
-        return tx.execute(status -> messageSender.commitMessage(room, botId, "BOT", access.epoch(),
-                text, staged, mentions, inReplyTo, null, null, false, access.last(), true, null));
+        return tx.execute(status -> {
+            var latest = revalidateStagedSendAccess(hostId, botId, room, stagedAccess);
+            return messageSender.commitMessage(room, botId, "BOT", latest.epoch(),
+                    text, staged, mentions, inReplyTo, null, null, false, latest.last(), true, null);
+        });
     }
 
     private static BotPolicy.BotInfo selfBotInfo(String botId, Map<String, Object> botRow) {

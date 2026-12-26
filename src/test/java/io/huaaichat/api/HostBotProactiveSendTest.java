@@ -462,6 +462,96 @@ class HostBotProactiveSendTest {
     }
 
     @Test
+    void stagedSendRevalidatesInShortTxRejectsEpochOrPermissionChangeWithoutBindingOrWindowWriteAndKeepsTextFastPath() throws Exception {
+        // 1. Member epoch changed during out-of-tx OSS staging (1 -> 2) -> rejected inside short tx with 404 ROOM_FORBIDDEN.
+        stubActiveBot("h_1", "bot_1", "u_owner", "PUBLIC");
+        var attRow = pendingAttachmentRow("att_epoch", "r_grp", "bot_1", BigInteger.ONE, "report.txt", "text/plain", 64L);
+        when(db.queryForList("SELECT * FROM attachment WHERE id=?", "att_epoch")).thenReturn(List.of(attRow));
+        when(storage.statObject(STAGING, "att_epoch")).thenReturn(new ObjectStoragePort.ObjectStat(64L, "text/plain"));
+        when(roomSequence.effectiveLastSeq(eq("r_grp"), any())).thenReturn(BigInteger.TEN);
+        final int[] groupCalls = {0};
+        when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq("bot_1"), eq("r_grp")))
+                .thenAnswer(inv -> {
+                    int call = ++groupCalls[0];
+                    var rs = mockAccessResultSet("GROUP", "BOT", false, null, null, call == 1 ? 1L : 2L, 0L, 10L, false);
+                    return List.of(inv.<RowMapper<?>>getArgument(1).mapRow(rs, 0));
+                });
+
+        var attBody = json.valueToTree(fields(
+                "text", "report",
+                "attachments", List.of(fields("attachmentId", "att_epoch"))));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> controller.sendMessage("bot_1", "r_grp", attBody, request));
+
+        var epochOrder = inOrder(storage, txManager);
+        epochOrder.verify(storage).statObject(STAGING, "att_epoch");
+        epochOrder.verify(storage).copyObject(STAGING, "att_epoch", ATTACHMENTS, "att_epoch");
+        epochOrder.verify(txManager).getTransaction(any());
+        epochOrder.verify(txManager).rollback(any(TransactionStatus.class));
+        verify(txManager, never()).commit(any(TransactionStatus.class));
+        verify(db, never()).update(contains("SET state='BOUND'"), any(Object[].class));
+        verifyNoInteractions(window);
+
+        // 2. Group turned all_muted=true during out-of-tx staging -> rejected inside short tx with 403 ROOM_MUTED.
+        clearInvocations(storage, txManager, db, window);
+        groupCalls[0] = 0;
+        when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq("bot_1"), eq("r_grp")))
+                .thenAnswer(inv -> {
+                    int call = ++groupCalls[0];
+                    var rs = mockAccessResultSet("GROUP", "BOT", call > 1, null, null, 1L, 0L, 10L, false);
+                    return List.of(inv.<RowMapper<?>>getArgument(1).mapRow(rs, 0));
+                });
+
+        assertProblem(403, "ROOM_MUTED", () -> controller.sendMessage("bot_1", "r_grp", attBody, request));
+
+        var muteOrder = inOrder(storage, txManager);
+        muteOrder.verify(storage).copyObject(STAGING, "att_epoch", ATTACHMENTS, "att_epoch");
+        muteOrder.verify(txManager).getTransaction(any());
+        muteOrder.verify(txManager).rollback(any(TransactionStatus.class));
+        verify(txManager, never()).commit(any(TransactionStatus.class));
+        verify(db, never()).update(contains("SET state='BOUND'"), any(Object[].class));
+        verifyNoInteractions(window);
+
+        // 3. Direct room sharePolicy switched to PRIVATE during out-of-tx staging -> rejected inside short tx with 403 BOT_PRIVATE.
+        clearInvocations(storage, txManager, db, window);
+        Map<String, Object> publicBot = activeBotRow("bot_1", "u_owner", "PUBLIC");
+        Map<String, Object> privateBot = activeBotRow("bot_1", "u_owner", "PRIVATE");
+        when(db.queryForList(contains("FROM bot b JOIN account a"), eq("bot_1"), eq("h_1")))
+                .thenReturn(List.of(publicBot), List.of(privateBot));
+        stubFriendship("bot_1", "u_2", true);
+        stubActivePeer("u_2", true);
+        stubAccess("bot_1", "r_dir_recheck", "DIRECT", "BOT", false, null, "u_2", 0L, 10L, false);
+        var dirAttRow = pendingAttachmentRow("att_dir", "r_dir_recheck", "bot_1", BigInteger.ONE, "doc.txt", "text/plain", 32L);
+        when(db.queryForList("SELECT * FROM attachment WHERE id=?", "att_dir")).thenReturn(List.of(dirAttRow));
+        when(storage.statObject(STAGING, "att_dir")).thenReturn(new ObjectStoragePort.ObjectStat(32L, "text/plain"));
+
+        var dirBody = json.valueToTree(fields(
+                "text", "hi",
+                "attachments", List.of(fields("attachmentId", "att_dir"))));
+        assertProblem(403, "BOT_PRIVATE", () -> controller.sendMessage("bot_1", "r_dir_recheck", dirBody, request));
+
+        var policyOrder = inOrder(storage, txManager);
+        policyOrder.verify(storage).copyObject(STAGING, "att_dir", ATTACHMENTS, "att_dir");
+        policyOrder.verify(txManager).getTransaction(any());
+        policyOrder.verify(txManager).rollback(any(TransactionStatus.class));
+        verify(txManager, never()).commit(any(TransactionStatus.class));
+        verify(db, never()).update(contains("SET state='BOUND'"), any(Object[].class));
+        verifyNoInteractions(window);
+
+        // 4. Pure-text fast path keeps zero transaction and single requireActiveBot/access check (no duplicate queries).
+        clearInvocations(storage, txManager, db, window);
+        stubActiveBot("h_1", "bot_1", "u_owner", "PUBLIC");
+        stubAccess("bot_1", "r_text_fast", "GROUP", "BOT", false, null, null, 0L, 10L, false);
+        var textResp = controller.sendMessage("bot_1", "r_text_fast",
+                json.valueToTree(fields("text", "fast plain text")), request);
+        assertThat(textResp.getStatusCode().value()).isEqualTo(201);
+        assertThat(textResp.getBody()).containsOnlyKeys("roomId", "messageId", "seq");
+        verifyNoInteractions(txManager);
+        verify(db, times(1)).queryForList(contains("FROM bot b JOIN account a"), eq("bot_1"), eq("h_1"));
+        verify(db, times(1)).query(contains("JOIN room_member m"), any(RowMapper.class), eq("bot_1"), eq("r_text_fast"));
+        verify(window, times(1)).stage(eq("r_text_fast"), eq(BigInteger.valueOf(42)), anyMap(), isNull(), eq(false));
+    }
+
+    @Test
     void parseBotContentEnforcesByteCapNonEmptyAttachmentLimitsDedupAndSingleFullText() {
         String exact262144 = "中".repeat(87_381) + "a";
         assertThat(exact262144.getBytes(StandardCharsets.UTF_8).length).isEqualTo(262_144);
@@ -517,7 +607,7 @@ class HostBotProactiveSendTest {
                 fields("attachmentId", "att_1", "extra", "nope")))));
     }
 
-    private void stubActiveBot(String hostId, String botId, String ownerId, String sharePolicy) {
+    private Map<String, Object> activeBotRow(String botId, String ownerId, String sharePolicy) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", botId);
         row.put("username", botId);
@@ -528,8 +618,12 @@ class HostBotProactiveSendTest {
         row.put("owner_id", ownerId);
         row.put("share_policy", sharePolicy);
         row.put("enabled", 1);
+        return row;
+    }
+
+    private void stubActiveBot(String hostId, String botId, String ownerId, String sharePolicy) {
         when(db.queryForList(contains("FROM bot b JOIN account a"), eq(botId), eq(hostId)))
-                .thenReturn(List.of(row));
+                .thenReturn(List.of(activeBotRow(botId, ownerId, sharePolicy)));
     }
 
     private void stubFriendship(String a, String b, boolean isFriend) {
@@ -550,6 +644,28 @@ class HostBotProactiveSendTest {
                 .thenReturn(active ? List.of(Map.of("id", peerId)) : List.of());
     }
 
+    private java.sql.ResultSet mockAccessResultSet(String roomType, String role, boolean allMuted,
+                                                   Instant speakMutedUntil, String directPeer, long memberEpoch,
+                                                   long joinAfter, long lastSeq, boolean blocked) throws java.sql.SQLException {
+        var rs = mock(java.sql.ResultSet.class);
+        when(rs.getBoolean("blocked")).thenReturn(blocked);
+        when(rs.getString("room_type")).thenReturn(roomType);
+        when(rs.getString("role")).thenReturn(role);
+        when(rs.getBoolean("all_muted")).thenReturn(allMuted);
+        when(rs.getObject("speak_muted_until"))
+                .thenReturn(speakMutedUntil == null ? null : Timestamp.from(speakMutedUntil));
+        when(rs.getObject("db_now")).thenReturn(Timestamp.from(now));
+        when(rs.getString("member_epoch")).thenReturn(Long.toString(memberEpoch));
+        when(rs.getString("join_after_seq")).thenReturn(Long.toString(joinAfter));
+        when(rs.getString("read_seq")).thenReturn("0");
+        when(rs.getString("last_seq")).thenReturn(Long.toString(lastSeq));
+        when(rs.getString("membership_version")).thenReturn("2");
+        when(rs.getString("direct_peer")).thenReturn(directPeer);
+        when(rs.getBoolean("bot_peer")).thenReturn(directPeer != null && directPeer.startsWith("bot_"));
+        when(rs.getBoolean("bot_available")).thenReturn(true);
+        return rs;
+    }
+
     @SuppressWarnings("unchecked")
     private void stubAccess(String actor, String room, String roomType, String role, boolean allMuted,
                             Instant speakMutedUntil, String directPeer, long joinAfter, long lastSeq, boolean blocked) {
@@ -561,22 +677,8 @@ class HostBotProactiveSendTest {
         when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq(actor),
                 room != null ? eq(room) : anyString()))
                 .thenAnswer(inv -> {
-                    var rs = mock(java.sql.ResultSet.class);
-                    when(rs.getBoolean("blocked")).thenReturn(blocked);
-                    when(rs.getString("room_type")).thenReturn(roomType);
-                    when(rs.getString("role")).thenReturn(role);
-                    when(rs.getBoolean("all_muted")).thenReturn(allMuted);
-                    when(rs.getObject("speak_muted_until"))
-                            .thenReturn(speakMutedUntil == null ? null : Timestamp.from(speakMutedUntil));
-                    when(rs.getObject("db_now")).thenReturn(Timestamp.from(now));
-                    when(rs.getString("member_epoch")).thenReturn("1");
-                    when(rs.getString("join_after_seq")).thenReturn(Long.toString(joinAfter));
-                    when(rs.getString("read_seq")).thenReturn("0");
-                    when(rs.getString("last_seq")).thenReturn(Long.toString(lastSeq));
-                    when(rs.getString("membership_version")).thenReturn("2");
-                    when(rs.getString("direct_peer")).thenReturn(directPeer);
-                    when(rs.getBoolean("bot_peer")).thenReturn(directPeer != null && directPeer.startsWith("bot_"));
-                    when(rs.getBoolean("bot_available")).thenReturn(true);
+                    var rs = mockAccessResultSet(roomType, role, allMuted, speakMutedUntil, directPeer,
+                            1L, joinAfter, lastSeq, blocked);
                     return List.of(inv.<RowMapper<?>>getArgument(1).mapRow(rs, 0));
                 });
     }
