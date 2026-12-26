@@ -56,16 +56,41 @@ class ContactsController {
     Map<String, Object> contacts(@RequestParam(defaultValue = "") String cursor,
                                  @RequestParam(defaultValue = "50") int limit, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
+        return listContacts(actor, cursor, limit, false);
+    }
+
+    Map<String, Object> listContacts(String actor, String cursor, int limit) {
+        return listContacts(actor, cursor, limit, false);
+    }
+
+    Map<String, Object> listContacts(String actor, String cursor, int limit, boolean includeBotEnabled) {
         limit(limit, 100);
-        var rows = db.queryForList("SELECT " + AccountController.publicColumns("a") + """
-                , IF(f.pair_low_id=?,f.low_remark,f.high_remark) remark
-                FROM friendship f JOIN account a ON a.id=IF(f.pair_low_id=?,f.pair_high_id,f.pair_low_id)
-                WHERE (f.pair_low_id=? OR f.pair_high_id=?) AND a.id>? AND a.status='ACTIVE'
-                ORDER BY a.id LIMIT ?
-                """, actor, actor, actor, actor, cursor.isEmpty() ? "" : identifier(cursor), limit + 1);
+        String safeCursor = cursor == null || cursor.isEmpty() ? "" : identifier(cursor);
+        String sql = includeBotEnabled
+                ? "SELECT " + AccountController.publicColumns("a") + """
+                  , IF(f.pair_low_id=?,f.low_remark,f.high_remark) remark
+                  FROM friendship f
+                  JOIN account a ON a.id=IF(f.pair_low_id=?,f.pair_high_id,f.pair_low_id)
+                  LEFT JOIN bot b ON b.bot_id=a.id
+                  WHERE (f.pair_low_id=? OR f.pair_high_id=?) AND a.id>? AND a.status='ACTIVE'
+                    AND (a.account_type='HUMAN' OR (b.bot_id IS NOT NULL AND b.enabled=1 AND b.deleted_at IS NULL))
+                  ORDER BY a.id LIMIT ?
+                  """
+                : "SELECT " + AccountController.publicColumns("a") + """
+                  , IF(f.pair_low_id=?,f.low_remark,f.high_remark) remark
+                  FROM friendship f JOIN account a ON a.id=IF(f.pair_low_id=?,f.pair_high_id,f.pair_low_id)
+                  WHERE (f.pair_low_id=? OR f.pair_high_id=?) AND a.id>? AND a.status='ACTIVE'
+                  ORDER BY a.id LIMIT ?
+                  """;
+        var rows = db.queryForList(sql, actor, actor, actor, actor, safeCursor, limit + 1);
         var page = rows.subList(0, Math.min(limit, rows.size()));
-        return fields("items", page.stream().map(row -> fields("user", AccountController.publicUser(row),
-                "remark", row.get("remark"))).toList(), "nextCursor", rows.size() > limit ? page.getLast().get("id") : null);
+        return fields("items", page.stream().map(row -> {
+            var item = fields("user", AccountController.publicUser(row), "remark", row.get("remark"));
+            if (includeBotEnabled && "BOT".equals(row.get("account_type"))) {
+                item.put("enabled", true);
+            }
+            return item;
+        }).toList(), "nextCursor", rows.size() > limit ? page.getLast().get("id") : null);
     }
 
     @PostMapping("/contact-requests")

@@ -99,20 +99,63 @@ class GroupRoomsController {
     Map<String, Object> members(@PathVariable String room, @RequestParam(defaultValue = "") String cursor,
                                 @RequestParam(defaultValue = "100") int limit, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
+        return listRoomMembers(actor, room, cursor, limit, false);
+    }
+
+    Map<String, Object> listRoomMembers(String actor, String room, String cursor, int limit) {
+        return listRoomMembers(actor, room, cursor, limit, false);
+    }
+
+    Map<String, Object> listRoomMembers(String actor, String room, String cursor, int limit,
+                                        boolean includeRoomMetaAndBotEnabled) {
         limit(limit, 100);
-        var access = DirectRoomsController.access(db, identifier(room), actor, false, false);
-        var rows = db.queryForList("SELECT " + AccountController.publicColumns("a") + """
-                ,m.role,m.member_epoch,m.nickname_in_room,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now
-                FROM room_member m JOIN account a ON a.id=m.user_id
-                WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
-                """, room, cursor.isEmpty() ? cursor : identifier(cursor), limit + 1);
+        String roomId = identifier(room);
+        String safeCursor = cursor == null || cursor.isEmpty() ? "" : identifier(cursor);
+        var access = DirectRoomsController.access(db, roomId, actor, false, false);
+        Map<String, Object> meta = includeRoomMetaAndBotEnabled
+                ? db.queryForMap("SELECT room_type,name,avatar_url,owner_id,all_muted FROM room WHERE id=?", roomId)
+                : Map.of();
+        String sql = includeRoomMetaAndBotEnabled
+                ? "SELECT " + AccountController.publicColumns("a") + """
+                  ,m.role,m.member_epoch,m.nickname_in_room,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now,
+                  b.enabled AS bot_enabled,b.deleted_at AS bot_deleted_at
+                  FROM room_member m JOIN account a ON a.id=m.user_id
+                  LEFT JOIN bot b ON b.bot_id=m.user_id
+                  WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
+                  """
+                : "SELECT " + AccountController.publicColumns("a") + """
+                  ,m.role,m.member_epoch,m.nickname_in_room,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now
+                  FROM room_member m JOIN account a ON a.id=m.user_id
+                  WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
+                  """;
+        var rows = db.queryForList(sql, roomId, safeCursor, limit + 1);
         var page = rows.subList(0, Math.min(limit, rows.size()));
-        return fields("roomId", room, "membershipVersion", access.version(),
-                "items", page.stream().map(row -> fields("userId", row.get("id"), "role", row.get("role"),
-                        "memberEpoch", row.get("member_epoch").toString(), "nicknameInRoom", row.get("nickname_in_room"),
-                        "speakMutedUntil", DirectRoomsController.activeMuteUntil(row.get("speak_muted_until"), row.get("db_now")),
-                        "user", AccountController.publicUser(row))).toList(),
-                "nextCursor", rows.size() > limit ? page.getLast().get("id") : null);
+        var items = page.stream().map(row -> {
+            var item = fields("userId", row.get("id"), "role", row.get("role"),
+                    "memberEpoch", row.get("member_epoch").toString(),
+                    "nicknameInRoom", row.get("nickname_in_room"),
+                    "speakMutedUntil", DirectRoomsController.activeMuteUntil(row.get("speak_muted_until"), row.get("db_now")),
+                    "user", AccountController.publicUser(row));
+            if (includeRoomMetaAndBotEnabled && "BOT".equals(row.get("account_type"))) {
+                boolean botEnabled = row.get("bot_deleted_at") == null && bool(row.get("bot_enabled"));
+                item.put("enabled", botEnabled);
+            }
+            return item;
+        }).toList();
+        Object nextCursor = rows.size() > limit ? page.getLast().get("id") : null;
+        if (includeRoomMetaAndBotEnabled) {
+            return fields("roomId", roomId,
+                    "roomType", meta.get("room_type"),
+                    "name", meta.get("name"),
+                    "avatarUrl", meta.get("avatar_url"),
+                    "ownerId", meta.get("owner_id"),
+                    "allMuted", bool(meta.get("all_muted")),
+                    "membershipVersion", access.version(),
+                    "items", items,
+                    "nextCursor", nextCursor);
+        }
+        return fields("roomId", roomId, "membershipVersion", access.version(),
+                "items", items, "nextCursor", nextCursor);
     }
 
     @PatchMapping("/rooms/{room}/members/me")
