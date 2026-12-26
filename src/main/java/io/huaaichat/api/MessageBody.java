@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -94,6 +95,91 @@ final class MessageBody {
     }
 
     record Built(String kind, Map<String, Object> body) {}
+
+    record ParsedBotContent(String text, List<String> attachmentIds, Map<String, String> rolesById,
+                            List<Map<String, Object>> canonicalAttachments) {
+        boolean hasAttachments() {
+            return !attachmentIds.isEmpty();
+        }
+    }
+
+    static ParsedBotContent parseBotContent(JsonNode textNode, JsonNode attachmentsNode) {
+        String effectiveText = null;
+        if (textNode != null && !textNode.isMissingNode()) {
+            if (!textNode.isTextual()) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            String normalized = normalizeBotText(textNode.textValue());
+            effectiveText = normalized.isBlank() ? null : normalized;
+        }
+
+        List<String> attachmentIds = List.of();
+        Map<String, String> rolesById = Map.of();
+        List<Map<String, Object>> canonicalAttachments = List.of();
+        if (attachmentsNode != null && !attachmentsNode.isMissingNode()) {
+            if (!attachmentsNode.isArray() || attachmentsNode.size() > MAX_ATTACHMENTS) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            if (!attachmentsNode.isEmpty()) {
+                var uniqueIds = new LinkedHashSet<String>(attachmentsNode.size());
+                var roles = new LinkedHashMap<String, String>();
+                var canonical = new ArrayList<Map<String, Object>>(attachmentsNode.size());
+                int fullTextCount = 0;
+                for (JsonNode item : attachmentsNode) {
+                    if (!item.isObject()) {
+                        throw problem(400, "INVALID_ARGUMENT");
+                    }
+                    var itemFields = item.fieldNames();
+                    while (itemFields.hasNext()) {
+                        String field = itemFields.next();
+                        if (!"attachmentId".equals(field) && !"role".equals(field)) {
+                            throw problem(400, "INVALID_ARGUMENT");
+                        }
+                    }
+                    String attachmentId = identifier(item, "attachmentId");
+                    if (!uniqueIds.add(attachmentId)) {
+                        throw problem(400, "INVALID_ARGUMENT");
+                    }
+                    String role = null;
+                    if (item.hasNonNull("role")) {
+                        JsonNode roleNode = item.get("role");
+                        if (!roleNode.isTextual() || !ROLE_FULL_TEXT.equals(roleNode.textValue())) {
+                            throw problem(400, "INVALID_ARGUMENT");
+                        }
+                        role = ROLE_FULL_TEXT;
+                        fullTextCount++;
+                        if (fullTextCount > 1) {
+                            throw problem(400, "INVALID_ARGUMENT");
+                        }
+                        roles.put(attachmentId, role);
+                    }
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("attachmentId", attachmentId);
+                    if (role != null) {
+                        entry.put("role", role);
+                    }
+                    canonical.add(entry);
+                }
+                attachmentIds = List.copyOf(uniqueIds);
+                rolesById = Collections.unmodifiableMap(roles);
+                canonicalAttachments = List.copyOf(canonical);
+            }
+        }
+
+        if (effectiveText == null && attachmentIds.isEmpty()) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        return new ParsedBotContent(effectiveText, attachmentIds, rolesById, canonicalAttachments);
+    }
+
+    static String normalizeBotText(String raw) {
+        String normalized = raw.replace("\r\n", "\n");
+        if (normalized.getBytes(StandardCharsets.UTF_8).length > BOT_MAX_TEXT_UTF8_BYTES
+                || !StandardCharsets.UTF_8.newEncoder().canEncode(normalized)) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        return normalized;
+    }
 
     static ParsedInput parseHumanSend(JsonNode input) {
         if (input == null || !input.isObject()) {

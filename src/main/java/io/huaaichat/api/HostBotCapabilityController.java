@@ -7,8 +7,10 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.ArrayList;
@@ -20,7 +22,7 @@ import java.util.Map;
 import static io.huaaichat.api.ChatApi.*;
 
 /**
- * Unified Host Bot capability REST endpoints under /api/v2/host/bots/{botId}/... (#627).
+ * Unified Host Bot capability REST endpoints under /api/v2/host/bots/{botId}/... (#627, #628).
  * Reuses Hosts.require(request) + single requireActiveBot(hostId, botId) auth check.
  */
 @RestController
@@ -35,12 +37,26 @@ class HostBotCapabilityController {
     private final GroupRoomsController groupRooms;
     private final RoomHistoryReader historyReader;
     private final AttachmentsController attachments;
+    private final BotPolicy policy;
+    private final RoomSequence roomSequence;
+    private final MessageSender messageSender;
+    private final PlatformTransactionManager transactions;
+
+    HostBotCapabilityController(JdbcTemplate db, Hosts hosts, AccountController accounts,
+                                ContactsController contacts, DirectRoomsController directRooms,
+                                GroupRoomsController groupRooms, RoomHistoryReader historyReader,
+                                AttachmentsController attachments) {
+        this(db, hosts, accounts, contacts, directRooms, groupRooms, historyReader, attachments,
+                new BotPolicy("ALL"), null, null, null);
+    }
 
     @Autowired
     HostBotCapabilityController(JdbcTemplate db, Hosts hosts, AccountController accounts,
                                 ContactsController contacts, DirectRoomsController directRooms,
                                 GroupRoomsController groupRooms, RoomHistoryReader historyReader,
-                                AttachmentsController attachments) {
+                                AttachmentsController attachments, BotPolicy policy,
+                                RoomSequence roomSequence, MessageSender messageSender,
+                                PlatformTransactionManager transactions) {
         this.db = db;
         this.hosts = hosts;
         this.accounts = accounts;
@@ -49,6 +65,10 @@ class HostBotCapabilityController {
         this.groupRooms = groupRooms;
         this.historyReader = historyReader;
         this.attachments = attachments;
+        this.policy = policy;
+        this.roomSequence = roomSequence;
+        this.messageSender = messageSender;
+        this.transactions = transactions;
     }
 
     @GetMapping("/profile")
@@ -229,6 +249,143 @@ class HostBotCapabilityController {
         String bot = requireActiveBotId(hostId, botId);
         String room = identifier(roomId);
         return attachments.contentForActor(bot, room, attachmentId, disposition, request);
+    }
+
+    @PostMapping("/rooms/direct")
+    ResponseEntity<Map<String, Object>> openDirectRoom(@PathVariable String botId,
+                                                       @RequestBody JsonNode body,
+                                                       HttpServletRequest request) {
+        String hostId = hosts.require(request).actor();
+        String bot = identifier(botId);
+        var botRow = requireActiveBot(hostId, bot);
+        if (body == null || !body.isObject()) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        String peerId = identifier(body, "peerUserId");
+        requireBotDirectPolicy(selfBotInfo(bot, botRow), peerId);
+        return directRooms.openDirectRoom(bot, peerId);
+    }
+
+    @PostMapping("/rooms/{roomId}/messages")
+    ResponseEntity<Map<String, Object>> sendMessage(@PathVariable String botId,
+                                                    @PathVariable String roomId,
+                                                    @RequestBody JsonNode body,
+                                                    HttpServletRequest request) {
+        String hostId = hosts.require(request).actor();
+        String bot = identifier(botId);
+        String room = identifier(roomId);
+        var access = requireSendAccess(hostId, bot, room);
+        if (body == null || !body.isObject()) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        List<String> mentions = parseMentions(body);
+        if (access.peer() != null && !mentions.isEmpty()) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        String inReplyTo = text(body, "inReplyTo", 64, false);
+        if (inReplyTo != null) {
+            identifier(inReplyTo);
+        }
+        directRooms.validateReplyTarget(room, access, inReplyTo);
+        directRooms.validateMentions(room, mentions, false);
+        MessageBody.ParsedBotContent content = MessageBody.parseBotContent(
+                body.path("text"), body.path("attachments"));
+
+        List<AttachmentService.StagedAttachment> staged = content.hasAttachments()
+                ? messageSender.stageAttachments(content.attachmentIds(), content.rolesById(),
+                        room, bot, access.epoch())
+                : List.of();
+        MessageSender.SentMessage sent = commitProactiveBotMessage(
+                hostId, room, bot, access, content.text(), staged, mentions, inReplyTo);
+        return ResponseEntity.status(201).body(fields(
+                "roomId", room,
+                "messageId", sent.messageId(),
+                "seq", sent.seq().toString()));
+    }
+
+    private DirectRoomsController.Access requireSendAccess(String hostId, String botId, String room) {
+        var botRow = requireActiveBot(hostId, botId);
+        var access = DirectRoomsController.access(db, roomSequence, room, botId, false, true);
+        if (access.peer() == null) {
+            if (!policy.allowsGroup()) {
+                throw BotPolicy.denied();
+            }
+        } else {
+            requireBotDirectPolicy(selfBotInfo(botId, botRow), access.peer());
+        }
+        return access;
+    }
+
+    private DirectRoomsController.Access revalidateStagedSendAccess(String hostId, String botId, String room,
+                                                                    DirectRoomsController.Access stagedAccess) {
+        var latest = requireSendAccess(hostId, botId, room);
+        if (!stagedAccess.epoch().equals(latest.epoch())) {
+            throw problem(404, "ROOM_FORBIDDEN");
+        }
+        return latest;
+    }
+
+    private MessageSender.SentMessage commitProactiveBotMessage(String hostId, String room, String botId,
+                                                                DirectRoomsController.Access stagedAccess,
+                                                                String text,
+                                                                List<AttachmentService.StagedAttachment> staged,
+                                                                List<String> mentions, String inReplyTo) {
+        if (staged.isEmpty()) {
+            return messageSender.commitMessage(room, botId, "BOT", stagedAccess.epoch(),
+                    text, staged, mentions, inReplyTo, null, null, false, stagedAccess.last(), true, null);
+        }
+        if (transactions == null) {
+            var latest = revalidateStagedSendAccess(hostId, botId, room, stagedAccess);
+            return messageSender.commitMessage(room, botId, "BOT", latest.epoch(),
+                    text, staged, mentions, inReplyTo, null, null, false, latest.last(), true, null);
+        }
+        var tx = new TransactionTemplate(transactions);
+        tx.setIsolationLevel(Isolation.READ_COMMITTED.value());
+        return tx.execute(status -> {
+            var latest = revalidateStagedSendAccess(hostId, botId, room, stagedAccess);
+            return messageSender.commitMessage(room, botId, "BOT", latest.epoch(),
+                    text, staged, mentions, inReplyTo, null, null, false, latest.last(), true, null);
+        });
+    }
+
+    private static BotPolicy.BotInfo selfBotInfo(String botId, Map<String, Object> botRow) {
+        return new BotPolicy.BotInfo(
+                botId,
+                (String) botRow.get("owner_id"),
+                true,
+                BotPolicy.SharePolicy.fromDb(botRow.get("share_policy")));
+    }
+
+    private void requireBotDirectPolicy(BotPolicy.BotInfo selfBot, String peerId) {
+        var pair = ContactsController.Pair.of(selfBot.botId(), peerId);
+        boolean hasFriendship = selfBot.isOwner(peerId)
+                || ContactsController.isFriend(db, pair);
+        policy.requireDirectTrigger(peerId, selfBot, hasFriendship, true);
+        var activePeer = db.queryForList("""
+                SELECT a.id
+                FROM account a
+                LEFT JOIN bot b ON b.bot_id=a.id
+                WHERE a.id=? AND a.status='ACTIVE'
+                  AND (a.account_type='HUMAN' OR (b.bot_id IS NOT NULL AND b.enabled=1 AND b.deleted_at IS NULL))
+                """, peerId);
+        if (activePeer.isEmpty()) {
+            throw problem(404, "ROOM_FORBIDDEN");
+        }
+    }
+
+    private static List<String> parseMentions(JsonNode body) {
+        JsonNode mentions = body.path("mentions");
+        if (mentions.isMissingNode()) {
+            return List.of();
+        }
+        if (!mentions.isArray()) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        var unique = new LinkedHashSet<String>();
+        for (JsonNode target : mentions) {
+            unique.add(identifier(target.textValue()));
+        }
+        return List.copyOf(unique);
     }
 
     Map<String, Object> requireActiveBot(String hostId, String rawBotId) {
