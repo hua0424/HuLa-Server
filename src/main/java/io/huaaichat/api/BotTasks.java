@@ -16,6 +16,7 @@ import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import java.math.BigInteger;
@@ -23,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.*;
+import java.util.function.Supplier;
 
 import static io.huaaichat.api.ChatApi.*;
 
@@ -50,30 +52,37 @@ class BotTasks {
     private final MessageWindow window;
     private final RoomMembersCache roomMembers;
     private final RoomSequence roomSequence;
+    private final MessageSender sender;
     private final boolean progressEnabled;
 
     BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy) {
         this(db, routes, humans, hosts, outbox, redis, window, policy,
-                new RoomMembersCache(db, redis, new ObjectMapper()), null, true);
+                new RoomMembersCache(db, redis, new ObjectMapper()), null, null, true);
     }
 
     BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
                 RoomMembersCache roomMembers) {
-        this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, null, true);
+        this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, null, null, true);
     }
 
     BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
                 RoomMembersCache roomMembers, RoomSequence roomSequence) {
-        this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, roomSequence, true);
+        this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, roomSequence, null, true);
+    }
+
+    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+                Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
+                RoomMembersCache roomMembers, RoomSequence roomSequence, boolean progressEnabled) {
+        this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, roomSequence, null, progressEnabled);
     }
 
     @Autowired
     BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
-                RoomMembersCache roomMembers, RoomSequence roomSequence,
+                RoomMembersCache roomMembers, RoomSequence roomSequence, MessageSender sender,
                 @Value("${aichat.bot.progress.enabled:true}") boolean progressEnabled) {
         this.policy = policy;
         this.window = window;
@@ -85,6 +94,7 @@ class BotTasks {
         this.redis = redis;
         this.roomMembers = roomMembers;
         this.roomSequence = roomSequence;
+        this.sender = sender != null ? sender : new MessageSender(db, null, window, roomSequence);
         this.progressEnabled = progressEnabled;
     }
 
@@ -387,12 +397,7 @@ class BotTasks {
         return PROGRESS_ELLIPSIS + new String(bytes, start, bytes.length - start, StandardCharsets.UTF_8);
     }
 
-    private static final class RejectedPermission extends ChatApi.Problem {
-        RejectedPermission() { super(404, "RUN_NOT_FOUND"); }
-    }
-
     @PostMapping("/api/v2/host/runs/{runId}/result")
-    @Transactional(isolation = Isolation.READ_COMMITTED, noRollbackFor = RejectedPermission.class)
     Map<String, Object> result(@PathVariable String runId, @RequestBody JsonNode input, HttpServletRequest request) {
         var session = hosts.require(request);
         return finish(identifier(runId), session, input);
@@ -526,24 +531,151 @@ class BotTasks {
         return result;
     }
 
-    private Map<String, Object> finish(String run, Hosts.Session session, JsonNode input) {
-        var base = find("run_id", run, false);
-        if (!lockTarget(base, session.actor(), str(base, "target_bot_id")) || hosts.byId(session.id()) == null
-                || input.has("botId") && !str(base, "target_bot_id").equals(input.path("botId").textValue())) {
-            throw problem(404, "RUN_NOT_FOUND");
+    private record ParsedReply(String text, List<String> attachmentIds, Map<String, String> rolesById, String digestBody) {
+        boolean hasAttachments() {
+            return !attachmentIds.isEmpty();
         }
-        String room = str(base, "room_id");
-        var task = find("run_id", run, true);
-        if (!canExecute(task)) {
-            reject(task);
-            throw new RejectedPermission();
+    }
+
+    private record FinishTxOutcome(boolean rejected, Map<String, Object> body) {
+        static FinishTxOutcome rejectedOutcome() {
+            return new FinishTxOutcome(true, null);
+        }
+
+        static FinishTxOutcome ok(Map<String, Object> body) {
+            return new FinishTxOutcome(false, body);
+        }
+    }
+
+    private Map<String, Object> finish(String run, Hosts.Session session, JsonNode input) {
+        if (input == null || !input.isObject()) {
+            throw problem(400, "INVALID_ARGUMENT");
         }
         String state = text(input, "state", 32, true);
-        String previous = str(task, "state");
         if (!RESULTS.contains(state)) {
             if (!"UNKNOWN_AFTER_RESTART".equals(state)) {
                 throw problem(400, "INVALID_ARGUMENT");
             }
+            return finishNonTerminal(run, session, input, state);
+        }
+
+        String failure = "FAILED".equals(state) ? text(input, "failureCode", 64, true) : null;
+        String summary = "FAILED".equals(state) && input.hasNonNull("failureSummary")
+                ? text(input, "failureSummary", 256, true) : null;
+        ParsedReply parsedReply = "COMPLETED".equals(state)
+                ? parseCompletedReply(input.path("result"))
+                : new ParsedReply(null, List.of(), Map.of(), "");
+        String body = parsedReply.digestBody();
+        String digest = hash(state + "\n" + (failure == null ? body : failure));
+
+        // Step 1 (outside any DB transaction): lightweight read + idempotent terminal replay before verifyAndStage.
+        var base = find("run_id", run, false);
+        if (base.isEmpty() || !session.actor().equals(base.get("host_id")) || hosts.byId(session.id()) == null
+                || (input.has("botId") && !str(base, "target_bot_id").equals(input.path("botId").textValue()))) {
+            throw problem(404, "RUN_NOT_FOUND");
+        }
+        String baseState = str(base, "state");
+        if (!RUNNING.contains(baseState)) {
+            if (!canExecute(base)) {
+                throw problem(404, "RUN_NOT_FOUND");
+            }
+            if (!digest.equals(base.get("result_digest"))) {
+                throw problem(409, "RUN_RESULT_CONFLICT");
+            }
+            return outcome(base);
+        }
+
+        // Step 2 (strictly outside any DB transaction/lock): verify & stage MIXED attachments only for RUNNING tasks.
+        List<AttachmentService.StagedAttachment> staged = List.of();
+        String room = str(base, "room_id");
+        String targetBotId = str(base, "target_bot_id");
+        BigInteger targetMemberEpoch = sequence(base.get("target_member_epoch").toString());
+        if ("COMPLETED".equals(state) && parsedReply.hasAttachments() && canExecute(base)) {
+            try {
+                staged = sender.stageAttachments(parsedReply.attachmentIds(), parsedReply.rolesById(),
+                        room, targetBotId, targetMemberEpoch);
+            } catch (Problem failureProblem) {
+                if (failureProblem.status == 409 && "ATTACHMENT_ALREADY_BOUND".equals(failureProblem.getMessage())) {
+                    var latest = find("run_id", run, false);
+                    if (!latest.isEmpty() && !RUNNING.contains(str(latest, "state"))) {
+                        if (!canExecute(latest)) {
+                            throw problem(404, "RUN_NOT_FOUND");
+                        }
+                        if (!digest.equals(latest.get("result_digest"))) {
+                            throw problem(409, "RUN_RESULT_CONFLICT");
+                        }
+                        return outcome(latest);
+                    }
+                }
+                throw failureProblem;
+            }
+        }
+
+        // Step 3 (short transaction): re-verify locks/permissions/state, atomically bind & publish via MessageSender.
+        List<AttachmentService.StagedAttachment> finalStaged = staged;
+        FinishTxOutcome txOutcome = executeFinishTx(() -> {
+            if (!lockTarget(base, session.actor(), targetBotId) || hosts.byId(session.id()) == null) {
+                throw problem(404, "RUN_NOT_FOUND");
+            }
+            var task = find("run_id", run, true);
+            if (task.isEmpty()) {
+                throw problem(404, "RUN_NOT_FOUND");
+            }
+            if (!canExecute(task)) {
+                reject(task);
+                return FinishTxOutcome.rejectedOutcome();
+            }
+            String previous = str(task, "state");
+            if (!RUNNING.contains(previous)) {
+                if (!digest.equals(task.get("result_digest"))) {
+                    throw problem(409, "RUN_RESULT_CONFLICT");
+                }
+                return FinishTxOutcome.ok(outcome(task));
+            }
+            String reply = null;
+            BigInteger seq = null;
+            if ("COMPLETED".equals(state)) {
+                if (parsedReply.hasAttachments() && finalStaged.isEmpty()) {
+                    throw problem(503, "ATTACHMENT_UNAVAILABLE");
+                }
+                BigInteger fallbackLastSeq = roomSequence == null ? lockRoom(room) : null;
+                var sent = sender.commitMessage(room, targetBotId, "BOT", targetMemberEpoch,
+                        parsedReply.text(), finalStaged, List.of(), str(task, "message_id"),
+                        null, run, false, fallbackLastSeq, true);
+                reply = sent.messageId();
+                seq = sent.seq();
+            }
+            db.update("""
+                    UPDATE bot_task SET state=?,state_version=state_version+1,reply_message_id=?,reply_seq=?,
+                      result_digest=?,failure_code=?,failure_summary=?,finished_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                    WHERE run_id=?
+                    """, state, reply, seq, digest, failure, summary, run);
+            task = find("run_id", run, false);
+            changed(task, "DONE");
+            return FinishTxOutcome.ok(outcome(task));
+        });
+        if (txOutcome.rejected()) {
+            throw problem(404, "RUN_NOT_FOUND");
+        }
+        return txOutcome.body();
+    }
+
+    private Map<String, Object> finishNonTerminal(String run, Hosts.Session session, JsonNode input, String state) {
+        FinishTxOutcome txOutcome = executeFinishTx(() -> {
+            var base = find("run_id", run, false);
+            if (!lockTarget(base, session.actor(), str(base, "target_bot_id")) || hosts.byId(session.id()) == null
+                    || (input.has("botId") && !str(base, "target_bot_id").equals(input.path("botId").textValue()))) {
+                throw problem(404, "RUN_NOT_FOUND");
+            }
+            var task = find("run_id", run, true);
+            if (task.isEmpty()) {
+                throw problem(404, "RUN_NOT_FOUND");
+            }
+            if (!canExecute(task)) {
+                reject(task);
+                return FinishTxOutcome.rejectedOutcome();
+            }
+            String previous = str(task, "state");
             if (RUNNING.contains(previous) && !state.equals(previous)) {
                 db.update("""
                         UPDATE bot_task SET state=?,state_version=state_version+1,updated_at=UTC_TIMESTAMP(3)
@@ -552,52 +684,118 @@ class BotTasks {
                 task = find("run_id", run, false);
                 changed(task, null);
             }
-            return outcome(task);
+            return FinishTxOutcome.ok(outcome(task));
+        });
+        if (txOutcome.rejected()) {
+            throw problem(404, "RUN_NOT_FOUND");
         }
-        String failure = "FAILED".equals(state) ? text(input, "failureCode", 64, true) : null;
-        String summary = "FAILED".equals(state) && input.hasNonNull("failureSummary")
-                ? text(input, "failureSummary", 256, true) : null;
-        String body = "";
-        if ("COMPLETED".equals(state)) {
-            JsonNode result = input.path("result");
-            if (!"TEXT".equals(result.path("kind").textValue())) throw problem(400, "INVALID_ARGUMENT");
-            body = text(result.path("body"), "text", 262144, true).replace("\r\n", "\n");
-            if (body.getBytes(StandardCharsets.UTF_8).length > 262144 || !StandardCharsets.UTF_8.newEncoder().canEncode(body)) {
+        return txOutcome.body();
+    }
+
+    private FinishTxOutcome executeFinishTx(Supplier<FinishTxOutcome> action) {
+        if (transactions == null) {
+            return action.get();
+        }
+        var tx = new TransactionTemplate(transactions);
+        tx.setIsolationLevel(Isolation.READ_COMMITTED.value());
+        return tx.execute(status -> action.get());
+    }
+
+    private ParsedReply parseCompletedReply(JsonNode result) {
+        if (result == null || !result.isObject()) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        String kind = result.path("kind").textValue();
+        JsonNode bodyNode = result.path("body");
+        if (!bodyNode.isObject()) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        if ("TEXT".equals(kind)) {
+            String normalized = normalizeBotText(text(bodyNode, "text", MessageBody.BOT_MAX_TEXT_UTF8_BYTES, true));
+            if (normalized.isBlank()) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            return new ParsedReply(normalized, List.of(), Map.of(), normalized);
+        }
+        if (!"MIXED".equals(kind)) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        var fieldNames = bodyNode.fieldNames();
+        while (fieldNames.hasNext()) {
+            String field = fieldNames.next();
+            if (!"text".equals(field) && !"attachments".equals(field)) {
                 throw problem(400, "INVALID_ARGUMENT");
             }
         }
-        String digest = hash(state + "\n" + (failure == null ? body : failure));
-        if (!RUNNING.contains(previous)) {
-            if (!digest.equals(task.get("result_digest"))) throw problem(409, "RUN_RESULT_CONFLICT");
-            return outcome(task);
+        String effectiveText = null;
+        if (bodyNode.has("text")) {
+            JsonNode textNode = bodyNode.get("text");
+            if (!textNode.isTextual()) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            String normalized = normalizeBotText(textNode.textValue());
+            effectiveText = normalized.isBlank() ? null : normalized;
         }
-        String reply = null;
-        BigInteger seq = null;
-        if ("COMPLETED".equals(state)) {
-            reply = id("m_");
-            seq = roomSequence != null ? roomSequence.nextSeq(room) : lockRoom(room).add(BigInteger.ONE);
-            publishReply(task, reply, seq, run, body);
+        JsonNode attachmentsNode = bodyNode.path("attachments");
+        if (!attachmentsNode.isArray() || attachmentsNode.isEmpty()
+                || attachmentsNode.size() > MessageBody.MAX_ATTACHMENTS) {
+            throw problem(400, "INVALID_ARGUMENT");
         }
-        db.update("""
-                UPDATE bot_task SET state=?,state_version=state_version+1,reply_message_id=?,reply_seq=?,
-                  result_digest=?,failure_code=?,failure_summary=?,finished_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
-                WHERE run_id=?
-                """, state, reply, seq, digest, failure, summary, run);
-        task = find("run_id", run, false);
-        changed(task, "DONE");
-        return outcome(task);
+        var uniqueIds = new LinkedHashSet<String>(attachmentsNode.size());
+        var rolesById = new LinkedHashMap<String, String>();
+        var canonicalAttachments = new ArrayList<Map<String, Object>>(attachmentsNode.size());
+        int fullTextCount = 0;
+        for (JsonNode item : attachmentsNode) {
+            if (!item.isObject()) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            var itemFields = item.fieldNames();
+            while (itemFields.hasNext()) {
+                String f = itemFields.next();
+                if (!"attachmentId".equals(f) && !"role".equals(f)) {
+                    throw problem(400, "INVALID_ARGUMENT");
+                }
+            }
+            String attachmentId = identifier(item, "attachmentId");
+            if (!uniqueIds.add(attachmentId)) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            String role = null;
+            if (item.hasNonNull("role")) {
+                JsonNode roleNode = item.get("role");
+                if (!roleNode.isTextual() || !MessageBody.ROLE_FULL_TEXT.equals(roleNode.textValue())) {
+                    throw problem(400, "INVALID_ARGUMENT");
+                }
+                role = MessageBody.ROLE_FULL_TEXT;
+                fullTextCount++;
+                if (fullTextCount > 1) {
+                    throw problem(400, "INVALID_ARGUMENT");
+                }
+                rolesById.put(attachmentId, role);
+            }
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("attachmentId", attachmentId);
+            if (role != null) {
+                entry.put("role", role);
+            }
+            canonicalAttachments.add(entry);
+        }
+        Map<String, Object> canonicalBody = new LinkedHashMap<>();
+        if (effectiveText != null) {
+            canonicalBody.put("text", effectiveText);
+        }
+        canonicalBody.put("attachments", canonicalAttachments);
+        String digestBody = outbox.encode(fields("kind", "MIXED", "body", canonicalBody));
+        return new ParsedReply(effectiveText, List.copyOf(uniqueIds), rolesById, digestBody);
     }
 
-    private void publishReply(Map<String, Object> task, String reply, BigInteger seq, String run, String text) {
-        Object room = task.get("room_id");
-        Object actor = task.get("target_bot_id");
-        Object trigger = task.get("message_id");
-        Timestamp now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
-        var built = MessageBody.buildText(text);
-        var message = fields("messageId", reply, "seq", seq.toString(), "senderId", actor, "senderType", "BOT",
-                "kind", built.kind(), "body", built.body(), "mentions", List.of(), "inReplyTo", trigger,
-                "committedAt", DirectRoomsController.time(now));
-        window.stage(room.toString(), seq, message, run, false);
+    private static String normalizeBotText(String raw) {
+        String normalized = raw.replace("\r\n", "\n");
+        if (normalized.getBytes(StandardCharsets.UTF_8).length > MessageBody.BOT_MAX_TEXT_UTF8_BYTES
+                || !StandardCharsets.UTF_8.newEncoder().canEncode(normalized)) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        return normalized;
     }
 
     private void reject(Map<String, Object> task) {

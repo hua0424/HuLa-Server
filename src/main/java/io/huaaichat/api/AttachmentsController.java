@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.math.BigInteger;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.Map;
@@ -59,6 +60,37 @@ class AttachmentsController {
         String roomId = identifier(room);
         var access = DirectRoomsController.access(db, roomId, actor, false, true);
         if (access.botPeer()) requireDirectBotUpload(actor, access);
+        return presignForActor(actor, roomId, access.epoch(), input);
+    }
+
+    @PostMapping("/host/bots/{botId}/rooms/{roomId}/attachments/presign")
+    ResponseEntity<?> hostPresign(@PathVariable String botId, @PathVariable String roomId,
+                                  @RequestBody JsonNode input, HttpServletRequest request) {
+        String hostId = hosts.require(request).actor();
+        String bot = identifier(botId);
+        String room = identifier(roomId);
+        // Intentionally checks only host ownership, active/enabled bot, active room membership,
+        // and non-dissolved room; skips group mute and direct user_block (enforced at send/finish).
+        var rows = db.queryForList("""
+                SELECT bm.member_epoch
+                FROM bot b
+                JOIN account a ON a.id = b.bot_id AND a.status = 'ACTIVE'
+                JOIN room r ON r.id = ? AND r.dissolved_at IS NULL
+                JOIN room_member bm ON bm.room_id = r.id AND bm.user_id = b.bot_id AND bm.active = 1
+                WHERE b.bot_id = ?
+                  AND b.host_id = ?
+                  AND b.enabled = 1
+                  AND b.deleted_at IS NULL
+                """, room, bot, hostId);
+        if (rows.isEmpty()) {
+            throw problem(404, "ROOM_FORBIDDEN");
+        }
+        Object rawEpoch = rows.getFirst().get("member_epoch");
+        BigInteger memberEpoch = rawEpoch == null ? BigInteger.ZERO : sequence(rawEpoch.toString());
+        return presignForActor(bot, room, memberEpoch, input);
+    }
+
+    private ResponseEntity<?> presignForActor(String actorId, String roomId, BigInteger memberEpoch, JsonNode input) {
         if (input == null || !input.isObject()) throw problem(400, "INVALID_ARGUMENT");
         String fileName = text(input, "fileName", 255, true);
         String contentType = input.path("contentType").isMissingNode()
@@ -66,7 +98,7 @@ class AttachmentsController {
         JsonNode byteSizeNode = input.path("byteSize");
         if (!byteSizeNode.isIntegralNumber()) throw problem(400, "INVALID_ARGUMENT");
         long byteSize = byteSizeNode.longValue();
-        var result = attachments.presign(actor, roomId, access.epoch(), fileName, contentType, byteSize);
+        var result = attachments.presign(actorId, roomId, memberEpoch, fileName, contentType, byteSize);
         return ResponseEntity.status(201).body(result.toResponse());
     }
 

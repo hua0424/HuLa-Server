@@ -18,7 +18,9 @@ import static io.huaaichat.api.ChatApi.*;
 final class MessageBody {
     static final int HUMAN_MAX_CODE_POINTS = 16_384;
     static final int HUMAN_MAX_UTF8_BYTES = 65_536;
+    static final int BOT_MAX_TEXT_UTF8_BYTES = 262_144;
     static final int MAX_ATTACHMENTS = 5;
+    static final String ROLE_FULL_TEXT = "FULL_TEXT";
     static final Set<String> ALLOWED_KINDS = Set.of("TEXT", "IMAGE", "FILE", "MIXED");
     static final Set<String> SAFE_IMAGE_TYPES = Set.of("image/png", "image/jpeg", "image/gif", "image/webp");
     private static final Set<String> ALLOWED_INPUT_BODY_KEYS = Set.of("text", "attachmentId", "attachmentIds");
@@ -53,7 +55,12 @@ final class MessageBody {
     }
 
     record AttachmentMeta(String kind, String attachmentId, String fileName, String contentType,
-                          long byteSize, String expiresAt) {
+                          long byteSize, String expiresAt, String role) {
+        AttachmentMeta(String kind, String attachmentId, String fileName, String contentType,
+                       long byteSize, String expiresAt) {
+            this(kind, attachmentId, fileName, contentType, byteSize, expiresAt, null);
+        }
+
         Map<String, Object> toSingleBody() {
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("attachmentId", attachmentId);
@@ -62,6 +69,9 @@ final class MessageBody {
             map.put("byteSize", byteSize);
             if (expiresAt != null) {
                 map.put("expiresAt", expiresAt);
+            }
+            if (role != null) {
+                map.put("role", role);
             }
             return map;
         }
@@ -75,6 +85,9 @@ final class MessageBody {
             map.put("byteSize", byteSize);
             if (expiresAt != null) {
                 map.put("expiresAt", expiresAt);
+            }
+            if (role != null) {
+                map.put("role", role);
             }
             return map;
         }

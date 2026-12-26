@@ -39,13 +39,20 @@ class MessageSender {
 
     List<AttachmentService.StagedAttachment> stageAttachments(List<String> attachmentIds, String roomId,
                                                               String actorId, BigInteger uploaderMemberEpoch) {
+        return stageAttachments(attachmentIds, Map.of(), roomId, actorId, uploaderMemberEpoch);
+    }
+
+    List<AttachmentService.StagedAttachment> stageAttachments(List<String> attachmentIds,
+                                                              Map<String, String> rolesByAttachmentId,
+                                                              String roomId, String actorId,
+                                                              BigInteger uploaderMemberEpoch) {
         if (attachmentIds == null || attachmentIds.isEmpty()) {
             return List.of();
         }
         if (attachments == null) {
             throw problem(503, "ATTACHMENT_UNAVAILABLE");
         }
-        return attachments.verifyAndStage(attachmentIds, roomId, actorId, uploaderMemberEpoch);
+        return attachments.verifyAndStage(attachmentIds, rolesByAttachmentId, roomId, actorId, uploaderMemberEpoch);
     }
 
     SentMessage commitMessage(String roomId, String actorId, String senderType, BigInteger uploaderMemberEpoch,
