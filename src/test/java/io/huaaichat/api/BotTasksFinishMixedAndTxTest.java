@@ -327,6 +327,70 @@ class BotTasksFinishMixedAndTxTest {
     }
 
     @Test
+    void permissionRestoredBetweenStep2AndStep3Throws503AttachmentUnavailableWithoutPublishing() {
+        var running = taskRow("RUNNING", 2, null, null, null);
+        when(db.queryForList("SELECT * FROM bot_task WHERE run_id=?", "run_1")).thenReturn(List.of(running));
+        when(db.queryForList("SELECT * FROM bot_task WHERE run_id=? FOR UPDATE", "run_1")).thenReturn(List.of(running));
+        // Step 2 canExecute(base) returns false (skips verifyAndStage), then Step 3 canExecute(task) recovers to true.
+        when(db.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM room_member p"), eq(Boolean.class), any(Object[].class)))
+                .thenReturn(false, true);
+
+        var input = json.valueToTree(fields(
+                "state", "COMPLETED",
+                "result", fields(
+                        "kind", "MIXED",
+                        "body", fields(
+                                "text", "Preview that must not drop attachments",
+                                "attachments", List.of(fields("attachmentId", "att_unstaged", "role", "FULL_TEXT"))))));
+
+        assertThatThrownBy(() -> tasks.result("run_1", input, hostReq))
+                .isInstanceOfSatisfying(ChatApi.Problem.class, ex -> {
+                    assertThat(ex.status).isEqualTo(503);
+                    assertThat(ex.getMessage()).isEqualTo("ATTACHMENT_UNAVAILABLE");
+                });
+
+        verifyNoInteractions(storage);
+        verifyNoInteractions(window);
+        verify(db, never()).update(contains("UPDATE bot_task"), any(Object[].class));
+        verify(txManager).rollback(any(TransactionStatus.class));
+    }
+
+    @Test
+    void mixedAttachmentWithExplicitNullRoleIsAcceptedAndOmitsRoleInProjection() throws Exception {
+        var running = taskRow("RUNNING", 2, null, null, null);
+        var done = taskRow("COMPLETED", 3, "m_null_role", BigInteger.valueOf(11), null);
+        when(db.queryForList("SELECT * FROM bot_task WHERE run_id=?", "run_1"))
+                .thenReturn(List.of(running), List.of(done));
+        when(db.queryForList("SELECT * FROM bot_task WHERE run_id=? FOR UPDATE", "run_1"))
+                .thenReturn(List.of(running));
+
+        var attRow = pendingAttachmentRow("att_null_role", "notes.txt", "text/plain", 42L);
+        when(db.queryForList("SELECT * FROM attachment WHERE id=?", "att_null_role")).thenReturn(List.of(attRow));
+        when(storage.statObject(STAGING, "att_null_role")).thenReturn(new ObjectStoragePort.ObjectStat(42L, "text/plain"));
+        when(db.queryForList(contains("ORDER BY id ASC FOR UPDATE"), eq("att_null_role"))).thenReturn(List.of(attRow));
+        when(db.update(contains("SET state='BOUND'"), any(Object[].class))).thenReturn(1);
+
+        var input = json.valueToTree(fields(
+                "state", "COMPLETED",
+                "result", fields(
+                        "kind", "MIXED",
+                        "body", fields(
+                                "text", "with explicit null role",
+                                "attachments", List.of(fields("attachmentId", "att_null_role", "role", null))))));
+
+        var outcome = tasks.result("run_1", input, hostReq);
+        assertThat(outcome.get("state")).isEqualTo("COMPLETED");
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> msgCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(window).stage(eq("r_1"), eq(BigInteger.valueOf(11)), msgCaptor.capture(), eq("run_1"), eq(false));
+        JsonNode published = json.valueToTree(msgCaptor.getValue());
+        assertThat(published.path("kind").asText()).isEqualTo("MIXED");
+        assertThat(published.at("/body/attachments/0/attachmentId").asText()).isEqualTo("att_null_role");
+        assertThat(published.at("/body/attachments/0").has("role")).isFalse();
+    }
+
+    @Test
     void validatesMixedAttachmentCountRolesFullTextMustBeFileAndAcceptsFiveAttachments() throws Exception {
         var running = taskRow("RUNNING", 2, null, null, null);
         when(db.queryForList("SELECT * FROM bot_task WHERE run_id=?", "run_1")).thenReturn(List.of(running));

@@ -635,6 +635,9 @@ class BotTasks {
             String reply = null;
             BigInteger seq = null;
             if ("COMPLETED".equals(state)) {
+                if (parsedReply.hasAttachments() && finalStaged.isEmpty()) {
+                    throw problem(503, "ATTACHMENT_UNAVAILABLE");
+                }
                 BigInteger fallbackLastSeq = roomSequence == null ? lockRoom(room) : null;
                 var sent = sender.commitMessage(room, targetBotId, "BOT", targetMemberEpoch,
                         parsedReply.text(), finalStaged, List.of(), str(task, "message_id"),
@@ -758,7 +761,7 @@ class BotTasks {
                 throw problem(400, "INVALID_ARGUMENT");
             }
             String role = null;
-            if (item.has("role")) {
+            if (item.hasNonNull("role")) {
                 JsonNode roleNode = item.get("role");
                 if (!roleNode.isTextual() || !MessageBody.ROLE_FULL_TEXT.equals(roleNode.textValue())) {
                     throw problem(400, "INVALID_ARGUMENT");
