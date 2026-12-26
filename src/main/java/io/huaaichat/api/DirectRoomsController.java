@@ -88,7 +88,15 @@ class DirectRoomsController {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     ResponseEntity<?> direct(@RequestBody JsonNode body, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
+        if (body == null || !body.isObject()) throw problem(400, "INVALID_ARGUMENT");
         String peer = identifier(body, "peerUserId");
+        return openDirectRoom(actor, peer);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public ResponseEntity<Map<String, Object>> openDirectRoom(String actorId, String peerId) {
+        String actor = identifier(actorId);
+        String peer = identifier(peerId);
         var pair = ContactsController.Pair.of(actor, peer);
         String created = id("r_");
         db.update("""
@@ -587,7 +595,7 @@ class DirectRoomsController {
         return roomSequence == null ? fallbackLast.add(BigInteger.ONE) : roomSequence.nextSeq(room);
     }
 
-    private void validateReplyTarget(String room, Access access, String reply) {
+    void validateReplyTarget(String room, Access access, String reply) {
         if (reply == null) return;
         boolean inWindow = window.read(new MessageWindow.Range(room, access.joinAfter, access.last, 0)).stream()
                 .anyMatch(m -> reply.equals(m.path("messageId").asText()));
@@ -600,11 +608,11 @@ class DirectRoomsController {
         }
     }
 
-    private void validateMentions(String room, List<String> mentions) {
+    void validateMentions(String room, List<String> mentions) {
         validateMentions(room, mentions, true);
     }
 
-    private void validateMentions(String room, List<String> mentions, boolean checkBotMuted) {
+    void validateMentions(String room, List<String> mentions, boolean checkBotMuted) {
         boolean anyBotMuted = false;
         for (String mentioned : mentions) {
             var rows = db.queryForList("""

@@ -711,11 +711,8 @@ class BotTasks {
             throw problem(400, "INVALID_ARGUMENT");
         }
         if ("TEXT".equals(kind)) {
-            String normalized = normalizeBotText(text(bodyNode, "text", MessageBody.BOT_MAX_TEXT_UTF8_BYTES, true));
-            if (normalized.isBlank()) {
-                throw problem(400, "INVALID_ARGUMENT");
-            }
-            return new ParsedReply(normalized, List.of(), Map.of(), normalized);
+            MessageBody.ParsedBotContent parsed = MessageBody.parseBotContent(bodyNode.path("text"), null);
+            return new ParsedReply(parsed.text(), List.of(), Map.of(), parsed.text());
         }
         if (!"MIXED".equals(kind)) {
             throw problem(400, "INVALID_ARGUMENT");
@@ -727,75 +724,18 @@ class BotTasks {
                 throw problem(400, "INVALID_ARGUMENT");
             }
         }
-        String effectiveText = null;
-        if (bodyNode.has("text")) {
-            JsonNode textNode = bodyNode.get("text");
-            if (!textNode.isTextual()) {
-                throw problem(400, "INVALID_ARGUMENT");
-            }
-            String normalized = normalizeBotText(textNode.textValue());
-            effectiveText = normalized.isBlank() ? null : normalized;
-        }
         JsonNode attachmentsNode = bodyNode.path("attachments");
-        if (!attachmentsNode.isArray() || attachmentsNode.isEmpty()
-                || attachmentsNode.size() > MessageBody.MAX_ATTACHMENTS) {
+        if (!attachmentsNode.isArray() || attachmentsNode.isEmpty()) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        var uniqueIds = new LinkedHashSet<String>(attachmentsNode.size());
-        var rolesById = new LinkedHashMap<String, String>();
-        var canonicalAttachments = new ArrayList<Map<String, Object>>(attachmentsNode.size());
-        int fullTextCount = 0;
-        for (JsonNode item : attachmentsNode) {
-            if (!item.isObject()) {
-                throw problem(400, "INVALID_ARGUMENT");
-            }
-            var itemFields = item.fieldNames();
-            while (itemFields.hasNext()) {
-                String f = itemFields.next();
-                if (!"attachmentId".equals(f) && !"role".equals(f)) {
-                    throw problem(400, "INVALID_ARGUMENT");
-                }
-            }
-            String attachmentId = identifier(item, "attachmentId");
-            if (!uniqueIds.add(attachmentId)) {
-                throw problem(400, "INVALID_ARGUMENT");
-            }
-            String role = null;
-            if (item.hasNonNull("role")) {
-                JsonNode roleNode = item.get("role");
-                if (!roleNode.isTextual() || !MessageBody.ROLE_FULL_TEXT.equals(roleNode.textValue())) {
-                    throw problem(400, "INVALID_ARGUMENT");
-                }
-                role = MessageBody.ROLE_FULL_TEXT;
-                fullTextCount++;
-                if (fullTextCount > 1) {
-                    throw problem(400, "INVALID_ARGUMENT");
-                }
-                rolesById.put(attachmentId, role);
-            }
-            Map<String, Object> entry = new LinkedHashMap<>();
-            entry.put("attachmentId", attachmentId);
-            if (role != null) {
-                entry.put("role", role);
-            }
-            canonicalAttachments.add(entry);
-        }
+        MessageBody.ParsedBotContent parsed = MessageBody.parseBotContent(bodyNode.path("text"), attachmentsNode);
         Map<String, Object> canonicalBody = new LinkedHashMap<>();
-        if (effectiveText != null) {
-            canonicalBody.put("text", effectiveText);
+        if (parsed.text() != null) {
+            canonicalBody.put("text", parsed.text());
         }
-        canonicalBody.put("attachments", canonicalAttachments);
+        canonicalBody.put("attachments", parsed.canonicalAttachments());
         String digestBody = outbox.encode(fields("kind", "MIXED", "body", canonicalBody));
-        return new ParsedReply(effectiveText, List.copyOf(uniqueIds), rolesById, digestBody);
-    }
-
-    private static String normalizeBotText(String raw) {
-        String normalized = raw.replace("\r\n", "\n");
-        if (normalized.getBytes(StandardCharsets.UTF_8).length > MessageBody.BOT_MAX_TEXT_UTF8_BYTES
-                || !StandardCharsets.UTF_8.newEncoder().canEncode(normalized)) {
-            throw problem(400, "INVALID_ARGUMENT");
-        }
-        return normalized;
+        return new ParsedReply(parsed.text(), parsed.attachmentIds(), parsed.rolesById(), digestBody);
     }
 
     private void reject(Map<String, Object> task) {
