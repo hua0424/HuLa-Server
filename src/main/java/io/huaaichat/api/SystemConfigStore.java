@@ -27,6 +27,11 @@ class SystemConfigStore {
     static final String KEY_DIRECT_TEMPLATE = "bot.prompt.direct_template";
     static final String KEY_MAX_CHARS = "bot.context.max_chars";
     static final int DEFAULT_MAX_CHARS = 65_536;
+    static final String GROUP_BOT_REPLY = "bot_reply";
+    static final String KEY_REPLY_INLINE_MAX_BYTES = "bot.reply.inline_max_bytes";
+    static final int DEFAULT_REPLY_INLINE_MAX_BYTES = 65_536;
+    static final int MIN_REPLY_INLINE_MAX_BYTES = 256;
+    static final int MAX_REPLY_INLINE_MAX_BYTES = 262_144;
 
     private final JdbcTemplate db;
     private final StringRedisTemplate redis;
@@ -101,6 +106,27 @@ class SystemConfigStore {
 
     int maxContextChars() {
         return getInt(GROUP_BOT_CONTEXT, KEY_MAX_CHARS, DEFAULT_MAX_CHARS);
+    }
+
+    int replyInlineMaxBytes() {
+        String raw = getGroup(GROUP_BOT_REPLY).get(KEY_REPLY_INLINE_MAX_BYTES);
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_REPLY_INLINE_MAX_BYTES;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            if (parsed < MIN_REPLY_INLINE_MAX_BYTES || parsed > MAX_REPLY_INLINE_MAX_BYTES) {
+                LOG.warn("Out-of-range system_config group={} key={} value={} allowed={}..{}, using default={}",
+                        GROUP_BOT_REPLY, KEY_REPLY_INLINE_MAX_BYTES, raw,
+                        MIN_REPLY_INLINE_MAX_BYTES, MAX_REPLY_INLINE_MAX_BYTES, DEFAULT_REPLY_INLINE_MAX_BYTES);
+                return DEFAULT_REPLY_INLINE_MAX_BYTES;
+            }
+            return parsed;
+        } catch (NumberFormatException failure) {
+            LOG.warn("Invalid integer system_config group={} key={} value={}, using default={}",
+                    GROUP_BOT_REPLY, KEY_REPLY_INLINE_MAX_BYTES, raw, DEFAULT_REPLY_INLINE_MAX_BYTES);
+            return DEFAULT_REPLY_INLINE_MAX_BYTES;
+        }
     }
 
     private Map<String, String> loadFromDb(String group) {

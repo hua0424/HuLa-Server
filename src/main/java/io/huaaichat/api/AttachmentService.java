@@ -85,7 +85,12 @@ class AttachmentService {
         }
     }
 
-    record StagedAttachment(String attachmentId, String fileName, String contentType, String kind, long byteSize) {}
+    record StagedAttachment(String attachmentId, String fileName, String contentType, String kind,
+                            long byteSize, String role) {
+        StagedAttachment(String attachmentId, String fileName, String contentType, String kind, long byteSize) {
+            this(attachmentId, fileName, contentType, kind, byteSize, null);
+        }
+    }
 
     PresignResult presign(String actorId, String roomId, BigInteger uploaderMemberEpoch,
                           String rawFileName, String rawContentType, long byteSize) {
@@ -129,6 +134,11 @@ class AttachmentService {
      */
     List<StagedAttachment> verifyAndStage(List<String> attachmentIds, String roomId, String actorId,
                                           BigInteger uploaderMemberEpoch) {
+        return verifyAndStage(attachmentIds, Map.of(), roomId, actorId, uploaderMemberEpoch);
+    }
+
+    List<StagedAttachment> verifyAndStage(List<String> attachmentIds, Map<String, String> rolesByAttachmentId,
+                                          String roomId, String actorId, BigInteger uploaderMemberEpoch) {
         if (attachmentIds == null || attachmentIds.isEmpty()) {
             return List.of();
         }
@@ -171,7 +181,11 @@ class AttachmentService {
                 resolvedContentType = sniffed != null ? sniffed : "application/octet-stream";
             }
             String kind = attachmentKindForContentType(resolvedContentType);
-            staged.add(new StagedAttachment(attachmentId, fileName, resolvedContentType, kind, declaredByteSize));
+            String role = rolesByAttachmentId == null ? null : rolesByAttachmentId.get(attachmentId);
+            if (MessageBody.ROLE_FULL_TEXT.equals(role) && !"FILE".equals(kind)) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            staged.add(new StagedAttachment(attachmentId, fileName, resolvedContentType, kind, declaredByteSize, role));
         }
 
         // Copy to persistent attachments/ ONLY after every attachment passes statObject & magic validation.
@@ -249,7 +263,8 @@ class AttachmentService {
                 throw problem(409, "ATTACHMENT_ALREADY_BOUND");
             }
             bound.add(new MessageBody.AttachmentMeta(
-                    item.kind(), item.attachmentId(), item.fileName(), item.contentType(), item.byteSize(), expiresAtIso));
+                    item.kind(), item.attachmentId(), item.fileName(), item.contentType(),
+                    item.byteSize(), expiresAtIso, item.role()));
         }
         return bound;
     }

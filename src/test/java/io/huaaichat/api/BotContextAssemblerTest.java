@@ -47,6 +47,7 @@ class BotContextAssemblerTest {
         when(configStore.promptTemplate(true)).thenReturn("GROUP_TPL {{roomName}} {{botDisplayName}} {{senderDisplayName}} {{contextMessages}} {{quotedMessage}} {{currentMessage}}");
         when(configStore.promptTemplate(false)).thenReturn("DIRECT_TPL {{botDisplayName}} {{senderDisplayName}} {{quotedMessage}} {{currentMessage}}");
         when(configStore.maxContextChars()).thenReturn(65536);
+        when(configStore.replyInlineMaxBytes()).thenReturn(65536);
     }
 
     @SuppressWarnings("unchecked")
@@ -90,6 +91,7 @@ class BotContextAssemblerTest {
         assertThat(response.get("botDisplayName")).isEqualTo("Alpha 群昵称");
         assertThat(response.get("triggerSenderDisplayName")).isEqualTo("Alice Global");
         assertThat(response.get("targetMemberEpoch")).isEqualTo("2");
+        assertThat(response.get("replyInlineMaxBytes")).isEqualTo(65536);
         assertThat(response.get("effectiveAfterSeq")).isEqualTo("0");
         assertThat(response.get("quotedMessage")).isNull();
 
@@ -375,6 +377,44 @@ class BotContextAssemblerTest {
         assertThat(directMsg.has("clientMessageId")).isFalse();
         assertThat(directMsg.path("senderType").asText()).isEqualTo("HUMAN");
         assertThat(directMsg.path("inReplyTo").asText()).isEqualTo("m_98");
+        assertThat(groupPayload).doesNotContainKey("replyInlineMaxBytes");
+        assertThat(directPayload).doesNotContainKey("replyInlineMaxBytes");
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void hostSessionAndDeliveryContextEmitLiveReplyInlineMaxBytesWithoutMaxTextBytes() {
+        // 1. POST /api/v2/host/session emits capabilities.replyInlineMaxBytes and omits maxTextBytes.
+        var humans = mock(HumanSession.class);
+        var routes = mock(ChatRoutes.class);
+        var events = mock(ApplicationEventPublisher.class);
+        var outbox = new Outbox(db, json, events, "events");
+        var hostController = new Hosts(db, humans, routes, events, outbox, configStore);
+
+        when(configStore.replyInlineMaxBytes()).thenReturn(512);
+        String secret = "hs_live_secret";
+        when(db.queryForList("SELECT * FROM bot_host WHERE host_id=? FOR UPDATE", "h_1"))
+                .thenReturn(List.of(fields("host_id", "h_1", "enabled", 1, "deleted_at", null,
+                        "secret_hash", ChatApi.hash(secret))));
+
+        var loginReq = new MockHttpServletRequest("POST", "/api/v2/host/session");
+        var loginResp = hostController.login(json.valueToTree(fields("hostId", "h_1", "hostSecret", secret)), loginReq);
+        var capabilities = (Map<String, Object>) loginResp.get("capabilities");
+        assertThat(capabilities)
+                .containsEntry("replyInlineMaxBytes", 512)
+                .doesNotContainKey("maxTextBytes");
+
+        // 2. GET /api/v2/host/deliveries/{delivery}/context dynamically reflects updated threshold.
+        setupTask("del_dyn", "r_dm", "DIRECT", null, "bot_1", "u_alice", "m_2", 2, 1, 0);
+        when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(
+                textNode("m_2", 2, "u_alice", "HUMAN", "hi", null)));
+        stubSimpleNames("bot_1", "u_alice");
+
+        when(configStore.replyInlineMaxBytes()).thenReturn(512);
+        assertThat(assembler.context("del_dyn", "0", request).get("replyInlineMaxBytes")).isEqualTo(512);
+
+        when(configStore.replyInlineMaxBytes()).thenReturn(65536);
+        assertThat(assembler.context("del_dyn", "0", request).get("replyInlineMaxBytes")).isEqualTo(65536);
     }
 
     private void setupGroupTask(String deliveryId, String roomId, String botId, String triggerUser,

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -24,14 +25,22 @@ class Hosts {
     private final ChatRoutes routes;
     private final ApplicationEventPublisher events;
     private final Outbox outbox;
+    private final SystemConfigStore configStore;
 
     Hosts(JdbcTemplate db, HumanSession humans, @org.springframework.context.annotation.Lazy ChatRoutes routes,
           ApplicationEventPublisher events, Outbox outbox) {
+        this(db, humans, routes, events, outbox, null);
+    }
+
+    @Autowired
+    Hosts(JdbcTemplate db, HumanSession humans, @org.springframework.context.annotation.Lazy ChatRoutes routes,
+          ApplicationEventPublisher events, Outbox outbox, SystemConfigStore configStore) {
         this.db = db;
         this.humans = humans;
         this.routes = routes;
         this.events = events;
         this.outbox = outbox;
+        this.configStore = configStore;
     }
 
     @PostMapping("/api/v2/hosts")
@@ -107,8 +116,11 @@ class Hosts {
                 INSERT INTO login_session(id,account_id,token_hash,client_type,expires_at,created_at,last_seen_at)
                 VALUES (?,?,?,'HOST',?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 """, id("s_"), hostId, hash(token), java.sql.Timestamp.from(expires));
+        int replyInlineMaxBytes = configStore != null
+                ? configStore.replyInlineMaxBytes()
+                : SystemConfigStore.DEFAULT_REPLY_INLINE_MAX_BYTES;
         return fields("hostId", hostId, "accessToken", token, "expiresAt", HumanSession.time(expires),
-                "capabilities", fields("maxTextBytes", 262144));
+                "capabilities", fields("replyInlineMaxBytes", replyInlineMaxBytes));
     }
 
     record Session(String id, String actor) {}

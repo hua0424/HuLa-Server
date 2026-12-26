@@ -86,6 +86,7 @@ class BotContextAssembler {
 
         String promptTemplate = configStore.promptTemplate(group);
         int maxChars = configStore.maxContextChars();
+        int replyInlineMaxBytes = configStore.replyInlineMaxBytes();
 
         List<ObjectNode> contextNodes;
         ObjectNode quotedNode = null;
@@ -150,6 +151,7 @@ class BotContextAssembler {
                 "triggerMessageSeq", triggerSeq.toString(),
                 "effectiveAfterSeq", effectiveAfterSeq.toString(),
                 "targetMemberEpoch", targetMemberEpoch.toString(),
+                "replyInlineMaxBytes", replyInlineMaxBytes,
                 "promptTemplate", promptTemplate,
                 "contextMessages", projectedContext,
                 "quotedMessage", projectedQuoted
