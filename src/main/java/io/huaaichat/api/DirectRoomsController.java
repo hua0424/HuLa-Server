@@ -40,27 +40,35 @@ class DirectRoomsController {
     private final RoomMembersCache roomMembers;
     private final RoomSequence roomSequence;
     private final MessageSender sender;
+    private final RoomHistoryReader historyReader;
 
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
                           MessageWindow window, SendReceipts receipts, BotPolicy policy) {
-        this(db, sessions, outbox, transactions, window, receipts, policy, null, null, null);
+        this(db, sessions, outbox, transactions, window, receipts, policy, null, null, null, null);
     }
 
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
                           MessageWindow window, SendReceipts receipts, BotPolicy policy, RoomMembersCache roomMembers) {
-        this(db, sessions, outbox, transactions, window, receipts, policy, roomMembers, null, null);
+        this(db, sessions, outbox, transactions, window, receipts, policy, roomMembers, null, null, null);
     }
 
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
                           MessageWindow window, SendReceipts receipts, BotPolicy policy,
                           RoomMembersCache roomMembers, RoomSequence roomSequence) {
-        this(db, sessions, outbox, transactions, window, receipts, policy, roomMembers, roomSequence, null);
+        this(db, sessions, outbox, transactions, window, receipts, policy, roomMembers, roomSequence, null, null);
+    }
+
+    DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
+                          MessageWindow window, SendReceipts receipts, BotPolicy policy,
+                          RoomMembersCache roomMembers, RoomSequence roomSequence, MessageSender sender) {
+        this(db, sessions, outbox, transactions, window, receipts, policy, roomMembers, roomSequence, sender, null);
     }
 
     @Autowired
     DirectRoomsController(JdbcTemplate db, HumanSession sessions, Outbox outbox, PlatformTransactionManager transactions,
                           MessageWindow window, SendReceipts receipts, BotPolicy policy,
-                          RoomMembersCache roomMembers, RoomSequence roomSequence, MessageSender sender) {
+                          RoomMembersCache roomMembers, RoomSequence roomSequence, MessageSender sender,
+                          RoomHistoryReader historyReader) {
         this.policy = policy;
         this.window = window;
         this.receipts = receipts;
@@ -70,6 +78,7 @@ class DirectRoomsController {
         this.roomMembers = roomMembers;
         this.roomSequence = roomSequence;
         this.sender = sender != null ? sender : new MessageSender(db, null, window, roomSequence);
+        this.historyReader = historyReader != null ? historyReader : new RoomHistoryReader(db, outbox, window, roomSequence);
         sends = new TransactionTemplate(transactions);
         sends.setTimeout(20);
         sends.setIsolationLevel(Isolation.READ_COMMITTED.value());
@@ -110,11 +119,24 @@ class DirectRoomsController {
     Map<String, ?> rooms(@RequestParam(defaultValue = "50") int limit,
                          @RequestParam(defaultValue = "") String cursor, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
+        var result = listRoomsForActor(actor, limit, cursor, 10, true);
+        result.put("botMode", policy.mode().name());
+        return result;
+    }
+
+    Map<String, Object> listRoomsForActor(String actor, int limit, String cursor, int previewLimit) {
+        return listRoomsForActor(actor, limit, cursor, previewLimit, true);
+    }
+
+    Map<String, Object> listRoomsForActor(String actor, int limit, String cursor, int previewLimit,
+                                          boolean includeHumanDetails) {
         limit(limit, 100);
+        int effectivePreviewLimit = Math.max(1, previewLimit);
+        String safeCursor = cursor == null ? "" : cursor;
         var pageArgs = new ArrayList<Object>(List.of(actor));
         String filter = "";
-        if (!cursor.isEmpty()) {
-            String[] parts = cursor.split(",", -1);
+        if (!safeCursor.isEmpty()) {
+            String[] parts = safeCursor.split(",", -1);
             if (parts.length != 3 || !parts[0].matches("[01]")) throw problem(400, "INVALID_ARGUMENT");
             Timestamp updated;
             try {
@@ -153,22 +175,30 @@ class DirectRoomsController {
         var windows = window.read(page.stream().map(row -> {
             String roomId = (String) row.get("id");
             return new MessageWindow.Range(roomId, sequence(row.get("join_after_seq").toString()),
-                    effectiveLastSeqs.get(roomId), 10);
+                    effectiveLastSeqs.get(roomId), effectivePreviewLimit);
         }).toList());
         var items = page.stream().map(row -> {
             var room = (String) row.get("id");
-            var read = sequence(row.get("read_seq").toString());
             var roomLast = effectiveLastSeqs.get(room);
             var visible = windows.get(room);
-            var preview = visible.isEmpty() ? null : project(visible.getFirst(), actor);
-            long unread = visible.stream().filter(msg -> !actor.equals(msg.path("senderId").asText())
-                    && sequence(msg.path("seq").asText()).compareTo(read) > 0).count();
+            var preview = visible.isEmpty() ? null : RoomHistoryReader.projectForActor(visible.getFirst(), actor);
             var item = fields("roomId", room, "roomType", row.get("room_type"), "peerUserId", row.get("peer_id"),
                     "updatedAt", time(row.get("updated_at")), "memberEpoch", row.get("member_epoch").toString(),
                     "membershipVersion", row.get("membership_version").toString(),
-                    "roomLastSeq", roomLast.toString(), "readSeq", row.get("read_seq").toString(),
-                    "pinned", bool(row.get("pinned")), "muted", bool(row.get("muted")), "remark", row.get("remark"),
-                    "previewMessage", preview, "visibleUnreadCount", unread);
+                    "roomLastSeq", roomLast.toString());
+            if (includeHumanDetails) {
+                var read = sequence(row.get("read_seq").toString());
+                long unread = visible.stream().filter(msg -> !actor.equals(msg.path("senderId").asText())
+                        && sequence(msg.path("seq").asText()).compareTo(read) > 0).count();
+                item.put("readSeq", row.get("read_seq").toString());
+                item.put("pinned", bool(row.get("pinned")));
+                item.put("muted", bool(row.get("muted")));
+                item.put("remark", row.get("remark"));
+                item.put("previewMessage", preview);
+                item.put("visibleUnreadCount", unread);
+            } else {
+                item.put("previewMessage", preview);
+            }
             if ("GROUP".equals(row.get("room_type"))) {
                 item.put("name", row.get("name"));
                 item.put("avatarUrl", row.get("avatar_url"));
@@ -184,7 +214,7 @@ class DirectRoomsController {
             var last = page.getLast();
             next = (bool(last.get("pinned")) ? "1" : "0") + "," + time(last.get("updated_at")) + "," + last.get("id");
         }
-        return fields("items", items, "nextCursor", next, "botMode", policy.mode().name());
+        return fields("items", items, "nextCursor", next);
     }
 
     @PatchMapping("/{room}/preferences")
@@ -221,30 +251,14 @@ class DirectRoomsController {
     Map<String, ?> messages(@PathVariable String room, @RequestParam(required = false) String beforeSeq,
                             @RequestParam(defaultValue = "50") int limit, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
-        limit(limit, 50);
-        Access access = access(identifier(room), actor, false);
-        BigInteger upper = beforeSeq == null || beforeSeq.isEmpty() ? access.last
-                : access.last.min(sequence(beforeSeq).subtract(BigInteger.ONE));
-        var redisRows = window.read(new MessageWindow.Range(room, access.joinAfter, upper, 0));
-        boolean coveredToJoinAfter = upper.compareTo(access.joinAfter) <= 0
-                || isContiguousDownTo(redisRows, upper, access.joinAfter.add(BigInteger.ONE));
-        boolean fellBackToDb = false;
-        List<ObjectNode> combined = redisRows;
-        if (redisRows.size() < limit + 1 && !coveredToJoinAfter) {
-            BigInteger dbBeforeSeq = upper.add(BigInteger.ONE);
-            if (dbBeforeSeq.compareTo(access.joinAfter.add(BigInteger.ONE)) > 0) {
-                fellBackToDb = true;
-                var dbRows = loadArchivedMessages(room, access.joinAfter, dbBeforeSeq, limit + 1);
-                if (!dbRows.isEmpty()) {
-                    combined = mergeNewestFirst(redisRows, dbRows);
-                }
-            }
-        }
-        var page = page(combined, actor, upper, limit, fellBackToDb);
-        return fields("roomId", room, "memberEpoch", access.epoch.toString(), "membershipVersion", access.version,
-                "roomLastSeq", access.last.toString(), "readSeq", access.read.toString(), "historyStartSeq", page.start,
-                "messages", page.messages,
-                "activeRuns", tasks == null ? List.of() : tasks.activeRuns(room, access.joinAfter), "hasMore", page.more);
+        var page = historyReader.pageBefore(room, actor, beforeSeq, limit);
+        var access = page.access();
+        return fields("roomId", page.roomId(), "memberEpoch", access.epoch.toString(), "membershipVersion", access.version,
+                "roomLastSeq", access.last.toString(), "readSeq", access.read.toString(),
+                "historyStartSeq", page.historyStartSeq(),
+                "messages", page.messages(),
+                "activeRuns", tasks == null ? List.of() : tasks.activeRuns(page.roomId(), access.joinAfter),
+                "hasMore", page.hasMore());
     }
 
     @PutMapping("/{room}/read-position")
@@ -637,83 +651,6 @@ class DirectRoomsController {
         return ResponseEntity.ok(result(messageId, seq, clientId, committedAt, original, actor));
     }
 
-    private List<ObjectNode> loadArchivedMessages(String room, BigInteger joinAfter,
-                                                  BigInteger beforeSeq, int needed) {
-        var rows = db.queryForList("""
-                SELECT id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
-                  in_reply_to,source_run_id,client_message_id,committed_at
-                FROM chat_message
-                WHERE room_id=? AND seq<? AND seq>?
-                ORDER BY seq DESC LIMIT ?
-                """, room, beforeSeq, joinAfter, needed);
-        var out = new ArrayList<ObjectNode>(rows.size());
-        for (var row : rows) {
-            out.add(toMessageNode(row));
-        }
-        return out;
-    }
-
-    private ObjectNode toMessageNode(Map<String, Object> row) {
-        ObjectNode node = (ObjectNode) outbox.parse("{}");
-        node.put("messageId", (String) row.get("id"));
-        node.put("seq", row.get("seq").toString());
-        node.put("senderId", (String) row.get("sender_id"));
-        node.put("senderType", (String) row.get("sender_type"));
-        String kind = (String) row.get("kind");
-        node.put("kind", kind);
-        node.set("body", MessageBody.sanitizeForOutput(kind, outbox.parse((String) row.get("body_json")), null));
-        String mentionsJson = (String) row.get("mentions_json");
-        node.set("mentions", mentionsJson == null ? outbox.parse("[]") : outbox.parse(mentionsJson));
-        String inReplyTo = (String) row.get("in_reply_to");
-        if (inReplyTo != null) node.put("inReplyTo", inReplyTo);
-        else node.putNull("inReplyTo");
-        node.put("committedAt", time(row.get("committed_at")));
-        String clientMsgId = (String) row.get("client_message_id");
-        if (clientMsgId != null) node.put("clientMessageId", clientMsgId);
-        return node;
-    }
-
-    private static boolean isContiguousDownTo(List<ObjectNode> newestFirst, BigInteger upper, BigInteger targetLow) {
-        if (newestFirst.isEmpty()) return false;
-        BigInteger expected = upper;
-        for (var row : newestFirst) {
-            BigInteger seq = sequence(row.path("seq").asText());
-            if (!seq.equals(expected)) return false;
-            if (seq.equals(targetLow)) return true;
-            expected = seq.subtract(BigInteger.ONE);
-        }
-        return false;
-    }
-
-    private static List<ObjectNode> mergeNewestFirst(List<ObjectNode> redisRows, List<ObjectNode> dbRows) {
-        var bySeq = new TreeMap<BigInteger, ObjectNode>(Comparator.reverseOrder());
-        var seenIds = new HashSet<String>();
-        for (var row : redisRows) {
-            String messageId = row.path("messageId").asText();
-            if (seenIds.add(messageId)) {
-                bySeq.put(sequence(row.path("seq").asText()), row);
-            }
-        }
-        for (var row : dbRows) {
-            String messageId = row.path("messageId").asText();
-            BigInteger seq = sequence(row.path("seq").asText());
-            if (!bySeq.containsKey(seq) && seenIds.add(messageId)) {
-                bySeq.put(seq, row);
-            }
-        }
-        return new ArrayList<>(bySeq.values());
-    }
-
-    private static ObjectNode project(ObjectNode row, String actor) {
-        if (!actor.equals(row.path("senderId").asText())) row.remove("clientMessageId");
-        JsonNode body = row.path("body");
-        JsonNode sanitized = MessageBody.sanitizeForOutput(row.path("kind").asText(), body, null);
-        if (sanitized != body) {
-            row.set("body", sanitized);
-        }
-        return row;
-    }
-
     record Page(List<ObjectNode> messages, String start, boolean more) {}
 
     static Page page(List<ObjectNode> rows, String actor, BigInteger upper, int limit) {
@@ -722,29 +659,7 @@ class DirectRoomsController {
 
     static Page page(List<ObjectNode> rows, String actor, BigInteger upper, int limit,
                      boolean fellBackToDb) {
-        var messages = new ArrayList<ObjectNode>();
-        String start = null;
-        boolean more = false;
-        boolean hasGap = false;
-        BigInteger expected = upper;
-        for (var row : rows) {
-            if (messages.size() == limit) {
-                more = true;
-                break;
-            }
-            var seq = sequence(row.path("seq").asText());
-            if (!hasGap && seq.equals(expected)) {
-                start = seq.toString();
-                expected = seq.subtract(BigInteger.ONE);
-            } else {
-                hasGap = true;
-            }
-            messages.add(project(row, actor));
-        }
-        Collections.reverse(messages);
-        // Hard red line: conservatively output historyStartSeq = null on any cross-layer DB fallback or seq gap.
-        String effectiveStart = (fellBackToDb || hasGap) ? null : start;
-        return new Page(messages, effectiveStart, more);
+        return RoomHistoryReader.page(rows, actor, upper, limit, fellBackToDb);
     }
 
     private Access access(String room, String actor, boolean lock) {

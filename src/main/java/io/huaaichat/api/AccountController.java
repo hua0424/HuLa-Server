@@ -188,8 +188,13 @@ public class AccountController {
                           @RequestParam(defaultValue = "20") int limit, HttpServletRequest request) {
         var session = sessions.require(request);
         sessions.rate("search", session.userId(), 120);
+        return searchUsers(session.userId(), q, cursor, limit);
+    }
+
+    Map<String, Object> searchUsers(String actorId, String q, String cursor, int limit) {
         limit(limit, 100);
-        if (q.isBlank() || q.length() > 100) throw problem(400, "INVALID_ARGUMENT");
+        if (q == null || q.isBlank() || q.length() > 100) throw problem(400, "INVALID_ARGUMENT");
+        String safeCursor = cursor == null || cursor.isEmpty() ? "" : identifier(cursor);
         String pattern = "%" + q.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
         var rows = db.queryForList("SELECT " + publicColumns("a") + """
                  FROM account a LEFT JOIN bot b ON b.bot_id=a.id
@@ -200,7 +205,7 @@ public class AccountController {
                   AND (a.id=CAST(? AS BINARY) OR a.display_name LIKE ? ESCAPE '!'
                        OR (a.account_type='HUMAN' AND a.username LIKE ? ESCAPE '!'))
                 ORDER BY a.id LIMIT ?
-                """, cursor.isEmpty() ? "" : identifier(cursor), session.userId(), session.userId(),
+                """, safeCursor, actorId, actorId,
                 q, pattern, pattern, limit + 1);
         var page = rows.subList(0, Math.min(limit, rows.size()));
         return fields("items", page.stream().map(AccountController::publicUser).toList(),

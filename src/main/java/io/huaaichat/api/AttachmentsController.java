@@ -141,6 +141,12 @@ class AttachmentsController {
                                  HttpServletRequest request) {
         request.setAttribute("attachmentContent", true);
         String actor = sessions.require(request).userId();
+        return contentForActor(actor, null, attachment, disposition, request);
+    }
+
+    ResponseEntity<Void> contentForActor(String actorId, String expectedRoomId, String attachment,
+                                         String disposition, HttpServletRequest request) {
+        request.setAttribute("attachmentContent", true);
         String attachmentId = identifier(attachment);
         var row = db.queryForList("SELECT * FROM attachment WHERE id=?", attachmentId)
                 .stream().findFirst().orElseThrow(() -> problem(404, "ATTACHMENT_NOT_FOUND"));
@@ -150,9 +156,12 @@ class AttachmentsController {
             throw problem(404, "ATTACHMENT_NOT_FOUND");
         }
         String room = (String) row.get("room_id");
+        if (expectedRoomId != null && !expectedRoomId.equals(room)) {
+            throw problem(404, "ATTACHMENT_NOT_FOUND");
+        }
         DirectRoomsController.Access access;
         try {
-            access = DirectRoomsController.access(db, room, actor, false, false);
+            access = DirectRoomsController.access(db, room, actorId, false, false);
         } catch (Problem failure) {
             if (failure.status == 404) throw problem(404, "ATTACHMENT_NOT_FOUND");
             throw failure;
