@@ -31,6 +31,7 @@ class AttachmentsController {
     private final ObjectStoragePort storage;
     private final AttachmentService attachments;
     private final BotPolicy policy;
+    private final RoomAccessPolicy accessPolicy;
 
     @Autowired
     private Hosts hosts;
@@ -41,25 +42,31 @@ class AttachmentsController {
     AttachmentsController(JdbcTemplate db, HumanSession sessions, ObjectStoragePort storage,
                           String ttlSeconds, BotPolicy policy) {
         this(db, sessions, storage, new AttachmentService(db, storage, ttlSeconds,
-                AttachmentService.DEFAULT_PRESIGN_PUT_SECONDS, AttachmentService.DEFAULT_PRESIGN_GET_SECONDS), policy);
+                AttachmentService.DEFAULT_PRESIGN_PUT_SECONDS, AttachmentService.DEFAULT_PRESIGN_GET_SECONDS), policy, null);
+    }
+
+    AttachmentsController(JdbcTemplate db, HumanSession sessions, ObjectStoragePort storage,
+                          AttachmentService attachments, BotPolicy policy) {
+        this(db, sessions, storage, attachments, policy, null);
     }
 
     @Autowired
     AttachmentsController(JdbcTemplate db, HumanSession sessions, ObjectStoragePort storage,
-                          AttachmentService attachments, BotPolicy policy) {
+                          AttachmentService attachments, BotPolicy policy, RoomAccessPolicy accessPolicy) {
         this.db = db;
         this.sessions = sessions;
         this.storage = storage;
         this.attachments = attachments;
         this.policy = policy;
+        this.accessPolicy = accessPolicy != null ? accessPolicy : new RoomAccessPolicy(db, null, policy);
     }
 
     @PostMapping("/rooms/{room}/attachments/presign")
     ResponseEntity<?> presign(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
         String actor = sessions.require(request).userId();
         String roomId = identifier(room);
-        var access = DirectRoomsController.access(db, roomId, actor, false, true);
-        if (access.botPeer()) requireDirectBotUpload(actor, access);
+        var access = accessPolicy.access(roomId, actor, false, true);
+        if (access.botPeer()) accessPolicy.requireHumanDirectBot(actor, access, false);
         return presignForActor(actor, roomId, access.epoch(), input);
     }
 
@@ -100,18 +107,6 @@ class AttachmentsController {
         long byteSize = byteSizeNode.longValue();
         var result = attachments.presign(actorId, roomId, memberEpoch, fileName, contentType, byteSize);
         return ResponseEntity.status(201).body(result.toResponse());
-    }
-
-    private void requireDirectBotUpload(String actor, DirectRoomsController.Access access) {
-        if (!policy.allowsDirect(false)) throw BotPolicy.denied();
-        if (!access.botAvailable()) throw problem(404, "USER_NOT_FOUND");
-        var botRow = db.queryForList("""
-                SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=?
-                """, access.peer()).stream().findFirst().orElseGet(Map::of);
-        var botInfo = BotPolicy.BotInfo.fromRow(botRow);
-        boolean hasFriendship = botInfo.isOwner(actor)
-                || ContactsController.isFriend(db, ContactsController.Pair.of(actor, access.peer()));
-        policy.requireDirectTrigger(actor, botInfo, hasFriendship, false);
     }
 
     void reclaimOrphan(String attachment) {
@@ -159,9 +154,9 @@ class AttachmentsController {
         if (expectedRoomId != null && !expectedRoomId.equals(room)) {
             throw problem(404, "ATTACHMENT_NOT_FOUND");
         }
-        DirectRoomsController.Access access;
+        RoomAccess access;
         try {
-            access = DirectRoomsController.access(db, room, actorId, false, false);
+            access = RoomAccessPolicy.access(db, room, actorId, false, false);
         } catch (Problem failure) {
             if (failure.status == 404) throw problem(404, "ATTACHMENT_NOT_FOUND");
             throw failure;
@@ -241,7 +236,7 @@ class AttachmentsController {
         Object expiresAt = row.get("expires_at");
         if (expiresAt == null) return true;
         Instant now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class).toInstant();
-        Instant expiry = DirectRoomsController.toUtcInstant(expiresAt);
+        Instant expiry = RoomAccessPolicy.toUtcInstant(expiresAt);
         return expiry == null || !now.isBefore(expiry);
     }
 }

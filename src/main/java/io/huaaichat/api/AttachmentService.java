@@ -378,13 +378,13 @@ class AttachmentService {
         }
         String state = (String) row.get("state");
         if ("PENDING".equals(state)) {
-            Instant uploadBy = DirectRoomsController.toUtcInstant(row.get("upload_by"));
+            Instant uploadBy = RoomAccessPolicy.toUtcInstant(row.get("upload_by"));
             if (uploadBy == null || !now.isBefore(uploadBy)) {
                 throw problem(410, "ATTACHMENT_EXPIRED");
             }
             return;
         }
-        Instant expiresAt = DirectRoomsController.toUtcInstant(row.get("expires_at"));
+        Instant expiresAt = RoomAccessPolicy.toUtcInstant(row.get("expires_at"));
         if (expiresAt != null && !now.isBefore(expiresAt)) {
             throw problem(410, "ATTACHMENT_EXPIRED");
         }

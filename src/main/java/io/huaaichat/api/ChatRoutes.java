@@ -9,12 +9,15 @@ import io.netty.channel.ChannelFutureListener;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.util.AttributeKey;
+import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.RedisOperations;
+import org.springframework.data.redis.core.SessionCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.http.MediaType;
@@ -28,11 +31,14 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static io.huaaichat.api.ChatApi.*;
@@ -43,8 +49,12 @@ public class ChatRoutes {
     private static final String PREFIX = "aichat:v2:";
     private static final AttributeKey<Boolean> READY = AttributeKey.valueOf("aichat.v2.chat.ready");
     private static final Duration CONNECTION_TTL = Duration.ofSeconds(90);
+    static final Duration PROGRESS_FORWARD_TIMEOUT = Duration.ofSeconds(2);
     static final int DELIVER_BATCH_MAX_ITEMS = 1000;
     static final long DEFAULT_DELIVER_TIMEOUT_MS = 2500L;
+    private static final Set<String> HOST_FRAME_TYPES = Set.of(
+            "delivery.ack", "run.heartbeat", "run.progress",
+            "run.snapshot", "history.response", "host.models.result", "host.catalog.report");
     private static final RedisScript<Long> RENEW_HOST = RedisScript.of("""
             local route = redis.call('GET', KEYS[1])
             if not route then return 0 end
@@ -79,6 +89,8 @@ public class ChatRoutes {
     private final Duration deliverTimeout;
     private final boolean progressEnabled;
     private final Map<String, Connection> local = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> localByActor = new ConcurrentHashMap<>();
+    private final ExecutorService virtualExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
     private volatile boolean draining;
 
@@ -151,6 +163,25 @@ public class ChatRoutes {
         this.transactions = manager == null ? null : new TransactionTemplate(manager);
     }
 
+    @PreDestroy
+    void shutdown() {
+        virtualExecutor.shutdown();
+    }
+
+    public static boolean isHostFrameType(String type) {
+        return type != null && HOST_FRAME_TYPES.contains(type);
+    }
+
+    private void registerLocal(Connection conn) {
+        local.put(conn.epoch(), conn);
+        localByActor.computeIfAbsent(conn.actor(), k -> ConcurrentHashMap.newKeySet()).add(conn.epoch());
+    }
+
+    private boolean hasLocalActor(String actor) {
+        Set<String> epochs = localByActor.get(actor);
+        return epochs != null && !epochs.isEmpty();
+    }
+
     private Hosts hosts() {
         if (hostsOverride != null) return hostsOverride;
         return hostsProvider == null ? null : hostsProvider.getIfAvailable();
@@ -219,7 +250,7 @@ public class ChatRoutes {
                 verified.path("clientType").asText(),
                 id("ce_"),
                 channel);
-        local.put(conn.epoch(), conn);
+        registerLocal(conn);
         try {
             renew(conn);
             if (draining || !channel.isActive()) {
@@ -265,7 +296,7 @@ public class ChatRoutes {
         if (!auth.path("valid").asBoolean()) return null;
         String routeVersion = auth.path("routeVersion").asText();
         JsonNode replaced = auth.path("prior");
-        local.put(conn.epoch(), conn);
+        registerLocal(conn);
         try {
             renew(conn);
             publishHost(conn, routeVersion);
@@ -355,6 +386,10 @@ public class ChatRoutes {
 
     public void remove(Connection conn) {
         if (conn != null && local.remove(conn.epoch(), conn)) {
+            localByActor.computeIfPresent(conn.actor(), (actor, epochs) -> {
+                epochs.remove(conn.epoch());
+                return epochs.isEmpty() ? null : epochs;
+            });
             pending.values().stream().filter(call -> call.connection() == conn)
                     .forEach(call -> call.result().completeExceptionally(new IllegalStateException("Connection closed")));
             try {
@@ -469,13 +504,29 @@ public class ChatRoutes {
 
     void deliver(String eventId, String actor, String skipSession, String type, JsonNode payload,
                  Map<String, List<Map<String, Object>>> batches) {
-        for (var route : online(actor).entrySet()) {
+        deliverToRoutes(eventId, actor, online(actor), skipSession, type, payload, batches);
+    }
+
+    void deliverToRoutes(String eventId, String actor, Map<String, JsonNode> actorRoutes,
+                         String skipSession, String type, JsonNode payload,
+                         Map<String, List<Map<String, Object>>> batches) {
+        if (actorRoutes == null || actorRoutes.isEmpty()) return;
+        for (var route : actorRoutes.entrySet()) {
             JsonNode target = route.getValue();
             if (skipSession != null && skipSession.equals(target.path("sessionId").asText())) continue;
             String targetPod = target.path("podUid").asText();
             var item = fields("eventId", eventId, "targetChannel", "chat", "actorId", actor,
                     "connectionEpoch", route.getKey(), "frame", fields("v", 2, "type", type, "payload", payload));
             batches.computeIfAbsent(targetPod, key -> new ArrayList<>()).add(item);
+        }
+    }
+
+    void deliverBatch(String eventId, Collection<String> actors, String skipSession, String type, JsonNode payload,
+                      Map<String, List<Map<String, Object>>> batches) {
+        if (actors == null || actors.isEmpty()) return;
+        Map<String, Map<String, JsonNode>> routesByActor = onlineBatch(actors);
+        for (var entry : routesByActor.entrySet()) {
+            deliverToRoutes(eventId, entry.getKey(), entry.getValue(), skipSession, type, payload, batches);
         }
     }
 
@@ -500,7 +551,7 @@ public class ChatRoutes {
                 String endpoint = resolvePodEndpoint(target);
                 if (endpoint == null) continue;
                 List<Map<String, Object>> snapshot = List.copyOf(items);
-                futures.add(CompletableFuture.runAsync(() -> sendDeliverChunks(target, endpoint, snapshot)));
+                futures.add(CompletableFuture.runAsync(() -> sendDeliverChunks(target, endpoint, snapshot), virtualExecutor));
             }
         }
         if (!futures.isEmpty()) {
@@ -569,8 +620,7 @@ public class ChatRoutes {
             JsonNode frame = item.path("frame");
             String result;
             if (conn == null || !conn.channel().isActive()) {
-                result = local.values().stream().anyMatch(value -> value.actor().equals(actor))
-                        ? "EPOCH_MISMATCH" : "CONN_NOT_FOUND";
+                result = hasLocalActor(actor) ? "EPOCH_MISMATCH" : "CONN_NOT_FOUND";
             } else if (!conn.actor().equals(actor)
                     || !item.path("targetChannel").asText().equals(isHost(conn) ? "host" : "chat")
                     || isHost(conn) && !currentHost(conn)) {
@@ -687,6 +737,77 @@ public class ChatRoutes {
         return fields("closed", matches.size());
     }
 
+    private record ActorEpoch(String actor, String epoch) {}
+
+    Map<String, Map<String, JsonNode>> onlineBatch(Collection<String> actors) {
+        if (actors == null || actors.isEmpty()) return Map.of();
+        List<String> uniqueActors = new ArrayList<>(new LinkedHashSet<>(actors));
+        // Round 1 (1 RTT): pipeline SMEMBERS uconns:{actor} for all actors.
+        List<Object> memberSets = redis.executePipelined(new SessionCallback<Object>() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <K, V> Object execute(RedisOperations<K, V> operations) {
+                var ops = (RedisOperations<String, String>) operations;
+                for (String actor : uniqueActors) {
+                    ops.opsForSet().members(PREFIX + "uconns:" + actor);
+                }
+                return null;
+            }
+        });
+        if (memberSets == null || memberSets.isEmpty()) return Map.of();
+
+        List<ActorEpoch> entries = new ArrayList<>();
+        List<String> connKeys = new ArrayList<>();
+        for (int i = 0; i < uniqueActors.size() && i < memberSets.size(); i++) {
+            String actor = uniqueActors.get(i);
+            Object rawSet = memberSets.get(i);
+            if (!(rawSet instanceof Collection<?> epochs) || epochs.isEmpty()) continue;
+            for (Object rawEpoch : epochs) {
+                if (rawEpoch == null) continue;
+                String epoch = rawEpoch instanceof byte[] bytes
+                        ? new String(bytes, StandardCharsets.UTF_8) : rawEpoch.toString();
+                entries.add(new ActorEpoch(actor, epoch));
+                connKeys.add(connectionKey(actor, epoch));
+            }
+        }
+        if (connKeys.isEmpty()) return Map.of();
+
+        // Round 2 (1 RTT): single MGET conn:{actor}:{epoch} for all candidate connections.
+        List<String> values = redis.opsForValue().multiGet(connKeys);
+        Map<String, Map<String, JsonNode>> routesByActor = new LinkedHashMap<>();
+        Map<String, List<String>> staleByActor = new LinkedHashMap<>();
+        for (int i = 0; i < entries.size(); i++) {
+            ActorEpoch entry = entries.get(i);
+            String value = values == null || i >= values.size() ? null : values.get(i);
+            if (value == null) {
+                staleByActor.computeIfAbsent(entry.actor(), k -> new ArrayList<>()).add(entry.epoch());
+            } else {
+                routesByActor.computeIfAbsent(entry.actor(), k -> new LinkedHashMap<>())
+                        .put(entry.epoch(), parse(value));
+            }
+        }
+        if (!staleByActor.isEmpty()) {
+            try {
+                redis.executePipelined(new SessionCallback<Object>() {
+                    @Override
+                    @SuppressWarnings("unchecked")
+                    public <K, V> Object execute(RedisOperations<K, V> operations) {
+                        var ops = (RedisOperations<String, String>) operations;
+                        for (var stale : staleByActor.entrySet()) {
+                            ops.opsForSet().remove(PREFIX + "uconns:" + stale.getKey(),
+                                    stale.getValue().toArray(Object[]::new));
+                        }
+                        return null;
+                    }
+                });
+            } catch (RuntimeException failure) {
+                LOG.debug("Deferred stale uconns cleanup count={} error={}",
+                        staleByActor.size(), failure.getClass().getSimpleName());
+            }
+        }
+        return routesByActor;
+    }
+
     private Map<String, JsonNode> online(String actor) {
         String set = PREFIX + "uconns:" + actor;
         var found = redis.opsForSet().members(set);
@@ -741,13 +862,8 @@ public class ChatRoutes {
                 if (role.isCore() && tasks() != null) {
                     tasks().progress(conn, payload);
                 } else {
-                    try {
-                        postCore("host/run-progress", fields("hostId", conn.actor(),
-                                "sessionId", conn.session(), "connectionEpoch", conn.epoch(), "payload", payload));
-                    } catch (RuntimeException failure) {
-                        LOG.debug("Ignoring failed run.progress forward hostId={} error={}",
-                                conn.actor(), failure.getClass().getSimpleName());
-                    }
+                    postCoreFireAndForget("host/run-progress", fields("hostId", conn.actor(),
+                            "sessionId", conn.session(), "connectionEpoch", conn.epoch(), "payload", payload));
                 }
             }
             case "run.snapshot", "history.response", "host.models.result", "host.catalog.report" -> {
@@ -903,6 +1019,37 @@ public class ChatRoutes {
     void authorizeInternal(HttpServletRequest request) {
         if (secret.isBlank() || !equal(secret, request.getHeader("X-Aichat-Internal"))) {
             throw problem(403, "INTERNAL_FORBIDDEN");
+        }
+    }
+
+    private void postCoreFireAndForget(String path, Map<String, Object> body) {
+        if (coreEndpoint.isBlank()) {
+            LOG.debug("Skipping fire-and-forget Core RPC path={} because aichat.core.endpoint is blank", path);
+            return;
+        }
+        try {
+            URI address = URI.create(coreEndpoint + "/internal/v2/core/" + path);
+            Duration timeout = deliverTimeout.compareTo(PROGRESS_FORWARD_TIMEOUT) < 0
+                    ? deliverTimeout : PROGRESS_FORWARD_TIMEOUT;
+            var request = HttpRequest.newBuilder(address).timeout(timeout)
+                    .header("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                    .header("X-Aichat-Internal", secret)
+                    .header("X-Aichat-Caller", pod)
+                    .POST(HttpRequest.BodyPublishers.ofString(encode(body)))
+                    .build();
+            client.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+                    .whenComplete((response, failure) -> {
+                        if (failure != null) {
+                            LOG.debug("Ignoring failed async Core RPC path={} error={}",
+                                    path, failure.getClass().getSimpleName());
+                        } else if (response != null && response.statusCode() != 200) {
+                            LOG.debug("Ignoring non-200 async Core RPC path={} status={}",
+                                    path, response.statusCode());
+                        }
+                    });
+        } catch (RuntimeException failure) {
+            LOG.debug("Ignoring failed async Core RPC dispatch path={} error={}",
+                    path, failure.getClass().getSimpleName());
         }
     }
 

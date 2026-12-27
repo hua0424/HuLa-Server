@@ -9,6 +9,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.redis.core.RedisOperations;
+import org.springframework.data.redis.core.SessionCallback;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
@@ -21,6 +23,8 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static io.huaaichat.api.ChatApi.fields;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -92,11 +96,14 @@ class RunProgressLightPathTest {
                 new RoomMembersCache.Member("u_blocked", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_late", "1", BigInteger.valueOf(5))));
 
+        Map<String, Set<String>> uconns = new LinkedHashMap<>();
+        Map<String, String> connKv = new LinkedHashMap<>();
         for (String u : List.of("u_trigger", "u_member", "u_blocked")) {
-            when(sets.members("aichat:v2:uconns:" + u)).thenReturn(Set.of("ce_" + u));
-            when(values.multiGet(List.of("aichat:v2:conn:" + u + ":ce_" + u))).thenReturn(List.of(
-                    "{\"sessionId\":\"s_" + u + "\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
+            uconns.put("aichat:v2:uconns:" + u, Set.of("ce_" + u));
+            connKv.put("aichat:v2:conn:" + u + ":ce_" + u,
+                    "{\"sessionId\":\"s_" + u + "\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}");
         }
+        stubOnlineBatchRedis(redis, values, uconns, connKv);
 
         // Oversized multi-byte UTF-8 text (> 16 KiB) to verify tail truncation + "..." prefix <= 16384 UTF-8 bytes.
         String longUtf8 = "中".repeat(6000) + "TAIL_MARKER_END";
@@ -164,6 +171,7 @@ class RunProgressLightPathTest {
     void gatewayForwardsRunProgressToCoreInternalEndpointWithoutDatabase() throws Exception {
         var seen = new CopyOnWriteArrayList<String>();
         var seenBodies = new CopyOnWriteArrayList<JsonNode>();
+        var delivered = new CountDownLatch(1);
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/internal/v2/core/host/run-progress", exchange -> {
             assertThat(exchange.getRequestHeaders().getFirst("X-Aichat-Internal")).isEqualTo("s3cr3t");
@@ -174,6 +182,7 @@ class RunProgressLightPathTest {
             exchange.sendResponseHeaders(200, resp.length);
             exchange.getResponseBody().write(resp);
             exchange.close();
+            delivered.countDown();
         });
         server.start();
         var channel = new EmbeddedChannel();
@@ -186,6 +195,7 @@ class RunProgressLightPathTest {
                     {"v":2,"type":"run.progress","payload":{"runId":"run_7","chunkSeq":2,"text":"step 2"}}
                     """);
             assertThat(routes.hostFrame(conn, frame)).isTrue();
+            assertThat(delivered.await(3, TimeUnit.SECONDS)).isTrue();
             assertThat(seen).containsExactly("/internal/v2/core/host/run-progress");
             assertThat(seenBodies.getFirst().at("/hostId").asText()).isEqualTo("h_1");
             assertThat(seenBodies.getFirst().at("/payload/runId").asText()).isEqualTo("run_7");
@@ -197,6 +207,7 @@ class RunProgressLightPathTest {
             var disabledRoutes = new ChatRoutes(mock(StringRedisTemplate.class), json, AichatRole.GATEWAY,
                     null, "gw-1", "s3cr3t", endpoint, 2500L, false);
             assertThat(disabledRoutes.hostFrame(conn, frame)).isTrue();
+            Thread.sleep(50);
             assertThat(seen).isEmpty();
         } finally {
             server.stop(0);
@@ -234,9 +245,9 @@ class RunProgressLightPathTest {
         var roomMembers = mock(RoomMembersCache.class);
         when(roomMembers.activeHumans("r_grp")).thenReturn(List.of(
                 new RoomMembersCache.Member("u_trigger", "1", BigInteger.ZERO)));
-        when(sets.members("aichat:v2:uconns:u_trigger")).thenReturn(Set.of("ce_u"));
-        when(values.multiGet(List.of("aichat:v2:conn:u_trigger:ce_u"))).thenReturn(List.of(
-                "{\"sessionId\":\"s_u\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
+        stubOnlineBatchRedis(redis, values,
+                Map.of("aichat:v2:uconns:u_trigger", Set.of("ce_u")),
+                Map.of("aichat:v2:conn:u_trigger:ce_u", "{\"sessionId\":\"s_u\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
 
         var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
         var coreRoutes = spy(new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class),
@@ -249,6 +260,7 @@ class RunProgressLightPathTest {
         var internalCore = new InternalCoreController(coreRoutes, tasks, mock(Hosts.class));
 
         // 1. Gateway -> HTTP /internal/v2/core/host/run-progress -> InternalCoreController.runProgress -> BotTasks.progress.
+        var handled = new CountDownLatch(1);
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/internal/v2/core/host/run-progress", exchange -> {
             JsonNode body = json.readTree(exchange.getRequestBody().readAllBytes());
@@ -260,6 +272,7 @@ class RunProgressLightPathTest {
             exchange.sendResponseHeaders(200, bytes.length);
             exchange.getResponseBody().write(bytes);
             exchange.close();
+            handled.countDown();
         });
         server.start();
         var channel = new EmbeddedChannel();
@@ -271,6 +284,7 @@ class RunProgressLightPathTest {
                     "payload", fields("runId", "run_1", "chunkSeq", 1, "text", "", "phase", phase)));
 
             assertThat(gwRoutes.hostFrame(hostConn, frame)).isTrue();
+            assertThat(handled.await(3, TimeUnit.SECONDS)).isTrue();
 
             var batchesCaptor = org.mockito.ArgumentCaptor.forClass(Map.class);
             verify(coreRoutes, times(1)).dispatch(batchesCaptor.capture());
@@ -331,9 +345,9 @@ class RunProgressLightPathTest {
         var roomMembers = mock(RoomMembersCache.class);
         when(roomMembers.activeHumans("r_grp")).thenReturn(List.of(
                 new RoomMembersCache.Member("u_trigger", "1", BigInteger.ZERO)));
-        when(sets.members("aichat:v2:uconns:u_trigger")).thenReturn(Set.of("ce_u"));
-        when(values.multiGet(List.of("aichat:v2:conn:u_trigger:ce_u"))).thenReturn(List.of(
-                "{\"sessionId\":\"s_u\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
+        stubOnlineBatchRedis(redis, values,
+                Map.of("aichat:v2:uconns:u_trigger", Set.of("ce_u")),
+                Map.of("aichat:v2:conn:u_trigger:ce_u", "{\"sessionId\":\"s_u\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
 
         var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
         var routes = spy(new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class),
@@ -363,5 +377,33 @@ class RunProgressLightPathTest {
         assertThat(fieldNames).containsExactlyInAnyOrder("roomId", "triggerMessageId", "botId", "chunkSeq", "text");
         assertThat(outPayload.path("text").asText()).isEqualTo("hello world");
         assertThat(outPayload.has("phase")).isFalse();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void stubOnlineBatchRedis(StringRedisTemplate redis, ValueOperations<String, String> values,
+                                             Map<String, Set<String>> uconns, Map<String, String> connKv) {
+        when(redis.executePipelined(any(SessionCallback.class))).thenAnswer(inv -> {
+            SessionCallback<?> cb = inv.getArgument(0);
+            List<Object> results = new ArrayList<>();
+            RedisOperations<String, String> ops = mock(RedisOperations.class);
+            SetOperations<String, String> pipeSets = mock(SetOperations.class);
+            when(ops.opsForSet()).thenReturn(pipeSets);
+            when(pipeSets.members(anyString())).thenAnswer(m -> {
+                results.add(uconns.getOrDefault(m.getArgument(0), Set.of()));
+                return null;
+            });
+            when(pipeSets.remove(anyString(), any(Object[].class))).thenAnswer(m -> {
+                results.add(1L);
+                return null;
+            });
+            cb.execute(ops);
+            return results;
+        });
+        when(values.multiGet(anyCollection())).thenAnswer(inv -> {
+            Collection<String> keys = inv.getArgument(0);
+            List<String> out = new ArrayList<>();
+            for (String k : keys) out.add(connKv.get(k));
+            return out;
+        });
     }
 }

@@ -385,8 +385,8 @@ class HostBotProactiveSendTest {
                 json.valueToTree(fields("text", "hi", "inReplyTo", null)), request));
         when(window.read(new MessageWindow.Range("r_dir", BigInteger.ZERO, BigInteger.TEN, 0)))
                 .thenReturn(List.of());
-        when(db.queryForList(contains("FROM chat_message WHERE room_id=? AND id=?"),
-                eq(String.class), eq("r_dir"), eq("m_missing"), eq(BigInteger.ZERO), eq(BigInteger.TEN)))
+        when(db.queryForList(contains("FROM chat_message WHERE id=? AND room_id=?"),
+                eq(BigInteger.class), eq("m_missing"), eq("r_dir")))
                 .thenReturn(List.of());
         assertProblem(400, "INVALID_ARGUMENT", () -> controller.sendMessage("bot_1", "r_dir",
                 json.valueToTree(fields("text", "hi", "inReplyTo", "m_missing")), request));
@@ -404,8 +404,11 @@ class HostBotProactiveSendTest {
                 .thenReturn(List.of(mdRow, pngRow));
         when(db.update(contains("SET state='BOUND'"), any(Object[].class))).thenReturn(1);
 
-        // Valid inReplyTo in Redis window.
-        ObjectNode targetMsg = json.createObjectNode().put("messageId", "m_prev");
+        // Valid unarchived inReplyTo in Redis window (DB point lookup misses, falls back to Redis).
+        when(db.queryForList(contains("FROM chat_message WHERE id=? AND room_id=?"),
+                eq(BigInteger.class), eq("m_prev"), eq("r_dir")))
+                .thenReturn(List.of());
+        ObjectNode targetMsg = json.createObjectNode().put("messageId", "m_prev").put("seq", "5");
         when(window.read(new MessageWindow.Range("r_dir", BigInteger.ZERO, BigInteger.TEN, 0)))
                 .thenReturn(List.of(targetMsg));
 
@@ -543,19 +546,24 @@ class HostBotProactiveSendTest {
         verify(db, never()).update(contains("SET state='BOUND'"), any(Object[].class));
         verifyNoInteractions(window);
 
-        // 4. Pure-text fast path keeps zero transaction and single requireActiveBot/access check (no duplicate queries).
+        // 4. Pure-text fast path keeps zero transaction, skips SELECT UTC_TIMESTAMP(3), uses commitTransient (write + publish),
+        //    and single requireActiveBot/access check (no duplicate queries).
         clearInvocations(storage, txManager, db, window);
         stubActiveBot("h_1", "bot_1", "u_owner", "PUBLIC");
         stubAccess("bot_1", "r_text_fast", "GROUP", "BOT", false, null, null, 0L, 10L, false);
+        when(window.publish(eq("r_text_fast"), anyMap(), isNull(), eq(false))).thenReturn(true);
         var textResp = controller.sendMessage("bot_1", "r_text_fast",
                 json.valueToTree(fields("text", "fast plain text")), request);
         assertThat(textResp.getStatusCode().value()).isEqualTo(201);
         assertThat(textResp.getBody()).containsOnlyKeys("roomId", "messageId", "seq", "triggeredBots");
         assertThat(textResp.getBody().get("triggeredBots")).isEqualTo(List.of());
         verifyNoInteractions(txManager);
+        verify(db, never()).queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
         verify(db, times(1)).queryForList(contains("FROM bot b JOIN account a"), eq("bot_1"), eq("h_1"));
         verify(db, times(1)).query(contains("JOIN room_member m"), any(RowMapper.class), eq("bot_1"), eq("r_text_fast"));
-        verify(window, times(1)).stage(eq("r_text_fast"), eq(BigInteger.valueOf(42)), anyMap(), isNull(), eq(false));
+        verify(window, times(1)).write(eq("r_text_fast"), eq(BigInteger.valueOf(42)), anyMap(), isNull());
+        verify(window, times(1)).publish(eq("r_text_fast"), anyMap(), isNull(), eq(false));
+        verify(window, never()).stage(anyString(), any(), anyMap(), any(), anyBoolean());
     }
 
     @Test

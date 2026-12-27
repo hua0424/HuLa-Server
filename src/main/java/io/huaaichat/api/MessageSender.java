@@ -11,12 +11,19 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static io.huaaichat.api.ChatApi.*;
 
 /**
  * Reusable room message send core converged by actorId + senderType (decoupled from HumanSession),
  * shared by DirectRoomsController (HUMAN), BotTasks.finish() (BOT, #625), and proactive Bot sends (#614).
+ *
+ * Exposes two distinct commit semantics:
+ * - {@link #commitTransient}: zero-MySQL-write path (plain human text without triggers, proactive Bot text without attachments/triggers).
+ *   Checks synchronous MQ publish result; cleans up Redis slot/index (and optional receipt) on failure and throws 503.
+ * - {@link #commitInTransaction}: DB-side-effect path (attachments, BotTasks.finish, @Bot triggers).
+ *   Preserves short-tx binding, beforeStage hook registration order, rollback cleanup, and post-commit publish.
  */
 @Component
 @ConditionalOnRole(AichatRole.CORE)
@@ -55,66 +62,79 @@ class MessageSender {
         return attachments.verifyAndStage(attachmentIds, rolesByAttachmentId, roomId, actorId, uploaderMemberEpoch);
     }
 
-    SentMessage commitMessage(String roomId, String actorId, String senderType, BigInteger uploaderMemberEpoch,
-                              String text, List<AttachmentService.StagedAttachment> stagedAttachments,
-                              List<String> mentions, String inReplyTo, String clientMessageId,
-                              String sourceRunId, boolean hasTasks, BigInteger fallbackLastSeq,
-                              boolean stageInTransaction) {
-        return commitMessage(roomId, actorId, senderType, uploaderMemberEpoch, text, stagedAttachments,
-                mentions, inReplyTo, clientMessageId, sourceRunId, hasTasks, fallbackLastSeq,
-                stageInTransaction, null);
+    SentMessage commitTransient(SendCommand command) {
+        return commitTransient(command, null);
     }
 
-    SentMessage commitMessage(String roomId, String actorId, String senderType, BigInteger uploaderMemberEpoch,
-                              String text, List<AttachmentService.StagedAttachment> stagedAttachments,
-                              List<String> mentions, String inReplyTo, String clientMessageId,
-                              String sourceRunId, boolean hasTasks, BigInteger fallbackLastSeq,
-                              boolean stageInTransaction, java.util.function.Consumer<SentMessage> beforeStage) {
-        BigInteger seq = allocateSeq(roomId, fallbackLastSeq);
-        String messageId = id("m_");
-        Timestamp committedTs;
-        String committedIso;
-        if (stageInTransaction) {
-            committedTs = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
-            committedIso = DirectRoomsController.time(committedTs);
-        } else {
-            Instant now = Instant.now();
-            committedTs = Timestamp.from(now);
-            committedIso = HumanSession.time(now);
+    SentMessage commitTransient(SendCommand command, Runnable onDeliveryFailure) {
+        if (!command.stagedAttachments().isEmpty()) {
+            throw new IllegalArgumentException("Transient send cannot bind attachments");
         }
+        BigInteger seq = allocateSeq(command.roomId(), command.fallbackLastSeq());
+        Instant now = Instant.now();
+        SentMessage sent = buildMessage(command, seq, List.of(), Timestamp.from(now), HumanSession.time(now));
+        window.write(command.roomId(), seq, sent.message(), command.sourceRunId());
+        boolean published = window.publish(command.roomId(), sent.message(), command.sourceRunId(), command.hasTasks());
+        if (!published) {
+            window.deleteSlot(command.roomId(), seq);
+            if (onDeliveryFailure != null) {
+                onDeliveryFailure.run();
+            }
+            throw problem(503, "MESSAGE_DELIVERY_UNAVAILABLE");
+        }
+        return sent;
+    }
+
+    SentMessage commitInTransaction(SendCommand command) {
+        return commitInTransaction(command, null);
+    }
+
+    SentMessage commitInTransaction(SendCommand command, Consumer<SentMessage> beforeStage) {
+        BigInteger seq = allocateSeq(command.roomId(), command.fallbackLastSeq());
+        String messageId = id("m_");
+        Timestamp committedTs = db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class);
+        String committedIso = RoomAccessPolicy.time(committedTs);
 
         List<MessageBody.AttachmentMeta> bound = List.of();
-        if (stagedAttachments != null && !stagedAttachments.isEmpty()) {
+        if (!command.stagedAttachments().isEmpty()) {
             if (attachments == null) {
                 throw problem(503, "ATTACHMENT_UNAVAILABLE");
             }
-            bound = attachments.bindStaged(stagedAttachments, roomId, actorId, uploaderMemberEpoch,
-                    messageId, seq, committedTs);
+            bound = attachments.bindStaged(command.stagedAttachments(), command.roomId(), command.actorId(),
+                    command.uploaderMemberEpoch(), messageId, seq, committedTs);
         }
 
-        MessageBody.Built built = MessageBody.build(text, bound);
-        Map<String, Object> message = fields(
-                "messageId", messageId,
-                "seq", seq.toString(),
-                "senderId", actorId,
-                "senderType", senderType,
-                "kind", built.kind(),
-                "body", built.body(),
-                "mentions", mentions == null ? List.of() : mentions,
-                "inReplyTo", inReplyTo,
-                "committedAt", committedIso);
-        if (clientMessageId != null) {
-            message.put("clientMessageId", clientMessageId);
-        }
-
-        var sent = new SentMessage(messageId, seq, built.kind(), built.body(), message, committedIso, committedTs);
+        SentMessage sent = buildMessage(command, messageId, seq, bound, committedTs, committedIso);
         if (beforeStage != null) {
             beforeStage.accept(sent);
         }
-        if (stageInTransaction) {
-            window.stage(roomId, seq, message, sourceRunId, hasTasks);
-        }
+        window.stage(command.roomId(), seq, sent.message(), command.sourceRunId(), command.hasTasks());
         return sent;
+    }
+
+    private SentMessage buildMessage(SendCommand command, BigInteger seq, List<MessageBody.AttachmentMeta> bound,
+                                     Timestamp committedTs, String committedIso) {
+        return buildMessage(command, id("m_"), seq, bound, committedTs, committedIso);
+    }
+
+    private SentMessage buildMessage(SendCommand command, String messageId, BigInteger seq,
+                                     List<MessageBody.AttachmentMeta> bound,
+                                     Timestamp committedTs, String committedIso) {
+        MessageBody.Built built = MessageBody.build(command.text(), bound);
+        Map<String, Object> message = fields(
+                "messageId", messageId,
+                "seq", seq.toString(),
+                "senderId", command.actorId(),
+                "senderType", command.senderType(),
+                "kind", built.kind(),
+                "body", built.body(),
+                "mentions", command.mentions(),
+                "inReplyTo", command.inReplyTo(),
+                "committedAt", committedIso);
+        if (command.clientMessageId() != null) {
+            message.put("clientMessageId", command.clientMessageId());
+        }
+        return new SentMessage(messageId, seq, built.kind(), built.body(), message, committedIso, committedTs);
     }
 
     BigInteger allocateSeq(String roomId, BigInteger fallbackLastSeq) {

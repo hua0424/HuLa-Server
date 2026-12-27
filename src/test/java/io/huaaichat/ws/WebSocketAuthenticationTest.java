@@ -9,6 +9,12 @@ import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
@@ -48,6 +54,75 @@ class WebSocketAuthenticationTest {
             }
         } finally {
             channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void wsAuthAndHostFrameExecuteOnVirtualThreadsAndCleanupOnConcurrentClose() throws Exception {
+        var json = new ObjectMapper();
+        var routes = mock(ChatRoutes.class);
+        doAnswer(invocation -> {
+            Channel channel = invocation.getArgument(0);
+            var frame = json.createObjectNode().put("v", 2).put("type", (String) invocation.getArgument(1));
+            frame.set("payload", json.valueToTree(invocation.getArgument(2)));
+            channel.writeAndFlush(new TextWebSocketFrame(json.writeValueAsString(frame)));
+            return null;
+        }).when(routes).write(any(), anyString(), any());
+        var listener = new WebSocketListener(0, routes, json);
+        var vtWorkers = Executors.newVirtualThreadPerTaskExecutor();
+        ReflectionTestUtils.setField(listener, "wsWorkers", vtWorkers);
+        try {
+            // 1. Host ws.auth + hostFrame both run on Java 21 virtual threads.
+            var authOnVirtual = new AtomicBoolean(false);
+            var hostFrameOnVirtual = new AtomicBoolean(false);
+            var authDone = new CountDownLatch(1);
+            var hostFrameDone = new CountDownLatch(1);
+            var hostCh = new EmbeddedChannel(listener.new Authentication("/ws/host", null));
+            var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_h1", hostCh);
+            when(routes.authenticate(eq("t_host"), isNull(), eq(hostCh), eq("host"))).thenAnswer(inv -> {
+                authOnVirtual.set(Thread.currentThread().isVirtual());
+                return hostConn;
+            });
+            doAnswer(inv -> {
+                authDone.countDown();
+                return null;
+            }).when(routes).ready(hostConn);
+            when(routes.hostFrame(eq(hostConn), any())).thenAnswer(inv -> {
+                hostFrameOnVirtual.set(Thread.currentThread().isVirtual());
+                hostFrameDone.countDown();
+                return true;
+            });
+            hostCh.pipeline().fireUserEventTriggered(new WebSocketServerProtocolHandler.HandshakeComplete(
+                    "/ws/host", new DefaultHttpHeaders(), null));
+            hostCh.writeInbound(new TextWebSocketFrame("{\"v\":2,\"type\":\"ws.auth\",\"payload\":{\"ticket\":\"t_host\"}}"));
+            assertThat(authDone.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(authOnVirtual.get()).isTrue();
+            hostCh.runPendingTasks();
+
+            hostCh.writeInbound(new TextWebSocketFrame("{\"v\":2,\"type\":\"run.heartbeat\",\"payload\":{\"runId\":\"r1\"}}"));
+            assertThat(hostFrameDone.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(hostFrameOnVirtual.get()).isTrue();
+            hostCh.finishAndReleaseAll();
+
+            // 2. Channel closes while ws.auth is in flight -> listener cleans up conn so no route leaks.
+            var authEntered = new CountDownLatch(1);
+            var releaseAuth = new CountDownLatch(1);
+            var closingCh = new EmbeddedChannel(listener.new Authentication("/ws/chat", null));
+            var chatConn = new ChatRoutes.Connection("u_1", "s_1", "WINDOWS", "ce_u1", closingCh);
+            when(routes.authenticate(eq("t_close"), isNull(), eq(closingCh))).thenAnswer(inv -> {
+                authEntered.countDown();
+                releaseAuth.await(2, TimeUnit.SECONDS);
+                return chatConn;
+            });
+            closingCh.pipeline().fireUserEventTriggered(new WebSocketServerProtocolHandler.HandshakeComplete(
+                    "/ws/chat", new DefaultHttpHeaders(), null));
+            closingCh.writeInbound(new TextWebSocketFrame("{\"v\":2,\"type\":\"ws.auth\",\"payload\":{\"ticket\":\"t_close\"}}"));
+            assertThat(authEntered.await(2, TimeUnit.SECONDS)).isTrue();
+            closingCh.close().syncUninterruptibly();
+            releaseAuth.countDown();
+            verify(routes, timeout(2000)).remove(chatConn);
+        } finally {
+            vtWorkers.shutdownNow();
         }
     }
 }

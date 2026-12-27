@@ -428,10 +428,13 @@ class BotAdmissionDatabaseTest {
                 SELECT payload_json FROM outbox_event WHERE sharding_key=? AND tag='bot.task.changed'
                 AND JSON_UNQUOTE(JSON_EXTRACT(payload_json,'$.status'))='DONE'
                 """, String.class, room);
+        when(routes.onlineBatch(anyCollection())).thenReturn(Map.of(
+                owner, Map.of("ce_owner", json.valueToTree(fields("sessionId", "o", "podUid", "gw-1"))),
+                sender, Map.of("ce_sender", json.valueToTree(fields("sessionId", "m", "podUid", "gw-1")))));
         tasks.deliverStatus("event", outbox.parse(event), new HashMap<>());
-        verify(routes, times(group ? 1 : 0)).deliver(any(), eq(owner), any(), eq("chat.run.status"),
+        verify(routes, times(group ? 1 : 0)).deliverToRoutes(any(), eq(owner), anyMap(), any(), eq("chat.run.status"),
                 argThat(data -> "DONE".equals(data.path("state").asText())), any());
-        verify(routes, times(group ? 0 : 1)).deliver(any(), eq(sender), any(), eq("chat.task.updated"), any(), any());
+        verify(routes, times(group ? 0 : 1)).deliverToRoutes(any(), eq(sender), anyMap(), any(), eq("chat.task.updated"), any(), any());
     }
 
     @Test void offKeepsManagementLoginHistoryAndRoomCreation() {

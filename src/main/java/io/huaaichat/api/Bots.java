@@ -154,7 +154,7 @@ class Bots {
                 ORDER BY f.created_at DESC,a.id ASC
                 """, botId, botId, botId, owner).stream()
                 .map(row -> fields("user", AccountController.publicUser(row),
-                        "createdAt", DirectRoomsController.time(row.get("created_at"))))
+                        "createdAt", RoomAccessPolicy.time(row.get("created_at"))))
                 .toList();
         var groupList = db.queryForList("""
                 SELECT r.id AS room_id,r.name,r.avatar_url,m.joined_at
@@ -164,7 +164,7 @@ class Bots {
                 """, botId).stream()
                 .map(row -> fields("roomId", row.get("room_id"), "name", row.get("name"),
                         "avatarUrl", row.get("avatar_url"),
-                        "joinedAt", DirectRoomsController.time(row.get("joined_at"))))
+                        "joinedAt", RoomAccessPolicy.time(row.get("joined_at"))))
                 .toList();
         return fields("friends", friends, "groups", groupList);
     }
@@ -179,7 +179,7 @@ class Bots {
             return;
         }
         var member = db.queryForList("SELECT active FROM room_member WHERE room_id=? AND user_id=?", room, botId);
-        if (!member.isEmpty() && DirectRoomsController.bool(member.getFirst().get("active"))) {
+        if (!member.isEmpty() && RoomAccessPolicy.bool(member.getFirst().get("active"))) {
             groups.remove(room, botId, "MEMBER_REMOVED");
         }
     }

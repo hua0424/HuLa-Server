@@ -304,18 +304,24 @@ class GroupOwnerTransferAndDissolveDatabaseTest {
         // 4. Redis room:members cache was evicted after commit.
         assertNull(redis.opsForValue().get(RoomMembersCache.key(roomId)));
 
-        // 5. Outbox has ROOM_DISSOLVED for every snapshotted active human (owner, admin, member) and NOT for bot.
+        // 5. Outbox has 1 ROOM_DISSOLVED event carrying the pre-dissolve human recipients snapshot (owner, admin, member) and NOT bot.
         var outboxPayloads = db.queryForList("""
                 SELECT payload_json FROM outbox_event WHERE tag='rooms.changed' AND sharding_key=?
                 """, String.class, roomId);
+        int dissolvedEventCount = 0;
         Set<String> dissolvedRecipients = new HashSet<>();
         for (String raw : outboxPayloads) {
             JsonNode ev = json.readTree(raw);
             if ("ROOM_DISSOLVED".equals(ev.at("/frame/reason").asText())) {
+                dissolvedEventCount++;
+                assertEquals(roomId, ev.path("roomId").asText());
                 assertEquals(dissolvedVersion, ev.at("/frame/membershipVersion").asText());
-                dissolvedRecipients.add(ev.at("/actorId").asText());
+                for (JsonNode r : ev.path("recipients")) {
+                    dissolvedRecipients.add(r.asText());
+                }
             }
         }
+        assertEquals(1, dissolvedEventCount);
         assertEquals(Set.of(owner, admin, member), dissolvedRecipients);
 
         // 6. Dissolved group disappears from GET /rooms; invite / send / dissolve again return 404 ROOM_FORBIDDEN;

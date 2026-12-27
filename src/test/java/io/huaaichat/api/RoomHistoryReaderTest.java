@@ -163,10 +163,38 @@ class RoomHistoryReaderTest {
     }
 
     @Test
-    void findByIdChecksRedisFirstThenMySqlFallbackRespectsJoinAfterPreservesMentionsAndSanitizesBody() {
+    void findByIdChecksMySqlPrimaryKeyFirstThenRedisFallbackRespectsJoinAfterPreservesMentionsAndSanitizesBody() {
         stubAccess("bot_1", "r_1", 10L, 20L, false);
 
-        // 1. Redis hit -> skips DB, sanitizes sha256, keeps mentions, strips other sender clientMessageId.
+        // 1. MySQL primary-key point lookup hit -> skips Redis window completely, preserves mentions & sanitizes body.
+        var dbRow12 = dbRow("m_12", 12L, "bot_1", "BOT", "IMAGE",
+                "{\"attachmentId\":\"att_12\",\"fileName\":\"img.png\",\"contentType\":\"image/png\",\"byteSize\":55,\"sha256\":\"oldhash\"}",
+                "[\"u_alice\"]", "m_11", "cid_bot_12");
+        when(db.queryForList(contains("WHERE id=? AND room_id=?"), eq("m_12"), eq("r_1")))
+                .thenReturn(List.of(dbRow12));
+
+        ObjectNode foundDb = reader.findById("r_1", "bot_1", "m_12");
+        assertThat(foundDb).isNotNull();
+        assertThat(foundDb.path("messageId").asText()).isEqualTo("m_12");
+        assertThat(foundDb.path("seq").asText()).isEqualTo("12");
+        assertThat(foundDb.path("mentions")).hasSize(1);
+        assertThat(foundDb.path("mentions").get(0).asText()).isEqualTo("u_alice");
+        assertThat(foundDb.path("inReplyTo").asText()).isEqualTo("m_11");
+        assertThat(foundDb.path("body").has("sha256")).isFalse();
+        assertThat(foundDb.path("clientMessageId").asText()).isEqualTo("cid_bot_12");
+        verify(window, never()).read(any(MessageWindow.Range.class));
+
+        // 2. Archived message before join_after_seq (MySQL hit with seq <= joinAfter) -> returns null immediately without scanning Redis!
+        var dbRow9 = dbRow("m_9", 9L, "u_alice", "HUMAN", "TEXT",
+                "{\"text\":\"secret pre-join\"}", "[]", null, null);
+        when(db.queryForList(contains("WHERE id=? AND room_id=?"), eq("m_9"), eq("r_1")))
+                .thenReturn(List.of(dbRow9));
+        assertThat(reader.findById("r_1", "bot_1", "m_9")).isNull();
+        verify(window, never()).read(any(MessageWindow.Range.class));
+
+        // 3. MySQL miss (unarchived hot message) -> falls back to Redis window, sanitizes sha256, keeps mentions, strips other sender clientMessageId.
+        when(db.queryForList(contains("WHERE id=? AND room_id=?"), eq("m_18"), eq("r_1")))
+                .thenReturn(List.of());
         ObjectNode redisHit = redisNode("m_18", "18", "u_alice", "HUMAN", "FILE",
                 "{\"attachmentId\":\"att_18\",\"fileName\":\"doc.pdf\",\"contentType\":\"application/pdf\",\"byteSize\":123,\"sha256\":\"abc\"}",
                 List.of("bot_1", "u_bob"), "cid_alice_18");
@@ -179,40 +207,14 @@ class RoomHistoryReaderTest {
         assertThat(foundRedis.path("mentions")).hasSize(2);
         assertThat(foundRedis.path("body").has("sha256")).isFalse();
         assertThat(foundRedis.has("clientMessageId")).isFalse();
-        verify(db, never()).queryForList(contains("WHERE room_id=? AND id=?"), any(Object[].class));
-
-        // 2. Redis miss -> MySQL fallback with seq > joinAfter AND seq <= last; preserves mentions & sanitizes body.
-        var dbRow12 = dbRow("m_12", 12L, "bot_1", "BOT", "IMAGE",
-                "{\"attachmentId\":\"att_12\",\"fileName\":\"img.png\",\"contentType\":\"image/png\",\"byteSize\":55,\"sha256\":\"oldhash\"}",
-                "[\"u_alice\"]", "m_11", "cid_bot_12");
-        when(db.queryForList(contains("WHERE room_id=? AND id=? AND seq>? AND seq<=?"),
-                eq("r_1"), eq("m_12"), eq(BigInteger.valueOf(10)), eq(BigInteger.valueOf(20))))
-                .thenReturn(List.of(dbRow12));
-
-        ObjectNode foundDb = reader.findById("r_1", "bot_1", "m_12");
-        assertThat(foundDb).isNotNull();
-        assertThat(foundDb.path("messageId").asText()).isEqualTo("m_12");
-        assertThat(foundDb.path("seq").asText()).isEqualTo("12");
-        assertThat(foundDb.path("mentions")).hasSize(1);
-        assertThat(foundDb.path("mentions").get(0).asText()).isEqualTo("u_alice");
-        assertThat(foundDb.path("inReplyTo").asText()).isEqualTo("m_11");
-        assertThat(foundDb.path("body").has("sha256")).isFalse();
-        assertThat(foundDb.path("clientMessageId").asText()).isEqualTo("cid_bot_12");
-
-        // 3. Message before join_after_seq (missing in Redis & filtered by seq > joinAfter in SQL) -> null.
-        when(db.queryForList(contains("WHERE room_id=? AND id=? AND seq>? AND seq<=?"),
-                eq("r_1"), eq("m_9"), eq(BigInteger.valueOf(10)), eq(BigInteger.valueOf(20))))
-                .thenReturn(List.of());
-        assertThat(reader.findById("r_1", "bot_1", "m_9")).isNull();
 
         // 4. Redis row with seq <= join_after_seq is rejected even if returned by a loose cache stub.
+        when(db.queryForList(contains("WHERE id=? AND room_id=?"), eq("m_10"), eq("r_1")))
+                .thenReturn(List.of());
         ObjectNode preJoinRedis = redisNode("m_10", "10", "u_alice", "HUMAN", "TEXT",
                 "{\"text\":\"secret pre-join\"}", List.of(), null);
         when(window.read(new MessageWindow.Range("r_1", BigInteger.valueOf(10), BigInteger.valueOf(20), 0)))
                 .thenReturn(List.of(preJoinRedis));
-        when(db.queryForList(contains("WHERE room_id=? AND id=? AND seq>? AND seq<=?"),
-                eq("r_1"), eq("m_10"), eq(BigInteger.valueOf(10)), eq(BigInteger.valueOf(20))))
-                .thenReturn(List.of());
         assertThat(reader.findById("r_1", "bot_1", "m_10")).isNull();
     }
 

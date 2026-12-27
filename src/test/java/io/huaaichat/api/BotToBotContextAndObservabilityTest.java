@@ -167,11 +167,15 @@ class BotToBotContextAndObservabilityTest {
                 new RoomMembersCache.Member("u_root", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_bot_b_owner", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_other", "1", BigInteger.ZERO)));
-        for (String user : List.of("u_root", "u_bot_b_owner", "u_other")) {
-            when(sets.members("aichat:v2:uconns:" + user)).thenReturn(Set.of("ce_" + user));
-            when(values.multiGet(List.of("aichat:v2:conn:" + user + ":ce_" + user))).thenReturn(List.of(
-                    "{\"sessionId\":\"s_" + user + "\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
-        }
+        when(redis.executePipelined(any(org.springframework.data.redis.core.SessionCallback.class)))
+                .thenReturn(List.of(Set.of("ce_u_root"), Set.of("ce_u_bot_b_owner"), Set.of("ce_u_other")));
+        when(values.multiGet(List.of(
+                "aichat:v2:conn:u_root:ce_u_root",
+                "aichat:v2:conn:u_bot_b_owner:ce_u_bot_b_owner",
+                "aichat:v2:conn:u_other:ce_u_other"))).thenReturn(List.of(
+                "{\"sessionId\":\"s_u_root\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}",
+                "{\"sessionId\":\"s_u_bot_b_owner\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}",
+                "{\"sessionId\":\"s_u_other\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
 
         Map<String, List<Map<String, Object>>> batches = new HashMap<>();
         tasks.deliverStatus("ev_1", json.valueToTree(fields("deliveryId", "del_down", "status", "DONE", "version", "3")), batches);
@@ -227,13 +231,11 @@ class BotToBotContextAndObservabilityTest {
         downstream.put("state_version", 2L);
         downstream.put("accepted_at", Timestamp.from(now));
 
-        // 1. Root human with join_after_seq=0 < message_seq=20 reads downstream task status via status().
+        // 1. Root human with join_after_seq=0 < message_seq=20 reads downstream task status via batched status().
         stubReadAccess(db, "u_root", "r_grp", 0L, 25L, now);
-        when(db.queryForList(contains("AND (trigger_user_id=? OR root_trigger_user_id=?)"),
-                eq("m_bot_a"), eq("r_grp"), eq("u_root"), eq("u_root")))
+        when(db.queryForList(contains("WHERE t.room_id=? AND t.message_id IN"),
+                eq("r_grp"), eq("m_bot_a"), eq(BigInteger.ZERO), eq("u_root"), eq("u_root")))
                 .thenReturn(List.of(downstream));
-        when(db.queryForObject(contains("SELECT EXISTS"), eq(Boolean.class), any(Object[].class)))
-                .thenReturn(true);
 
         var statusResp = tasks.status("r_grp", json.valueToTree(fields("messageIds", List.of("m_bot_a"))), reqRoot);
         var items = (List<Map<String, Object>>) statusResp.get("items");
@@ -243,6 +245,9 @@ class BotToBotContextAndObservabilityTest {
 
         // 2. Root human who rejoined with join_after_seq=20 >= message_seq=20 cannot see earlier downstream task.
         stubReadAccess(db, "u_root", "r_grp", 20L, 25L, now);
+        when(db.queryForList(contains("WHERE t.room_id=? AND t.message_id IN"),
+                eq("r_grp"), eq("m_bot_a"), eq(BigInteger.valueOf(20)), eq("u_root"), eq("u_root")))
+                .thenReturn(List.of());
         var rejoinedResp = tasks.status("r_grp", json.valueToTree(fields("messageIds", List.of("m_bot_a"))), reqRoot);
         assertThat((List<?>) rejoinedResp.get("items")).isEmpty();
 

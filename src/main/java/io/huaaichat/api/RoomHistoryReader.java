@@ -30,29 +30,42 @@ class RoomHistoryReader {
     private final Outbox outbox;
     private final MessageWindow window;
     private final RoomSequence roomSequence;
+    private final RoomAccessPolicy accessPolicy;
+
+    RoomHistoryReader(JdbcTemplate db, Outbox outbox, MessageWindow window, RoomSequence roomSequence) {
+        this(db, outbox, window, roomSequence, null);
+    }
 
     @Autowired
-    RoomHistoryReader(JdbcTemplate db, Outbox outbox, MessageWindow window, RoomSequence roomSequence) {
+    RoomHistoryReader(JdbcTemplate db, Outbox outbox, MessageWindow window, RoomSequence roomSequence,
+                      RoomAccessPolicy accessPolicy) {
         this.db = db;
         this.outbox = outbox;
         this.window = window;
         this.roomSequence = roomSequence;
+        this.accessPolicy = accessPolicy;
     }
 
-    record BeforePage(String roomId, DirectRoomsController.Access access, List<ObjectNode> messages,
+    private RoomAccess access(String roomId, String actor) {
+        return accessPolicy != null
+                ? accessPolicy.access(roomId, actor, false, false)
+                : RoomAccessPolicy.access(db, roomSequence, roomId, actor, false, false);
+    }
+
+    record BeforePage(String roomId, RoomAccess access, List<ObjectNode> messages,
                       String historyStartSeq, boolean hasMore, String nextBeforeSeq) {}
 
-    record AfterPage(String roomId, DirectRoomsController.Access access, List<ObjectNode> messages,
+    record AfterPage(String roomId, RoomAccess access, List<ObjectNode> messages,
                      boolean hasMore, String nextAfterSeq) {}
 
     BeforePage pageBefore(String room, String actor, String beforeSeq, int limit) {
         limit(limit, 50);
         String roomId = identifier(room);
-        DirectRoomsController.Access access = DirectRoomsController.access(db, roomSequence, roomId, actor, false, false);
+        RoomAccess access = access(roomId, actor);
         BigInteger upper = beforeSeq == null || beforeSeq.isEmpty()
                 ? access.last()
                 : access.last().min(sequence(beforeSeq).subtract(BigInteger.ONE));
-        var redisRows = window.read(new MessageWindow.Range(roomId, access.joinAfter(), upper, 0));
+        var redisRows = window.read(new MessageWindow.Range(roomId, access.joinAfter(), upper, limit + 1));
         boolean coveredToJoinAfter = upper.compareTo(access.joinAfter()) <= 0
                 || isContiguousDownTo(redisRows, upper, access.joinAfter().add(BigInteger.ONE));
         boolean fellBackToDb = false;
@@ -78,7 +91,7 @@ class RoomHistoryReader {
         limit(limit, 50);
         String roomId = identifier(room);
         BigInteger requestedAfter = sequence(afterSeq);
-        DirectRoomsController.Access access = DirectRoomsController.access(db, roomSequence, roomId, actor, false, false);
+        RoomAccess access = access(roomId, actor);
         BigInteger effectiveAfter = requestedAfter.max(access.joinAfter());
         if (effectiveAfter.compareTo(access.last()) >= 0) {
             return new AfterPage(roomId, access, List.of(), false, null);
@@ -101,8 +114,22 @@ class RoomHistoryReader {
     ObjectNode findById(String room, String actor, String messageId) {
         String roomId = identifier(room);
         String msgId = identifier(messageId);
-        DirectRoomsController.Access access = DirectRoomsController.access(db, roomSequence, roomId, actor, false, false);
+        RoomAccess access = access(roomId, actor);
         if (access.last().compareTo(access.joinAfter()) <= 0) {
+            return null;
+        }
+        var dbRows = db.queryForList("""
+                SELECT id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
+                  in_reply_to,source_run_id,client_message_id,committed_at
+                FROM chat_message
+                WHERE id=? AND room_id=?
+                """, msgId, roomId);
+        if (!dbRows.isEmpty()) {
+            var row = dbRows.getFirst();
+            BigInteger seq = sequence(row.get("seq").toString());
+            if (seq.compareTo(access.joinAfter()) > 0 && seq.compareTo(access.last()) <= 0) {
+                return projectForActor(toMessageNode(row), actor);
+            }
             return null;
         }
         var redisRows = window.read(new MessageWindow.Range(roomId, access.joinAfter(), access.last(), 0));
@@ -114,16 +141,7 @@ class RoomHistoryReader {
                 }
             }
         }
-        var dbRows = db.queryForList("""
-                SELECT id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
-                  in_reply_to,source_run_id,client_message_id,committed_at
-                FROM chat_message
-                WHERE room_id=? AND id=? AND seq>? AND seq<=?
-                """, roomId, msgId, access.joinAfter(), access.last());
-        if (dbRows.isEmpty()) {
-            return null;
-        }
-        return projectForActor(toMessageNode(dbRows.getFirst()), actor);
+        return null;
     }
 
     private List<ObjectNode> loadArchivedBefore(String room, BigInteger joinAfter,
@@ -172,7 +190,7 @@ class RoomHistoryReader {
         String inReplyTo = (String) row.get("in_reply_to");
         if (inReplyTo != null) node.put("inReplyTo", inReplyTo);
         else node.putNull("inReplyTo");
-        node.put("committedAt", DirectRoomsController.time(row.get("committed_at")));
+        node.put("committedAt", RoomAccessPolicy.time(row.get("committed_at")));
         String clientMsgId = (String) row.get("client_message_id");
         if (clientMsgId != null) node.put("clientMessageId", clientMsgId);
         return node;

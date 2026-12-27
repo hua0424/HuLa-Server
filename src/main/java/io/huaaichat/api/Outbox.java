@@ -3,6 +3,7 @@ package io.huaaichat.api;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
 import org.slf4j.MDC;
@@ -69,6 +70,14 @@ class Outbox {
         } catch (JsonProcessingException failure) {
             throw new IllegalStateException(failure);
         }
+    }
+
+    ObjectNode createObjectNode() {
+        return json.createObjectNode();
+    }
+
+    JsonNode toTree(Object value) {
+        return json.valueToTree(value);
     }
 
     record Committed(String id, String tag, String scope, String requestId) {}

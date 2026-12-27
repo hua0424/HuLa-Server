@@ -57,19 +57,25 @@ class RealtimeDeliveryTest {
         var relay = new OutboxRelayJob(db, mock(ChatRoutes.class), outbox, "namesrv:9876", "events", "group", "b");
         var producer = mock(DefaultMQProducer.class);
         ReflectionTestUtils.setField(relay, "producer", producer);
-        when(db.queryForList(contains("lease_until<=UTC_TIMESTAMP(3)"), eq(Long.class))).thenReturn(List.of(42L));
-        when(db.update(contains("status='CLAIMED',claim_token=?"), anyString(), eq(42L))).thenReturn(1);
-        when(db.queryForMap(contains("payload_json"), eq(42L))).thenReturn(Map.of("event_id", "ev_1",
-                "topic", "events", "tag", "rooms.changed", "payload_json", "{}", "retry_count", 0));
+        when(db.queryForList(contains("status='PENDING' AND next_retry_at<=UTC_TIMESTAMP(3)"), eq(Long.class), anyInt()))
+                .thenReturn(List.of());
+        when(db.queryForList(contains("status='CLAIMED' AND lease_until<=UTC_TIMESTAMP(3)"), eq(Long.class), anyInt()))
+                .thenReturn(List.of(42L));
+        when(db.update(contains("status='CLAIMED',claim_token=?"), any(Object[].class))).thenReturn(1);
+        when(db.queryForList(contains("payload_json"), any(Object[].class))).thenReturn(List.of(Map.of(
+                "id", 42L, "event_id", "ev_1", "topic", "events", "tag", "rooms.changed",
+                "payload_json", "{}", "retry_count", 0)));
         var ack = new SendResult(SendStatus.SEND_OK, "mq-1", "offset-1", new MessageQueue("events", "test", 0), 0);
         when(producer.send(any(Message.class), eq(3000L))).thenReturn(ack);
 
         assertThat(relay.relay()).isTrue();
 
         var ordered = inOrder(db, producer);
-        var claim = org.mockito.ArgumentCaptor.forClass(String.class);
-        ordered.verify(db).update(contains("lease_until<=UTC_TIMESTAMP(3)"), claim.capture(), eq(42L));
+        var claimArgs = org.mockito.ArgumentCaptor.forClass(Object[].class);
+        ordered.verify(db).update(contains("status='CLAIMED',claim_token=?"), claimArgs.capture());
+        String claimToken = (String) claimArgs.getValue()[0];
+        assertThat(claimArgs.getValue()[1]).isEqualTo(42L);
         ordered.verify(producer).send(argThat((Message message) -> message.getKeys().equals("ev_1")), eq(3000L));
-        ordered.verify(db).update(contains("status='PUBLISHED',payload_json=NULL"), eq(42L), eq(claim.getValue()));
+        ordered.verify(db).update(contains("status='PUBLISHED',payload_json=NULL"), eq(42L), eq(claimToken));
     }
 }

@@ -65,7 +65,7 @@ class NotificationsController {
         if (rows.size() > limit) {
             var last = page.getLast();
             next = last.get("id").toString();
-            if (newer) next = Cursor.encode(actor, DirectRoomsController.time(last.get("created_at")), next);
+            if (newer) next = Cursor.encode(actor, RoomAccessPolicy.time(last.get("created_at")), next);
         }
         return fields("items", page.stream().map(this::projection).toList(), "nextCursor", next);
     }
@@ -73,8 +73,8 @@ class NotificationsController {
     private Map<String, Object> projection(Map<String, Object> row) {
         var item = fields("notificationId", row.get("id"), "kind", row.get("kind"),
                 "subjectId", row.get("subject_id"), "actorId", row.get("actor_id"), "status", row.get("status"),
-                "version", row.get("version").toString(), "createdAt", DirectRoomsController.time(row.get("created_at")),
-                "seenAt", row.get("seen_at") == null ? null : DirectRoomsController.time(row.get("seen_at")));
+                "version", row.get("version").toString(), "createdAt", RoomAccessPolicy.time(row.get("created_at")),
+                "seenAt", row.get("seen_at") == null ? null : RoomAccessPolicy.time(row.get("seen_at")));
         if ("ROOM_INVITE".equals(row.get("kind"))) item.put("roomId", row.get("room_id"));
         Object rawPayload = row.get("payload_json");
         if (rawPayload instanceof String text && !text.isBlank()) {
@@ -123,7 +123,7 @@ class NotificationsController {
         String version = row.get("version").toString();
         if (changed != 0) changes.notice(notice, actor, row.get("kind").toString(), row.get("status").toString(),
                 version, session.id());
-        return fields("notificationId", notice, "seenAt", DirectRoomsController.time(row.get("seen_at")),
+        return fields("notificationId", notice, "seenAt", RoomAccessPolicy.time(row.get("seen_at")),
                 "version", version);
     }
 }

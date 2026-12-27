@@ -16,7 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 
 import static io.huaaichat.api.ChatApi.*;
-import static io.huaaichat.api.DirectRoomsController.bool;
+import static io.huaaichat.api.RoomAccessPolicy.bool;
 
 @RestController
 @ConditionalOnRole(AichatRole.CORE)
@@ -111,7 +111,7 @@ class GroupRoomsController {
         limit(limit, 100);
         String roomId = identifier(room);
         String safeCursor = cursor == null || cursor.isEmpty() ? "" : identifier(cursor);
-        var access = DirectRoomsController.access(db, roomId, actor, false, false);
+        var access = RoomAccessPolicy.access(db, roomId, actor, false, false);
         Map<String, Object> meta = includeRoomMetaAndBotEnabled
                 ? db.queryForMap("SELECT room_type,name,avatar_url,owner_id,all_muted FROM room WHERE id=?", roomId)
                 : Map.of();
@@ -134,7 +134,7 @@ class GroupRoomsController {
             var item = fields("userId", row.get("id"), "role", row.get("role"),
                     "memberEpoch", row.get("member_epoch").toString(),
                     "nicknameInRoom", row.get("nickname_in_room"),
-                    "speakMutedUntil", DirectRoomsController.activeMuteUntil(row.get("speak_muted_until"), row.get("db_now")),
+                    "speakMutedUntil", RoomAccessPolicy.activeMuteUntil(row.get("speak_muted_until"), row.get("db_now")),
                     "user", AccountController.publicUser(row));
             if (includeRoomMetaAndBotEnabled && "BOT".equals(row.get("account_type"))) {
                 boolean botEnabled = row.get("bot_deleted_at") == null && bool(row.get("bot_enabled"));
@@ -164,8 +164,8 @@ class GroupRoomsController {
         group(room, false);
         String nickname = text(input, "nicknameInRoom", 64, true);
         if (nickname.isEmpty()) nickname = null;
-        var access = DirectRoomsController.access(db, room, actor, false, false);
-        DirectRoomsController.requireEpoch(input, access);
+        var access = RoomAccessPolicy.access(db, room, actor, false, false);
+        RoomAccessPolicy.requireEpoch(input, access);
         var previous = db.queryForList("""
                 SELECT nickname_in_room FROM room_member
                 WHERE room_id=? AND user_id=? AND active=1 AND member_epoch=? FOR UPDATE
@@ -297,8 +297,8 @@ class GroupRoomsController {
         String actor = sessions.require(request).userId();
         var group = group(room, true);
         if (actor.equals(group.get("owner_id"))) throw problem(409, "GROUP_OWNER_CANNOT_LEAVE");
-        var access = DirectRoomsController.access(db, room, actor, false, false);
-        DirectRoomsController.requireEpoch(input, access);
+        var access = RoomAccessPolicy.access(db, room, actor, false, false);
+        RoomAccessPolicy.requireEpoch(input, access);
         return fields("roomId", room, "active", false, "memberEpoch", access.epoch().toString(),
                 "membershipVersion", remove(room, actor, "MEMBER_LEFT"));
     }
@@ -388,7 +388,7 @@ class GroupRoomsController {
         String version = group.get("membership_version").toString();
         Object storedUntil = row.get("speak_muted_until");
         if (durationSeconds == null) {
-            if (!GroupPolicy.PERMANENT_MUTE_UNTIL.equals(DirectRoomsController.toUtcInstant(storedUntil))) {
+            if (!GroupPolicy.PERMANENT_MUTE_UNTIL.equals(RoomAccessPolicy.toUtcInstant(storedUntil))) {
                 db.update("""
                         UPDATE room_member SET speak_muted_until='9999-12-31 00:00:00.000',updated_at=UTC_TIMESTAMP(3)
                         WHERE room_id=? AND user_id=? AND active=1
@@ -409,7 +409,7 @@ class GroupRoomsController {
             version = changed(room, "ROOM_UPDATED", null);
         }
         return fields("roomId", room, "userId", target,
-                "speakMutedUntil", DirectRoomsController.nullableTime(storedUntil),
+                "speakMutedUntil", RoomAccessPolicy.nullableTime(storedUntil),
                 "membershipVersion", version);
     }
 
@@ -637,23 +637,20 @@ class GroupChanges {
     }
 
     void roomEvent(String room, String reason, String version, String departed) {
-        var targets = db.queryForList("""
-                SELECT m.user_id FROM room_member m JOIN account a ON a.id=m.user_id
-                WHERE m.room_id=? AND (m.active=1 OR m.user_id=?) AND a.account_type='HUMAN' AND a.status='ACTIVE'
-                ORDER BY m.user_id
-                """, String.class, room, departed);
-        roomEvent(room, reason, version, targets);
+        var frame = fields("roomId", room, "reason", reason);
+        if (version != null) frame.put("membershipVersion", version);
+        var event = fields("roomId", room, "frame", frame);
+        if (departed != null) {
+            event.put("extraRecipients", java.util.List.of(departed));
+        }
+        outbox.append("rooms.changed", room, event);
     }
 
     void roomEvent(String room, String reason, String version, java.util.List<String> targets) {
-        for (String target : targets) roomEvent(room, reason, version, target, null);
-    }
-
-    void roomEvent(String room, String reason, String version, String target, String session) {
         var frame = fields("roomId", room, "reason", reason);
         if (version != null) frame.put("membershipVersion", version);
-        var event = fields("actorId", target, "frame", frame);
-        if (session != null) event.put("sessionId", session);
+        var event = fields("roomId", room, "recipients",
+                targets == null ? java.util.List.of() : java.util.List.copyOf(targets), "frame", frame);
         outbox.append("rooms.changed", room, event);
     }
 
