@@ -3,6 +3,7 @@ package io.huaaichat.api;
 import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -20,6 +21,15 @@ import static io.huaaichat.api.ChatApi.sequence;
 class RoomSequence {
     static final String PREFIX = "aichat:v2:seq:";
     static final BigInteger INIT_JUMP = BigInteger.valueOf(1000);
+    private static final int MAX_INIT_ATTEMPTS = 5;
+    static final RedisScript<String> NEXT_SEQ = RedisScript.of("""
+            if redis.call('EXISTS', KEYS[1]) == 0 then
+              return '-1'
+            else
+              redis.call('INCR', KEYS[1])
+              return redis.call('GET', KEYS[1])
+            end
+            """, String.class);
 
     private final StringRedisTemplate redis;
     private final JdbcTemplate db;
@@ -35,7 +45,18 @@ class RoomSequence {
 
     BigInteger nextSeq(String roomId) {
         String seqKey = key(roomId);
-        if (!Boolean.TRUE.equals(MessageWindow.cached(() -> redis.hasKey(seqKey)))) {
+        List<String> keys = List.of(seqKey);
+        for (int attempt = 0; attempt < MAX_INIT_ATTEMPTS; attempt++) {
+            String raw = MessageWindow.cached(() -> redis.execute(NEXT_SEQ, keys));
+            if (raw == null || raw.isBlank()) {
+                throw problem(503, "MESSAGE_CACHE_UNAVAILABLE");
+            }
+            if (!"-1".equals(raw)) {
+                BigInteger allocated = sequence(raw);
+                if (allocated.signum() > 0) {
+                    return allocated;
+                }
+            }
             BigInteger maxSeq = db.queryForObject("""
                     SELECT GREATEST(
                       COALESCE((SELECT last_seq FROM room WHERE id = ?), 0),
@@ -47,11 +68,7 @@ class RoomSequence {
                     : BigInteger.ZERO;
             MessageWindow.cached(() -> redis.opsForValue().setIfAbsent(seqKey, initial.toString()));
         }
-        Long allocated = MessageWindow.cached(() -> redis.opsForValue().increment(seqKey));
-        if (allocated == null) {
-            throw problem(503, "MESSAGE_CACHE_UNAVAILABLE");
-        }
-        return BigInteger.valueOf(allocated);
+        throw problem(503, "MESSAGE_CACHE_UNAVAILABLE");
     }
 
     BigInteger effectiveLastSeq(String roomId, BigInteger dbLastSeq) {

@@ -99,6 +99,10 @@ class MixedMessageProtocolAndLimitTest {
                 new RoomMembersCache.Member("u_1", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_2", "1", BigInteger.ZERO)));
 
+        Map<String, JsonNode> u1Routes = Map.of("ce_u1", json.valueToTree(fields("sessionId", "s_1", "podUid", "gw-1")));
+        Map<String, JsonNode> u2Routes = Map.of("ce_u2", json.valueToTree(fields("sessionId", "s_2", "podUid", "gw-1")));
+        when(routes.onlineBatch(anyCollection())).thenReturn(Map.of("u_1", u1Routes, "u_2", u2Routes));
+
         var relay = new OutboxRelayJob(db, routes, outbox, roomMembers, "namesrv:9876", "events", "group", "core-1");
         ReflectionTestUtils.setField(relay, "tasks", tasks);
 
@@ -129,12 +133,12 @@ class MixedMessageProtocolAndLimitTest {
 
         // Both active humans received chat.message (sender keeps clientMessageId, receiver does not).
         var payloadCaptor = ArgumentCaptor.forClass(JsonNode.class);
-        verify(routes).deliver(eq("ev_mixed"), eq("u_1"), isNull(), eq("chat.message"), payloadCaptor.capture(), anyMap());
+        verify(routes).deliverToRoutes(eq("ev_mixed"), eq("u_1"), eq(u1Routes), isNull(), eq("chat.message"), payloadCaptor.capture(), anyMap());
         assertThat(payloadCaptor.getValue().at("/message/kind").asText()).isEqualTo("MIXED");
         assertThat(payloadCaptor.getValue().at("/message/body/attachments").size()).isEqualTo(2);
         assertThat(payloadCaptor.getValue().at("/message/clientMessageId").asText()).isEqualTo("cid_sender_only");
 
-        verify(routes).deliver(eq("ev_mixed"), eq("u_2"), isNull(), eq("chat.message"), payloadCaptor.capture(), anyMap());
+        verify(routes).deliverToRoutes(eq("ev_mixed"), eq("u_2"), eq(u2Routes), isNull(), eq("chat.message"), payloadCaptor.capture(), anyMap());
         assertThat(payloadCaptor.getValue().at("/message/clientMessageId").isMissingNode()).isTrue();
 
         verify(tasks).triggers(eq("ev_mixed"), argThat(n -> "MIXED".equals(n.path("kind").asText())), anyMap());

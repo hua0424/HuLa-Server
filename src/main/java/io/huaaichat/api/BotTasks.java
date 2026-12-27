@@ -11,7 +11,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.redis.core.RedisOperations;
+import org.springframework.data.redis.core.SessionCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -43,6 +46,11 @@ class BotTasks {
             "web", "fetch", "subagent", "mcp", "wait", "other");
     static final int PROGRESS_MAX_UTF8_BYTES = 16_384;
     private static final String PROGRESS_ELLIPSIS = "...";
+    static final RedisScript<Long> RENEW_RUN_HB = RedisScript.of("""
+            redis.call('HSET', KEYS[1], 'progressSeq', ARGV[3])
+            redis.call('HSET', KEYS[1], 'state', ARGV[1], 'lastHeartbeatAt', ARGV[2])
+            return redis.call('EXPIRE', KEYS[1], 86400)
+            """, Long.class);
     private final BotPolicy policy;
     private final JdbcTemplate db;
     private final ChatRoutes routes;
@@ -270,8 +278,14 @@ class BotTasks {
     }
 
     List<Map<String, Object>> deliveries(String message, String actor) {
-        return db.queryForList("SELECT * FROM bot_task WHERE message_id=? AND trigger_user_id=?", message, actor)
-                .stream().filter(this::allowed).map(this::view).toList();
+        var allowedTasks = db.queryForList("SELECT * FROM bot_task WHERE message_id=? AND trigger_user_id=?", message, actor)
+                .stream().filter(this::allowed).toList();
+        if (allowedTasks.isEmpty()) return List.of();
+        Map<String, String> heartbeats = batchHeartbeats(allowedTasks);
+        return allowedTasks.stream().map(t -> {
+            String runId = str(t, "run_id");
+            return view(t, runId == null ? null : heartbeats.get(runId));
+        }).toList();
     }
 
     void triggers(String eventId, JsonNode message, Map<String, List<Map<String, Object>>> batches) {
@@ -306,7 +320,7 @@ class BotTasks {
                             "modelId", instance.get("model_id"), "reasoningEffort", instance.get("reasoning_effort"),
                             "persona", instance.get("persona"), "contextGeneration", instance.get("context_generation").toString(),
                             "targetMemberEpoch", task.get("target_member_epoch").toString(),
-                            "handoverDeadline", DirectRoomsController.time(task.get("handover_deadline")),
+                            "handoverDeadline", RoomAccessPolicy.time(task.get("handover_deadline")),
                             "triggerUserId", task.get("trigger_user_id"), "message", view), batches);
         }
     }
@@ -317,7 +331,6 @@ class BotTasks {
         String target = identifier(data, "botId");
         var base = findDelivery(delivery);
         if (!lockTarget(base, conn.actor(), target) || !routes.currentHost(conn)) return receipt(delivery, target, null);
-        lockRoom(str(base, "room_id"));
         var task = find("delivery_id", delivery, true);
         if (!admitted(task)) return receipt(delivery, target, null);
         if (!canExecute(task)) {
@@ -395,34 +408,82 @@ class BotTasks {
                 task.get("target_member_epoch"), task.get("message_seq")));
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void heartbeat(ChatRoutes.Connection conn, JsonNode input) {
         String run = identifier(input, "runId");
+        String botId = identifier(input, "botId");
         String state = text(input, "state", 32, true);
         if (!Set.of("QUEUED", "RUNNING").contains(state)) return;
+        String progressSeq = sequence(input.path("progressSeq").asText()).toString();
+
         var base = find("run_id", run, false);
-        if (!lockTarget(base, conn.actor(), identifier(input, "botId"))) return;
-        if (!routes.currentHost(conn)) return;
-        lockRoom(str(base, "room_id"));
-        var task = find("run_id", run, true);
-        if (!RUNNING.contains(str(task, "state"))) return;
-        if (!canExecute(task)) {
-            reject(task);
+        if (base.isEmpty()
+                || !conn.actor().equals(base.get("host_id"))
+                || !botId.equals(base.get("target_bot_id"))) {
             return;
         }
-        if ("RUNNING".equals(state) && "QUEUED".equals(task.get("state"))) {
-            db.update("""
-                    UPDATE bot_task SET state='RUNNING',state_version=state_version+1,updated_at=UTC_TIMESTAMP(3)
-                    WHERE run_id=?
-                    """, run);
-            changed(find("run_id", run, false), null);
+        String currentState = str(base, "state");
+        if (!RUNNING.contains(currentState)) return;
+        var hostRow = hosts.route(conn.actor(), false);
+        if (!Hosts.enabled(hostRow)
+                || !conn.epoch().equals(hostRow.get("active_connection_epoch"))
+                || !routes.currentHost(conn)) {
+            return;
         }
-        redis.execute(org.springframework.data.redis.core.script.RedisScript.of("""
-                redis.call('HSET', KEYS[1], 'progressSeq', ARGV[3])
-                redis.call('HSET', KEYS[1], 'state', ARGV[1], 'lastHeartbeatAt', ARGV[2])
-                return redis.call('EXPIRE', KEYS[1], 86400)
-                """, Long.class), List.of("aichat:v2:runhb:" + run), state, HumanSession.time(Instant.now()),
-                sequence(input.path("progressSeq").asText()).toString());
+
+        boolean needsTransition = "RUNNING".equals(state) && "QUEUED".equals(currentState);
+        if (!needsTransition && canExecute(base)) {
+            renewRunHeartbeat(run, state, progressSeq);
+            return;
+        }
+
+        boolean transitioned = executeHeartbeatTransitionTx(() -> {
+            if (!lockTarget(base, conn.actor(), botId)) return false;
+            if (!routes.currentHost(conn)) return false;
+            var task = find("run_id", run, true);
+            if (!RUNNING.contains(str(task, "state"))) return false;
+            if (!canExecute(task)) {
+                reject(task);
+                return false;
+            }
+            if ("QUEUED".equals(task.get("state"))) {
+                db.update("""
+                        UPDATE bot_task SET state='RUNNING',state_version=state_version+1,updated_at=UTC_TIMESTAMP(3)
+                        WHERE run_id=?
+                        """, run);
+                changed(find("run_id", run, false), null);
+            }
+            return true;
+        });
+        if (transitioned) {
+            renewRunHeartbeatAfterCommit(run, state, progressSeq);
+        }
+    }
+
+    private boolean executeHeartbeatTransitionTx(Supplier<Boolean> action) {
+        if (transactions == null) {
+            return Boolean.TRUE.equals(action.get());
+        }
+        var tx = new TransactionTemplate(transactions);
+        tx.setIsolationLevel(Isolation.READ_COMMITTED.value());
+        return Boolean.TRUE.equals(tx.execute(status -> action.get()));
+    }
+
+    private void renewRunHeartbeatAfterCommit(String run, String state, String progressSeq) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    renewRunHeartbeat(run, state, progressSeq);
+                }
+            });
+        } else {
+            renewRunHeartbeat(run, state, progressSeq);
+        }
+    }
+
+    private void renewRunHeartbeat(String run, String state, String progressSeq) {
+        redis.execute(RENEW_RUN_HB, List.of("aichat:v2:runhb:" + run),
+                state, HumanSession.time(Instant.now()), progressSeq);
     }
 
     // Best-effort zero-write-transaction light path for low-frequency run.progress snapshots.
@@ -484,14 +545,16 @@ class BotTasks {
         if (phase != null) {
             data.put("phase", phase);
         }
-        JsonNode payload = outbox.parse(outbox.encode(data));
-        Map<String, List<Map<String, Object>>> batches = new HashMap<>();
-        String eventId = id("prg_");
-        for (var member : roomMembers.activeHumans(room)) {
+        JsonNode payload = outbox.toTree(data);
+        var members = roomMembers.activeHumans(room);
+        List<String> actors = new ArrayList<>(members.size());
+        for (var member : members) {
             if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
-            String actor = member.userId();
-            routes.deliver(eventId, actor, null, "chat.run.progress", payload, batches);
+            actors.add(member.userId());
         }
+        if (actors.isEmpty()) return;
+        Map<String, List<Map<String, Object>>> batches = new HashMap<>();
+        routes.deliverBatch(id("prg_"), actors, null, "chat.run.progress", payload, batches);
         routes.dispatch(batches);
     }
 
@@ -592,21 +655,54 @@ class BotTasks {
     @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
     Map<String, Object> status(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
         String actor = humans.require(request).userId();
-        var access = DirectRoomsController.access(db, identifier(room), actor, false, false);
+        String roomId = identifier(room);
+        var access = RoomAccessPolicy.access(db, roomId, actor, false, false);
         var messages = input.path("messageIds");
         if (!messages.isArray() || messages.size() > 50) throw problem(400, "INVALID_ARGUMENT");
-        var items = new ArrayList<Map<String, Object>>();
         var unique = new LinkedHashSet<String>();
         messages.forEach(message -> unique.add(identifier(message.textValue())));
-        for (String message : unique) {
-            db.queryForList("""
-                    SELECT * FROM bot_task WHERE message_id=? AND room_id=?
-                      AND (trigger_user_id=? OR root_trigger_user_id=?)
-                    """, message, room, actor, actor).stream()
-                    .filter(t -> sequence(t.get("message_seq").toString()).compareTo(access.joinAfter()) > 0)
-                    .filter(this::allowed)
-                    .map(this::view)
-                    .forEach(items::add);
+        if (unique.isEmpty()) {
+            return fields("items", List.of());
+        }
+        List<String> messageIds = List.copyOf(unique);
+        String placeholders = String.join(",", Collections.nCopies(messageIds.size(), "?"));
+        List<Object> args = new ArrayList<>(messageIds.size() + 4);
+        args.add(roomId);
+        args.addAll(messageIds);
+        args.add(access.joinAfter());
+        args.add(actor);
+        args.add(actor);
+        var rows = db.queryForList("""
+                SELECT t.* FROM bot_task t
+                JOIN room r ON r.id=t.room_id AND r.dissolved_at IS NULL
+                JOIN account ha ON ha.id=t.trigger_user_id AND ha.status='ACTIVE'
+                JOIN account pa ON pa.id=t.target_bot_id AND pa.status='ACTIVE'
+                JOIN bot i ON i.bot_id=t.target_bot_id AND i.host_id=t.host_id AND i.enabled=1 AND i.deleted_at IS NULL
+                JOIN room_member h ON h.room_id=t.room_id AND h.user_id=t.trigger_user_id
+                  AND h.member_epoch=t.trigger_member_epoch AND h.active=1 AND h.join_after_seq<t.message_seq
+                JOIN room_member p ON p.room_id=t.room_id AND p.user_id=t.target_bot_id
+                  AND p.member_epoch=t.target_member_epoch AND p.active=1 AND p.join_after_seq<t.message_seq
+                WHERE t.room_id=? AND t.message_id IN (""" + placeholders + """
+                ) AND t.message_seq>?
+                  AND (t.trigger_user_id=? OR t.root_trigger_user_id=?)
+                """, args.toArray());
+        if (rows.isEmpty()) {
+            return fields("items", List.of());
+        }
+        Map<String, Integer> order = new HashMap<>(messageIds.size());
+        for (int i = 0; i < messageIds.size(); i++) {
+            order.put(messageIds.get(i), i);
+        }
+        List<Map<String, Object>> ordered = new ArrayList<>(rows);
+        ordered.sort(Comparator.comparingInt(row -> order.getOrDefault(str(row, "message_id"), Integer.MAX_VALUE)));
+        Map<String, String> heartbeats = batchHeartbeats(ordered);
+        var items = new ArrayList<Map<String, Object>>(ordered.size());
+        for (var row : ordered) {
+            if (sequence(row.get("message_seq").toString()).compareTo(access.joinAfter()) <= 0) {
+                continue;
+            }
+            String runId = str(row, "run_id");
+            items.add(view(row, runId == null ? null : heartbeats.get(runId)));
         }
         return fields("items", items);
     }
@@ -753,9 +849,10 @@ class BotTasks {
                     throw problem(503, "ATTACHMENT_UNAVAILABLE");
                 }
                 BigInteger fallbackLastSeq = roomSequence == null ? lockRoom(room) : null;
-                var sent = sender.commitMessage(room, targetBotId, "BOT", targetMemberEpoch,
+                var sent = sender.commitInTransaction(SendCommand.transactional(
+                        room, targetBotId, "BOT", targetMemberEpoch,
                         parsedReply.text(), finalStaged, List.of(), str(task, "message_id"),
-                        null, run, false, fallbackLastSeq, true);
+                        null, run, false, fallbackLastSeq));
                 reply = sent.messageId();
                 seq = sent.seq();
             }
@@ -874,7 +971,6 @@ class BotTasks {
                 """)) {
             tx.executeWithoutResult(status -> {
                 if (!lockTarget(task, str(task, "host_id"), str(task, "target_bot_id"))) return;
-                lockRoom(str(task, "room_id"));
                 String delivery = str(task, "delivery_id");
                 if (db.update("""
                         UPDATE bot_task SET state='DELIVERY_EXPIRED',state_version=state_version+1,
@@ -899,20 +995,37 @@ class BotTasks {
         BigInteger messageSeq = sequence(task.get("message_seq").toString());
         boolean allowed = allowed(task);
         String state = event.path("status").textValue();
-        for (var member : roomMembers.activeHumans(room)) {
+        var members = roomMembers.activeHumans(room);
+        List<RoomMembersCache.Member> eligible = new ArrayList<>(members.size());
+        List<String> actors = new ArrayList<>(members.size());
+        for (var member : members) {
             if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
+            eligible.add(member);
+            actors.add(member.userId());
+        }
+        if (eligible.isEmpty()) return;
+        Map<String, Map<String, JsonNode>> routesByActor = routes.onlineBatch(actors);
+        Map<String, Object> taskView = null;
+        for (var member : eligible) {
             String actor = member.userId();
+            Map<String, JsonNode> actorRoutes = routesByActor.get(actor);
+            if (actorRoutes == null || actorRoutes.isEmpty()) continue;
             String epoch = member.memberEpoch();
             if (actor.equals(observer) && allowed) {
-                routes.deliver(eventId, actor, null, "chat.task.updated", outbox.parse(outbox.encode(
-                        fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"), "task", view(task)))), batches);
+                if (taskView == null) {
+                    taskView = view(task);
+                }
+                routes.deliverToRoutes(eventId, actor, actorRoutes, null, "chat.task.updated",
+                        outbox.toTree(fields("roomId", room, "memberEpoch", epoch,
+                                "messageId", task.get("message_id"), "task", taskView)), batches);
             }
             if ("GROUP".equals(roomType) && !actor.equals(observer)
                     && state != null && (allowed || "DONE".equals(state))
                     && (!"BUSY".equals(state) || RUNNING.contains(str(task, "state")))) {
-                routes.deliver(eventId, actor, null, "chat.run.status", outbox.parse(outbox.encode(
-                        fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"),
-                                "targetBotId", target, "state", state, "version", event.path("version").asText()))), batches);
+                routes.deliverToRoutes(eventId, actor, actorRoutes, null, "chat.run.status",
+                        outbox.toTree(fields("roomId", room, "memberEpoch", epoch,
+                                "messageId", task.get("message_id"),
+                                "targetBotId", target, "state", state, "version", event.path("version").asText())), batches);
             }
         }
     }
@@ -935,6 +1048,48 @@ class BotTasks {
         return db.queryForObject("SELECT last_seq FROM room WHERE id=? FOR UPDATE", BigInteger.class, room);
     }
 
+    private Map<String, String> batchHeartbeats(List<Map<String, Object>> taskRows) {
+        List<String> runningRunIds = new ArrayList<>();
+        for (var task : taskRows) {
+            String run = str(task, "run_id");
+            String state = str(task, "state");
+            if (run != null && RUNNING.contains(state)) {
+                runningRunIds.add(run);
+            }
+        }
+        if (runningRunIds.isEmpty()) {
+            return Map.of();
+        }
+        List<String> uniqueRuns = List.copyOf(new LinkedHashSet<>(runningRunIds));
+        Map<String, String> result = new HashMap<>(uniqueRuns.size());
+        try {
+            List<Object> raw = redis.executePipelined(new SessionCallback<Object>() {
+                @Override
+                @SuppressWarnings("unchecked")
+                public <K, V> Object execute(RedisOperations<K, V> operations) {
+                    var ops = (RedisOperations<String, String>) operations;
+                    for (String runId : uniqueRuns) {
+                        ops.opsForHash().get("aichat:v2:runhb:" + runId, "lastHeartbeatAt");
+                    }
+                    return null;
+                }
+            });
+            if (raw != null) {
+                for (int i = 0; i < uniqueRuns.size() && i < raw.size(); i++) {
+                    Object value = raw.get(i);
+                    if (value != null) {
+                        String hb = value instanceof byte[] bytes
+                                ? new String(bytes, StandardCharsets.UTF_8) : value.toString();
+                        result.put(uniqueRuns.get(i), hb);
+                    }
+                }
+            }
+        } catch (DataAccessException unavailable) {
+            // The task ledger remains readable during a Redis outage.
+        }
+        return result;
+    }
+
     private Map<String, Object> view(Map<String, Object> task) {
         String state = str(task, "state");
         String run = str(task, "run_id");
@@ -946,9 +1101,15 @@ class BotTasks {
                 // The task ledger remains readable during a Redis outage.
             }
         }
+        return view(task, heartbeat);
+    }
+
+    private Map<String, Object> view(Map<String, Object> task, String heartbeat) {
+        String state = str(task, "state");
+        String run = str(task, "run_id");
         Object accepted = task.get("accepted_at");
         Instant latest = heartbeat != null ? Instant.parse(heartbeat)
-                : accepted == null ? null : Instant.parse(DirectRoomsController.time(accepted));
+                : accepted == null ? null : Instant.parse(RoomAccessPolicy.time(accepted));
         return fields("deliveryId", task.get("delivery_id"), "messageId", task.get("message_id"),
                 "targetBotId", task.get("target_bot_id"), "state", state,
                 "version", task.get("state_version").toString(), "runId", run, "lastHeartbeatAt", heartbeat,

@@ -28,7 +28,6 @@ import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
-import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
@@ -43,6 +42,9 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -68,7 +70,7 @@ public class WebSocketListener implements SmartLifecycle {
     private final long drainMaxMs;
     private final long pollIntervalMs;
     private final AtomicBoolean stopped = new AtomicBoolean(false);
-    private DefaultEventExecutorGroup authWorkers;
+    private volatile ExecutorService wsWorkers;
     private EventLoopGroup acceptors;
     private EventLoopGroup connections;
     private volatile Channel listener;
@@ -110,7 +112,7 @@ public class WebSocketListener implements SmartLifecycle {
     public void start() {
         stopped.set(false);
         routes.start();
-        authWorkers = new DefaultEventExecutorGroup(4);
+        wsWorkers = Executors.newVirtualThreadPerTaskExecutor();
         acceptors = new NioEventLoopGroup(1);
         connections = new NioEventLoopGroup(2);
         try {
@@ -216,12 +218,42 @@ public class WebSocketListener implements SmartLifecycle {
         if (connectionsStopped != null) {
             connectionsStopped.syncUninterruptibly();
         }
-        if (authWorkers != null) {
-            authWorkers.shutdownGracefully(0, 3, TimeUnit.SECONDS).syncUninterruptibly();
+        ExecutorService workers = wsWorkers;
+        wsWorkers = null;
+        if (workers != null) {
+            workers.shutdown();
+            try {
+                if (!workers.awaitTermination(3, TimeUnit.SECONDS)) {
+                    workers.shutdownNow();
+                }
+            } catch (InterruptedException interrupted) {
+                workers.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
         }
         acceptors = null;
         connections = null;
-        authWorkers = null;
+    }
+
+    private void executeAsync(ChannelHandlerContext context, Runnable task) {
+        ExecutorService workers = wsWorkers;
+        if (workers != null) {
+            try {
+                workers.execute(task);
+            } catch (RejectedExecutionException shuttingDown) {
+                context.close();
+            }
+        } else {
+            Thread.ofVirtual().start(task);
+        }
+    }
+
+    private static void runOnEventLoop(Channel channel, Runnable task) {
+        if (channel.eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            channel.eventLoop().execute(task);
+        }
     }
 
     private static boolean sleepQuietly(long millis) {
@@ -268,7 +300,7 @@ public class WebSocketListener implements SmartLifecycle {
             }
             // Each channel installs only the protocol handler for the route it matched.
             context.pipeline().addAfter(context.name(), "protocol", new WebSocketServerProtocolHandler(path, null, false, path.equals("/ws/host") ? 2_097_152 : 65_536));
-            context.pipeline().addLast(authWorkers, "authentication",
+            context.pipeline().addLast("authentication",
                     new Authentication(path, request.headers().get(HttpHeaderNames.ORIGIN)));
             context.fireChannelRead(request.retain());
             context.pipeline().remove(this);
@@ -292,9 +324,11 @@ public class WebSocketListener implements SmartLifecycle {
     final class Authentication extends SimpleChannelInboundHandler<WebSocketFrame> {
         private final String path;
         private final String origin;
+        private final AtomicBoolean authenticating = new AtomicBoolean(false);
         private ChatRoutes.Connection connection;
         private volatile boolean failed;
         private volatile boolean authenticated;
+        private volatile boolean inactive;
         private long deadline;
 
         Authentication(String path, String origin) {
@@ -304,7 +338,7 @@ public class WebSocketListener implements SmartLifecycle {
 
         @Override
         protected void channelRead0(ChannelHandlerContext context, WebSocketFrame frame) {
-            if (failed) return;
+            if (failed || inactive) return;
             if (authenticated) {
                 onAuthenticatedFrame(context, frame);
                 return;
@@ -312,18 +346,22 @@ public class WebSocketListener implements SmartLifecycle {
             try {
                 var envelope = decode(frame);
                 if (!"ws.auth".equals(envelope.path("type").textValue())
-                        || System.nanoTime() >= deadline) {
+                        || System.nanoTime() >= deadline
+                        || !authenticating.compareAndSet(false, true)) {
                     fail(context);
                     return;
                 }
                 String ticket = envelope.path("payload").path("ticket").textValue();
-                connection = path.equals("/ws/chat") ? routes.authenticate(ticket, origin, context.channel())
-                        : routes.authenticate(ticket, origin, context.channel(), "host");
-                if (connection == null || failed || System.nanoTime() >= deadline) {
-                    fail(context);
-                    return;
-                }
-                ready();
+                executeAsync(context, () -> {
+                    try {
+                        ChatRoutes.Connection conn = path.equals("/ws/chat")
+                                ? routes.authenticate(ticket, origin, context.channel())
+                                : routes.authenticate(ticket, origin, context.channel(), "host");
+                        completeAuth(context, conn);
+                    } catch (Exception failure) {
+                        fail(context);
+                    }
+                });
             } catch (Exception failure) {
                 fail(context);
             }
@@ -339,25 +377,80 @@ public class WebSocketListener implements SmartLifecycle {
         }
 
         private void onAuthenticatedFrame(ChannelHandlerContext context, WebSocketFrame frame) {
+            com.fasterxml.jackson.databind.JsonNode envelope;
             try {
-                var envelope = decode(frame);
-                if (path.equals("/ws/host") && routes.hostFrame(connection, envelope)) return;
-                if (!"ws.ping".equals(envelope.path("type").textValue()) || !envelope.path("payload").isObject()) {
-                    closeFrame(context, "INVALID_ARGUMENT", 1008);
-                    return;
-                }
-                if (routes.heartbeat(connection)) routes.write(context.channel(), "ws.pong", Map.of());
+                envelope = decode(frame);
             } catch (IllegalArgumentException | java.io.IOException invalid) {
                 closeFrame(context, "INVALID_ARGUMENT", 1008);
-            } catch (RuntimeException unavailable) {
-                closeFrame(context, "ROUTE_UNCERTAIN", 1011);
+                return;
             }
+            ChatRoutes.Connection conn = currentConnection();
+            if (conn == null) {
+                return;
+            }
+            String type = envelope.path("type").textValue();
+            if (path.equals("/ws/host") && ChatRoutes.isHostFrameType(type)) {
+                executeAsync(context, () -> {
+                    if (failed || inactive) return;
+                    try {
+                        if (!routes.hostFrame(conn, envelope)) {
+                            closeFrame(context, "INVALID_ARGUMENT", 1008);
+                        }
+                    } catch (IllegalArgumentException invalid) {
+                        closeFrame(context, "INVALID_ARGUMENT", 1008);
+                    } catch (RuntimeException unavailable) {
+                        closeFrame(context, "ROUTE_UNCERTAIN", 1011);
+                    }
+                });
+                return;
+            }
+            if (!"ws.ping".equals(type) || !envelope.path("payload").isObject()) {
+                closeFrame(context, "INVALID_ARGUMENT", 1008);
+                return;
+            }
+            executeAsync(context, () -> {
+                if (failed || inactive) return;
+                try {
+                    if (routes.heartbeat(conn)) {
+                        routes.write(context.channel(), "ws.pong", Map.of());
+                    }
+                } catch (RuntimeException unavailable) {
+                    closeFrame(context, "ROUTE_UNCERTAIN", 1011);
+                }
+            });
         }
 
-        private synchronized void ready() {
-            if (failed) return;
-            authenticated = true;
-            routes.ready(connection);
+        private synchronized ChatRoutes.Connection currentConnection() {
+            return connection;
+        }
+
+        private void completeAuth(ChannelHandlerContext context, ChatRoutes.Connection conn) {
+            boolean reject;
+            boolean shouldFail;
+            synchronized (this) {
+                if (conn == null) {
+                    reject = false;
+                    shouldFail = true;
+                } else if (failed || inactive || !context.channel().isActive() || System.nanoTime() >= deadline) {
+                    reject = true;
+                    shouldFail = !inactive && context.channel().isActive();
+                } else {
+                    connection = conn;
+                    authenticated = true;
+                    reject = false;
+                    shouldFail = false;
+                }
+            }
+            if (reject) {
+                routes.remove(conn);
+                if (shouldFail) fail(context);
+                return;
+            }
+            if (shouldFail) {
+                fail(context);
+                return;
+            }
+            routes.ready(conn);
         }
 
         @Override
@@ -383,17 +476,30 @@ public class WebSocketListener implements SmartLifecycle {
             closeFrame(context, "WS_AUTH_FAILED", 1008);
         }
 
-        private void closeFrame(ChannelHandlerContext context, String code, int closeCode) {
+        private synchronized void closeFrame(ChannelHandlerContext context, String code, int closeCode) {
+            if (failed) return;
             failed = true;
-            if (context.channel().isWritable()) {
-                routes.write(context.channel(), "ws.error", Map.of("code", code, "message", code, "fatal", true));
-            }
-            context.writeAndFlush(new CloseWebSocketFrame(closeCode, code)).addListener(ChannelFutureListener.CLOSE);
+            Channel channel = context.channel();
+            runOnEventLoop(channel, () -> {
+                if (!channel.isActive()) return;
+                if (channel.isWritable()) {
+                    routes.write(channel, "ws.error", Map.of("code", code, "message", code, "fatal", true));
+                }
+                channel.writeAndFlush(new CloseWebSocketFrame(closeCode, code)).addListener(ChannelFutureListener.CLOSE);
+            });
         }
 
         @Override
         public void channelInactive(ChannelHandlerContext context) {
-            routes.remove(connection);
+            ChatRoutes.Connection toRemove;
+            synchronized (this) {
+                inactive = true;
+                toRemove = connection;
+                connection = null;
+            }
+            if (toRemove != null) {
+                routes.remove(toRemove);
+            }
             context.fireChannelInactive();
         }
     }

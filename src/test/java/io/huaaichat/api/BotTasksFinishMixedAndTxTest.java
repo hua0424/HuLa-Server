@@ -589,12 +589,14 @@ class BotTasksFinishMixedAndTxTest {
         var broadcastMembers = mock(RoomMembersCache.class);
         when(broadcastMembers.activeHumans("r_1")).thenReturn(List.of(
                 new RoomMembersCache.Member("u_1", "1", BigInteger.ZERO)));
+        when(broadcastRoutes.onlineBatch(anyCollection())).thenReturn(Map.of(
+                "u_1", Map.of("ce_1", json.valueToTree(fields("sessionId", "s_1", "podUid", "gw-1")))));
         var relay = new OutboxRelayJob(db, broadcastRoutes, outbox, broadcastMembers,
                 "namesrv:9876", "events", "ws", "core-1");
         relay.consume("chat.message.committed", mqEvent);
 
         var payloadCaptor = ArgumentCaptor.forClass(JsonNode.class);
-        verify(broadcastRoutes).deliver(eq("ev_bot_1"), eq("u_1"), isNull(), eq("chat.message"),
+        verify(broadcastRoutes).deliverToRoutes(eq("ev_bot_1"), eq("u_1"), anyMap(), isNull(), eq("chat.message"),
                 payloadCaptor.capture(), anyMap());
         JsonNode broadcastMsg = payloadCaptor.getValue().path("message");
         assertThat(broadcastMsg.path("kind").asText()).isEqualTo(expectedKind);

@@ -186,8 +186,11 @@ class AcceptedGroupTaskDatabaseTest {
         JsonNode query = json.valueToTree(fields("messageIds", List.of(messageId)));
         if (when.equals("rejoined")) assertEquals(List.of(), tasks.status(room, query, member).get("items"));
         else assertEquals(404, assertThrows(Problem.class, () -> tasks.status(room, query, member)).status);
+        when(routes.onlineBatch(anyCollection())).thenReturn(Map.of(
+                owner, Map.of("ce_owner", json.valueToTree(fields("sessionId", "o", "podUid", "gw-1"))),
+                sender, Map.of("ce_sender", json.valueToTree(fields("sessionId", "m", "podUid", "gw-1")))));
         tasks.deliverStatus("event", json.valueToTree(fields("deliveryId", delivery)), new HashMap<>());
-        verify(routes, never()).deliver(any(), eq(sender), any(), eq("chat.task.updated"), any(), any());
+        verify(routes, never()).deliverToRoutes(any(), eq(sender), anyMap(), any(), eq("chat.task.updated"), any(), any());
         assertEquals(404, assertThrows(Problem.class, () -> tasks.refresh(room, run, member)).status);
         var completed = finish(run);
         assertEquals("COMPLETED", completed.get("state"));

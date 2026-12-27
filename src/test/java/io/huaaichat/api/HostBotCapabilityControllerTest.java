@@ -257,7 +257,9 @@ class HostBotCapabilityControllerTest {
                 .put("committedAt", "2026-12-26T11:59:00.000Z");
         preview.putObject("body").put("text", "latest");
         preview.putArray("mentions");
-        when(window.read(anyList())).thenReturn(Map.of("r_group", List.of(preview), "r_direct", List.of()));
+        when(window.readSummaries(anyString(), anyList())).thenReturn(Map.of(
+                "r_group", new MessageWindow.RoomSummary(preview, 1L),
+                "r_direct", MessageWindow.RoomSummary.EMPTY));
 
         var botResp = controller.rooms("bot_1", 50, "", request);
         assertThat(botResp).containsOnlyKeys("items", "nextCursor");
@@ -281,10 +283,10 @@ class HostBotCapabilityControllerTest {
         assertThat(dItem.get("peerUserId")).isEqualTo("u_owner");
         assertThat(dItem).doesNotContainKey("myRole");
 
-        // Verify previewLimit=1 was passed to MessageWindow.read for Bot!
+        // Verify previewLimit=1 was passed to MessageWindow.readSummaries for Bot!
         var rangesCaptor = ArgumentCaptor.forClass(List.class);
-        verify(window).read(rangesCaptor.capture());
-        List<MessageWindow.Range> botRanges = rangesCaptor.getValue();
+        verify(window).readSummaries(eq("bot_1"), rangesCaptor.capture());
+        List<MessageWindow.SummaryRange> botRanges = rangesCaptor.getValue();
         assertThat(botRanges).allMatch(r -> r.limit() == 1);
 
         // Verify human GET /api/v2/rooms regression keeps previewLimit=10, botMode, visibleUnreadCount.
@@ -295,8 +297,8 @@ class HostBotCapabilityControllerTest {
         assertThat(humanResp).containsKeys("items", "nextCursor", "botMode");
         var humanItems = (List<Map<String, Object>>) humanResp.get("items");
         assertThat(humanItems.get(0)).containsKeys("visibleUnreadCount", "readSeq", "pinned", "muted", "remark");
-        verify(window).read(rangesCaptor.capture());
-        List<MessageWindow.Range> humanRanges = rangesCaptor.getValue();
+        verify(window).readSummaries(eq("u_owner"), rangesCaptor.capture());
+        List<MessageWindow.SummaryRange> humanRanges = rangesCaptor.getValue();
         assertThat(humanRanges).allMatch(r -> r.limit() == 10);
     }
 

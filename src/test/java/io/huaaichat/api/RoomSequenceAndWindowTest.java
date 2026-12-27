@@ -37,15 +37,18 @@ class RoomSequenceAndWindowTest {
         when(redis.opsForValue()).thenReturn(values);
         var db = mock(JdbcTemplate.class);
         Map<String, String> store = new ConcurrentHashMap<>();
-        when(redis.hasKey(anyString())).thenAnswer(inv -> store.containsKey(inv.getArgument(0)));
+        when(redis.execute(eq(RoomSequence.NEXT_SEQ), anyList())).thenAnswer(inv -> {
+            List<String> keys = inv.getArgument(1);
+            String k = keys.getFirst();
+            if (!store.containsKey(k)) {
+                return "-1";
+            }
+            BigInteger next = new BigInteger(store.get(k)).add(BigInteger.ONE);
+            store.put(k, next.toString());
+            return next.toString();
+        });
         when(values.setIfAbsent(anyString(), anyString())).thenAnswer(inv ->
                 store.putIfAbsent(inv.getArgument(0), inv.getArgument(1)) == null);
-        when(values.increment(anyString())).thenAnswer(inv -> {
-            String k = inv.getArgument(0);
-            long next = Long.parseLong(store.getOrDefault(k, "0")) + 1L;
-            store.put(k, Long.toString(next));
-            return next;
-        });
 
         var seq = new RoomSequence(redis, db);
 
@@ -111,8 +114,8 @@ class RoomSequenceAndWindowTest {
                 .thenReturn(List.of(roomRow));
         ObjectNode latest = json.createObjectNode().put("messageId", "m_25").put("seq", "25").put("senderId", "u_blocked");
         ObjectNode preview = json.createObjectNode().put("messageId", "m_24").put("seq", "24").put("senderId", "u_2");
-        ObjectNode olderUnread = json.createObjectNode().put("messageId", "m_23").put("seq", "23").put("senderId", "u_2");
-        when(window.read(anyList())).thenReturn(Map.of("r_1", List.of(latest, preview, olderUnread)));
+        when(window.readSummaries(eq("u_1"), anyList())).thenReturn(Map.of(
+                "r_1", new MessageWindow.RoomSummary(latest, 3L)));
 
         var roomsResp = direct.rooms(50, "", req);
         var items = (List<Map<String, Object>>) roomsResp.get("items");
@@ -122,9 +125,10 @@ class RoomSequenceAndWindowTest {
         assertThat(items.getFirst().get("visibleUnreadCount")).isEqualTo(3L);
         verify(db, never()).queryForList(contains("FROM user_block"), eq(String.class), any(Object[].class));
         var rangesCaptor = ArgumentCaptor.forClass(List.class);
-        verify(window).read(rangesCaptor.capture());
-        MessageWindow.Range roomsRange = (MessageWindow.Range) rangesCaptor.getValue().getFirst();
+        verify(window).readSummaries(eq("u_1"), rangesCaptor.capture());
+        MessageWindow.SummaryRange roomsRange = (MessageWindow.SummaryRange) rangesCaptor.getValue().getFirst();
         assertThat(roomsRange.upper()).isEqualTo(BigInteger.valueOf(25));
+        assertThat(roomsRange.readSeq()).isEqualTo(BigInteger.valueOf(20));
         assertThat(roomsRange.limit()).isEqualTo(10);
 
         // Stub access query with stale DB last_seq = 10.

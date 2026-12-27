@@ -175,11 +175,15 @@ class BotTaskCancelTest {
                 new RoomMembersCache.Member("u_trigger", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_bot_owner", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_member", "1", BigInteger.ZERO)));
-        for (String user : List.of("u_trigger", "u_bot_owner", "u_member")) {
-            when(f.sets.members("aichat:v2:uconns:" + user)).thenReturn(Set.of("ce_" + user));
-            when(f.values.multiGet(List.of("aichat:v2:conn:" + user + ":ce_" + user))).thenReturn(List.of(
-                    "{\"sessionId\":\"s_" + user + "\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
-        }
+        when(f.redis.executePipelined(any(org.springframework.data.redis.core.SessionCallback.class)))
+                .thenReturn(List.of(Set.of("ce_u_trigger"), Set.of("ce_u_bot_owner"), Set.of("ce_u_member")));
+        when(f.values.multiGet(List.of(
+                "aichat:v2:conn:u_trigger:ce_u_trigger",
+                "aichat:v2:conn:u_bot_owner:ce_u_bot_owner",
+                "aichat:v2:conn:u_member:ce_u_member"))).thenReturn(List.of(
+                "{\"sessionId\":\"s_u_trigger\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}",
+                "{\"sessionId\":\"s_u_bot_owner\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}",
+                "{\"sessionId\":\"s_u_member\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
 
         Map<String, List<Map<String, Object>>> batches = new HashMap<>();
         f.tasks.deliverStatus("ev_1", json.valueToTree(fields("deliveryId", "del_1", "status", "DONE", "version", "3")), batches);

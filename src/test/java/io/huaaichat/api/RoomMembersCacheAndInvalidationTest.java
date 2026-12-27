@@ -5,6 +5,8 @@ import io.huaaichat.AichatRole;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.core.RedisOperations;
+import org.springframework.data.redis.core.SessionCallback;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
@@ -56,11 +58,30 @@ class RoomMembersCacheAndInvalidationTest {
         doNothing().when(routes).dispatch(anyMap());
 
         // Online connections in Redis for u_sender, u_ok, u_blocked (no DB sessions.byId calls expected!).
+        Map<String, Set<String>> uconns = new ConcurrentHashMap<>();
         for (String u : List.of("u_sender", "u_ok", "u_blocked")) {
+            uconns.put("aichat:v2:uconns:" + u, Set.of("ce_" + u));
             when(sets.members("aichat:v2:uconns:" + u)).thenReturn(Set.of("ce_" + u));
             kv.put("aichat:v2:conn:" + u + ":ce_" + u,
                     json.writeValueAsString(fields("sessionId", "s_" + u, "podUid", "gw-1", "clientType", "WINDOWS")));
         }
+        when(redis.executePipelined(any(SessionCallback.class))).thenAnswer(inv -> {
+            SessionCallback<?> cb = inv.getArgument(0);
+            List<Object> results = new ArrayList<>();
+            RedisOperations<String, String> ops = mock(RedisOperations.class);
+            SetOperations<String, String> pipeSets = mock(SetOperations.class);
+            when(ops.opsForSet()).thenReturn(pipeSets);
+            when(pipeSets.members(anyString())).thenAnswer(m -> {
+                results.add(uconns.getOrDefault(m.getArgument(0), Set.of()));
+                return null;
+            });
+            when(pipeSets.remove(anyString(), any(Object[].class))).thenAnswer(m -> {
+                results.add(1L);
+                return null;
+            });
+            cb.execute(ops);
+            return results;
+        });
         when(values.multiGet(anyCollection())).thenAnswer(inv -> {
             Collection<String> keys = inv.getArgument(0);
             List<String> out = new ArrayList<>();

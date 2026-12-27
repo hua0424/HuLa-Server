@@ -320,6 +320,6 @@ class ContactsController {
     private static Map<String, Object> projection(Map<String, Object> row) {
         return fields("requestId", row.get("id"), "requesterUserId", row.get("requester_id"),
                 "targetUserId", row.get("target_id"), "greeting", row.get("greeting"), "status", row.get("status"),
-                "createdAt", DirectRoomsController.time(row.get("created_at")));
+                "createdAt", RoomAccessPolicy.time(row.get("created_at")));
     }
 }

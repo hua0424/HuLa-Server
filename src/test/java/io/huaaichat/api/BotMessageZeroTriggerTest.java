@@ -86,6 +86,7 @@ class BotMessageZeroTriggerTest {
         when(db.queryForObject("SELECT UTC_TIMESTAMP(3)", Timestamp.class)).thenReturn(Timestamp.from(now));
         when(roomSequence.nextSeq("r_group")).thenReturn(BigInteger.valueOf(88));
         when(roomSequence.effectiveLastSeq("r_group", BigInteger.valueOf(87))).thenReturn(BigInteger.valueOf(87));
+        when(window.publish(anyString(), anyMap(), any(), anyBoolean())).thenReturn(true);
     }
 
     @Test
@@ -152,10 +153,11 @@ class BotMessageZeroTriggerTest {
                 .andExpect(jsonPath("$.triggeredBots.length()").value(0))
                 .andExpect(jsonPath("$.length()").value(4));
 
-        // 1. Verify staged message carries senderType=BOT, deduplicated mentions, hasTasks=false, sourceRunId=null.
+        // 1. Verify transient message carries senderType=BOT, deduplicated mentions, hasTasks=false, sourceRunId=null.
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Map<String, Object>> msgCaptor = ArgumentCaptor.forClass(Map.class);
-        verify(window).stage(eq("r_group"), eq(BigInteger.valueOf(88)), msgCaptor.capture(), isNull(), eq(false));
+        verify(window).write(eq("r_group"), eq(BigInteger.valueOf(88)), msgCaptor.capture(), isNull());
+        verify(window).publish(eq("r_group"), anyMap(), isNull(), eq(false));
         JsonNode committedMsg = json.valueToTree(msgCaptor.getValue());
         assertThat(committedMsg.path("senderId").asText()).isEqualTo("bot_1");
         assertThat(committedMsg.path("senderType").asText()).isEqualTo("BOT");
@@ -173,6 +175,9 @@ class BotMessageZeroTriggerTest {
         when(relayMembers.activeHumans("r_group")).thenReturn(List.of(
                 new RoomMembersCache.Member("u_owner", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_2", "1", BigInteger.ZERO)));
+        when(relayRoutes.onlineBatch(anyCollection())).thenReturn(Map.of(
+                "u_owner", Map.of("ce_owner", json.valueToTree(fields("sessionId", "s_o", "podUid", "gw-1"))),
+                "u_2", Map.of("ce_2", json.valueToTree(fields("sessionId", "s_2", "podUid", "gw-1")))));
         var relay = new OutboxRelayJob(db, relayRoutes, outbox, relayMembers,
                 "namesrv:9876", "events", "ws", "core-1");
         ReflectionTestUtils.setField(relay, "tasks", relayTasks);
@@ -186,11 +191,11 @@ class BotMessageZeroTriggerTest {
                 "message", committedMsg));
         relay.consume("chat.message.committed", mqEvent);
 
-        // Both active human members receive chat.message with full mentions preserved.
+        // Both active human members receive chat.message with full mentions preserved via onlineBatch + deliverToRoutes.
         var payloadCaptor = ArgumentCaptor.forClass(JsonNode.class);
-        verify(relayRoutes).deliver(eq("ev_bot_mention_1"), eq("u_owner"), isNull(), eq("chat.message"),
+        verify(relayRoutes).deliverToRoutes(eq("ev_bot_mention_1"), eq("u_owner"), anyMap(), isNull(), eq("chat.message"),
                 payloadCaptor.capture(), anyMap());
-        verify(relayRoutes).deliver(eq("ev_bot_mention_1"), eq("u_2"), isNull(), eq("chat.message"),
+        verify(relayRoutes).deliverToRoutes(eq("ev_bot_mention_1"), eq("u_2"), anyMap(), isNull(), eq("chat.message"),
                 any(JsonNode.class), anyMap());
         assertThat(payloadCaptor.getValue().at("/message/mentions")).extracting(JsonNode::asText)
                 .containsExactly("u_2", "u_3");

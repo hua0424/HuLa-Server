@@ -27,11 +27,16 @@ import java.math.BigInteger;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import static io.huaaichat.api.ChatApi.*;
 
@@ -40,6 +45,8 @@ import static io.huaaichat.api.ChatApi.*;
 @ConditionalOnProperty("aichat.mq.nameserver")
 class OutboxRelayJob implements SmartLifecycle {
     private static final Logger LOG = LoggerFactory.getLogger(OutboxRelayJob.class);
+    static final int RELAY_BATCH_SIZE = 20;
+    static final long EXPIRE_INTERVAL_MS = 30_000L;
     private final JdbcTemplate db;
     private final ChatRoutes routes;
     private final RoomMembersCache roomMembers;
@@ -55,6 +62,8 @@ class OutboxRelayJob implements SmartLifecycle {
     private final String pod;
     private volatile boolean running;
     private Thread worker;
+    private LongSupplier clockMillis = System::currentTimeMillis;
+    private volatile long lastExpireAtMillis;
 
     OutboxRelayJob(JdbcTemplate db, ChatRoutes routes, Outbox outbox,
                    String nameserver, String topic, String group, String pod) throws Exception {
@@ -166,7 +175,16 @@ class OutboxRelayJob implements SmartLifecycle {
         }
     }
 
-    boolean relay() throws InterruptedException {
+    void setClockMillis(LongSupplier clockMillis) {
+        this.clockMillis = clockMillis;
+    }
+
+    void expireIfDue() {
+        long now = clockMillis.getAsLong();
+        if (lastExpireAtMillis > 0L && now - lastExpireAtMillis < EXPIRE_INTERVAL_MS) {
+            return;
+        }
+        lastExpireAtMillis = now;
         int expired = db.update("""
                 UPDATE outbox_event SET status='DEAD',payload_json=NULL,claim_token=NULL,lease_until=NULL,
                    finished_at=UTC_TIMESTAMP(3),error_code='DELIVERY_EXPIRED'
@@ -174,48 +192,99 @@ class OutboxRelayJob implements SmartLifecycle {
                    AND (status='PENDING' OR (status='CLAIMED' AND lease_until<=UTC_TIMESTAMP(3))) LIMIT 100
                 """);
         if (expired > 0) LOG.warn("Outbox delivery expired podUid={} count={}", pod, expired);
-        var candidate = db.queryForList("""
-                SELECT id FROM outbox_event WHERE tag IN ('rooms.changed','notifications.changed','chat.read.updated',
-                  'bot.task.changed') AND deliver_until>UTC_TIMESTAMP(3)
-                  AND ((status='PENDING' AND next_retry_at<=UTC_TIMESTAMP(3))
-                    OR (status='CLAIMED' AND lease_until<=UTC_TIMESTAMP(3)))
-                ORDER BY id LIMIT 1
-                """, Long.class).stream().findFirst().orElse(null);
-        if (candidate == null) return false;
+    }
+
+    boolean relay() throws InterruptedException {
+        expireIfDue();
+        List<Long> candidates = new ArrayList<>(RELAY_BATCH_SIZE);
+        List<Long> pending = db.queryForList("""
+                SELECT id FROM outbox_event
+                WHERE status='PENDING' AND next_retry_at<=UTC_TIMESTAMP(3)
+                  AND tag IN ('rooms.changed','notifications.changed','chat.read.updated','bot.task.changed')
+                  AND deliver_until>UTC_TIMESTAMP(3)
+                ORDER BY id LIMIT ?
+                """, Long.class, RELAY_BATCH_SIZE);
+        if (pending != null) {
+            candidates.addAll(pending);
+        }
+        int remaining = RELAY_BATCH_SIZE - candidates.size();
+        if (remaining > 0) {
+            List<Long> expiredLeases = db.queryForList("""
+                    SELECT id FROM outbox_event
+                    WHERE status='CLAIMED' AND lease_until<=UTC_TIMESTAMP(3)
+                      AND tag IN ('rooms.changed','notifications.changed','chat.read.updated','bot.task.changed')
+                      AND deliver_until>UTC_TIMESTAMP(3)
+                    ORDER BY id LIMIT ?
+                    """, Long.class, remaining);
+            if (expiredLeases != null) {
+                candidates.addAll(expiredLeases);
+            }
+        }
+        if (candidates.isEmpty()) return false;
+
         String token = id("");
+        String placeholders = String.join(",", Collections.nCopies(candidates.size(), "?"));
+        List<Object> claimArgs = new ArrayList<>(candidates.size() + 1);
+        claimArgs.add(token);
+        claimArgs.addAll(candidates);
         int claimed = db.update("""
                 UPDATE outbox_event SET status='CLAIMED',claim_token=?,lease_until=UTC_TIMESTAMP(3)+INTERVAL 30 SECOND
-                WHERE id=? AND deliver_until>UTC_TIMESTAMP(3)
+                WHERE id IN (""" + placeholders + """
+                ) AND deliver_until>UTC_TIMESTAMP(3)
                   AND ((status='PENDING' AND next_retry_at<=UTC_TIMESTAMP(3))
                     OR (status='CLAIMED' AND lease_until<=UTC_TIMESTAMP(3)))
-                """, token, candidate);
+                """, claimArgs.toArray());
         if (claimed == 0) return true;
-        var event = db.queryForMap("SELECT event_id,topic,tag,payload_json,retry_count FROM outbox_event WHERE id=?", candidate);
-        var message = new Message((String) event.get("topic"), (String) event.get("tag"), (String) event.get("event_id"),
-                ((String) event.get("payload_json")).getBytes(StandardCharsets.UTF_8));
+
+        List<Object> fetchArgs = new ArrayList<>(candidates.size() + 1);
+        fetchArgs.addAll(candidates);
+        fetchArgs.add(token);
+        var events = db.queryForList("""
+                SELECT id,event_id,topic,tag,payload_json,retry_count
+                FROM outbox_event
+                WHERE id IN (""" + placeholders + """
+                ) AND claim_token=? AND status='CLAIMED'
+                ORDER BY id
+                """, fetchArgs.toArray());
+
+        List<Long> publishedIds = new ArrayList<>(events.size());
         try {
-            var result = producer.send(message, 3000);
-            if (result.getSendStatus() != SendStatus.SEND_OK) throw new IllegalStateException(result.getSendStatus().name());
-            LOG.info("outbox.broker_ack podUid={} eventId={} topic={} tag={} broker={} mqId={}", pod,
-                    event.get("event_id"), message.getTopic(), message.getTags(),
-                    result.getMessageQueue().getBrokerName(), result.getMsgId());
-        } catch (InterruptedException stop) {
-            throw stop;
-        } catch (Exception failure) {
-            int attempt = ((Number) event.get("retry_count")).intValue();
-            db.update("""
-                    UPDATE outbox_event SET status='PENDING',claim_token=NULL,lease_until=NULL,
-                       next_retry_at=UTC_TIMESTAMP(3)+INTERVAL ? SECOND,retry_count=retry_count+1,error_code='MQ_SEND_FAILED'
-                    WHERE id=? AND claim_token=?
-                    """, Math.min(30, 1 << Math.min(attempt, 5)), candidate, token);
-            LOG.warn("outbox.send_retry podUid={} eventId={} attempt={} error={}", pod, event.get("event_id"),
-                    attempt + 1, failure.getClass().getSimpleName());
-            return true;
+            for (var event : events) {
+                Long eventRowId = ((Number) event.get("id")).longValue();
+                var message = new Message((String) event.get("topic"), (String) event.get("tag"), (String) event.get("event_id"),
+                        ((String) event.get("payload_json")).getBytes(StandardCharsets.UTF_8));
+                try {
+                    var result = producer.send(message, 3000);
+                    if (result.getSendStatus() != SendStatus.SEND_OK) throw new IllegalStateException(result.getSendStatus().name());
+                    LOG.info("outbox.broker_ack podUid={} eventId={} topic={} tag={} broker={} mqId={}", pod,
+                            event.get("event_id"), message.getTopic(), message.getTags(),
+                            result.getMessageQueue().getBrokerName(), result.getMsgId());
+                    publishedIds.add(eventRowId);
+                } catch (InterruptedException stop) {
+                    throw stop;
+                } catch (Exception failure) {
+                    int attempt = ((Number) event.get("retry_count")).intValue();
+                    db.update("""
+                            UPDATE outbox_event SET status='PENDING',claim_token=NULL,lease_until=NULL,
+                               next_retry_at=UTC_TIMESTAMP(3)+INTERVAL ? SECOND,retry_count=retry_count+1,error_code='MQ_SEND_FAILED'
+                            WHERE id=? AND claim_token=?
+                            """, Math.min(30, 1 << Math.min(attempt, 5)), eventRowId, token);
+                    LOG.warn("outbox.send_retry podUid={} eventId={} attempt={} error={}", pod, event.get("event_id"),
+                            attempt + 1, failure.getClass().getSimpleName());
+                }
+            }
+        } finally {
+            if (!publishedIds.isEmpty()) {
+                String pubPlaceholders = String.join(",", Collections.nCopies(publishedIds.size(), "?"));
+                List<Object> pubArgs = new ArrayList<>(publishedIds.size() + 1);
+                pubArgs.addAll(publishedIds);
+                pubArgs.add(token);
+                db.update("""
+                        UPDATE outbox_event SET status='PUBLISHED',payload_json=NULL,claim_token=NULL,lease_until=NULL,
+                            finished_at=UTC_TIMESTAMP(3),error_code=NULL
+                        WHERE id IN (""" + pubPlaceholders + ") AND claim_token=?", pubArgs.toArray());
+            }
         }
-        db.update("""
-                UPDATE outbox_event SET status='PUBLISHED',payload_json=NULL,claim_token=NULL,lease_until=NULL,
-                    finished_at=UTC_TIMESTAMP(3),error_code=NULL WHERE id=? AND claim_token=?
-                """, candidate, token);
         return true;
     }
 
@@ -256,18 +325,37 @@ class OutboxRelayJob implements SmartLifecycle {
             String sender = data.path("senderId").asText();
             String room = event.path("roomId").asText();
             BigInteger messageSeq = sequence(data.path("seq").asText());
-            for (var member : roomMembers.activeHumans(room)) {
+            var members = roomMembers.activeHumans(room);
+            List<RoomMembersCache.Member> eligible = new ArrayList<>(members.size());
+            List<String> actors = new ArrayList<>(members.size());
+            for (var member : members) {
                 if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
-                String actor = member.userId();
-                ObjectNode view = data.deepCopy();
-                if (!actor.equals(sender)) view.remove("clientMessageId");
-                JsonNode sanitized = MessageBody.sanitizeForOutput(view.path("kind").asText(), view.path("body"), null);
-                if (sanitized != view.path("body")) {
-                    view.set("body", sanitized);
+                eligible.add(member);
+                actors.add(member.userId());
+            }
+            if (!eligible.isEmpty()) {
+                Map<String, Map<String, JsonNode>> routesByActor = routes.onlineBatch(actors);
+                ObjectNode sharedView = data.deepCopy();
+                sharedView.remove("clientMessageId");
+                JsonNode sanitized = MessageBody.sanitizeForOutput(sharedView.path("kind").asText(), sharedView.path("body"), null);
+                if (sanitized != sharedView.path("body")) {
+                    sharedView.set("body", sanitized);
                 }
-                routes.deliver(eventId, actor, null, "chat.message",
-                        outbox.parse(outbox.encode(fields("roomId", room, "memberEpoch", member.memberEpoch(),
-                                "message", view))), batches);
+                ObjectNode senderView = null;
+                if (data.hasNonNull("clientMessageId")) {
+                    senderView = sharedView.deepCopy();
+                    senderView.put("clientMessageId", data.path("clientMessageId").asText());
+                }
+                for (var member : eligible) {
+                    String actor = member.userId();
+                    Map<String, JsonNode> actorRoutes = routesByActor.get(actor);
+                    if (actorRoutes == null || actorRoutes.isEmpty()) continue;
+                    ObjectNode payload = outbox.createObjectNode();
+                    payload.put("roomId", room);
+                    payload.put("memberEpoch", member.memberEpoch());
+                    payload.set("message", actor.equals(sender) && senderView != null ? senderView : sharedView);
+                    routes.deliverToRoutes(eventId, actor, actorRoutes, null, "chat.message", payload, batches);
+                }
             }
             boolean isBotSender = "BOT".equals(data.path("senderType").textValue());
             if (tasks != null && (event.path("hasTasks").asBoolean()
@@ -276,10 +364,51 @@ class OutboxRelayJob implements SmartLifecycle {
             }
         } else if (tag.equals("bot.task.changed") && tasks != null) {
             tasks.deliverStatus(eventId, event, batches);
-        } else if (tag.equals("chat.read.updated") || tag.equals("rooms.changed") || tag.equals("notifications.changed")) {
+        } else if (tag.equals("rooms.changed")) {
+            consumeRoomsChanged(eventId, event, batches);
+        } else if (tag.equals("chat.read.updated") || tag.equals("notifications.changed")) {
             routes.deliver(eventId, event.path("actorId").asText(), event.path("sessionId").textValue(),
                     tag, event.path("frame"), batches);
         }
         routes.dispatch(batches);
+    }
+
+    private void consumeRoomsChanged(String eventId, JsonNode event, Map<String, List<Map<String, Object>>> batches) {
+        JsonNode frame = event.path("frame");
+        String skipSession = event.path("sessionId").textValue();
+        String singleActor = event.path("actorId").textValue();
+        if (singleActor != null && !singleActor.isBlank()) {
+            routes.deliver(eventId, singleActor, skipSession, "rooms.changed", frame, batches);
+            return;
+        }
+        JsonNode recipientsNode = event.path("recipients");
+        if (recipientsNode.isArray()) {
+            Set<String> recipients = new LinkedHashSet<>();
+            for (JsonNode recipient : recipientsNode) {
+                String actorId = recipient.textValue();
+                if (actorId != null && !actorId.isBlank()) {
+                    recipients.add(actorId);
+                }
+            }
+            routes.deliverBatch(eventId, recipients, skipSession, "rooms.changed", frame, batches);
+            return;
+        }
+        String roomId = event.path("roomId").textValue();
+        if (roomId != null && !roomId.isBlank()) {
+            Set<String> targets = new LinkedHashSet<>();
+            for (var member : roomMembers.activeHumans(roomId)) {
+                targets.add(member.userId());
+            }
+            JsonNode extraNode = event.path("extraRecipients");
+            if (extraNode.isArray()) {
+                for (JsonNode extra : extraNode) {
+                    String actorId = extra.textValue();
+                    if (actorId != null && !actorId.isBlank()) {
+                        targets.add(actorId);
+                    }
+                }
+            }
+            routes.deliverBatch(eventId, targets, skipSession, "rooms.changed", frame, batches);
+        }
     }
 }

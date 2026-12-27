@@ -169,7 +169,6 @@ class BotContextAssembler {
         if (triggerSeq.compareTo(minIncluded) <= 0) {
             return List.of();
         }
-        BigInteger upper = triggerSeq.subtract(BigInteger.ONE);
 
         var redisBySeq = new TreeMap<BigInteger, ObjectNode>(Comparator.reverseOrder());
         for (var node : redisHistory) {
@@ -179,103 +178,90 @@ class BotContextAssembler {
             }
         }
 
-        Iterator<ObjectNode> redisIter = redisBySeq.values().iterator();
-        ObjectNode nextRedis = redisIter.hasNext() ? redisIter.next() : null;
-
-        Iterator<ObjectNode> dbIter = Collections.emptyIterator();
-        ObjectNode nextDb = null;
-        BigInteger expectedSeq = upper;
-        BigInteger dbUpperExclusive = upper.add(BigInteger.ONE);
-        boolean dbStarted = false;
-        boolean dbExhausted = false;
-        boolean noMoreDbPages = false;
-        int dbRowsRead = 0;
-
         List<ObjectNode> selected = new ArrayList<>();
         Set<String> seenMessageIds = new HashSet<>();
         int totalChars = 0;
+        boolean budgetFull = false;
 
-        while (selected.size() < MAX_HISTORY_ROWS) {
-            ObjectNode candidate;
-            if (!dbStarted && nextRedis != null && seqOf(nextRedis).equals(expectedSeq)) {
-                candidate = nextRedis;
-                nextRedis = redisIter.hasNext() ? redisIter.next() : null;
-                expectedSeq = expectedSeq.subtract(BigInteger.ONE);
-                dbUpperExclusive = expectedSeq.add(BigInteger.ONE);
-            } else {
-                dbStarted = true;
-                if (nextDb == null && !dbExhausted) {
-                    if (noMoreDbPages || dbUpperExclusive.compareTo(minIncluded) <= 0 || dbRowsRead >= MAX_HISTORY_ROWS) {
-                        dbExhausted = true;
-                    } else {
-                        int batchLimit = Math.min(DB_PAGE_SIZE, MAX_HISTORY_ROWS - dbRowsRead);
-                        List<ObjectNode> page = loadArchivedPage(roomId, effectiveAfterSeq, dbUpperExclusive, batchLimit);
-                        dbRowsRead += page.size();
-                        if (page.isEmpty()) {
-                            dbExhausted = true;
-                        } else {
-                            dbUpperExclusive = seqOf(page.getLast());
-                            if (page.size() < batchLimit) {
-                                noMoreDbPages = true;
-                            }
-                            dbIter = page.iterator();
-                            nextDb = dbIter.next();
-                        }
-                    }
-                }
-                if (nextRedis == null && nextDb == null) {
-                    break;
-                }
-                if (nextRedis != null && nextDb != null) {
-                    int cmp = seqOf(nextRedis).compareTo(seqOf(nextDb));
-                    if (cmp == 0) {
-                        candidate = nextRedis;
-                        nextRedis = redisIter.hasNext() ? redisIter.next() : null;
-                        nextDb = dbIter.hasNext() ? dbIter.next() : null;
-                    } else if (cmp > 0) {
-                        candidate = nextRedis;
-                        nextRedis = redisIter.hasNext() ? redisIter.next() : null;
-                    } else {
-                        candidate = nextDb;
-                        nextDb = dbIter.hasNext() ? dbIter.next() : null;
-                    }
-                } else if (nextRedis != null) {
-                    candidate = nextRedis;
-                    nextRedis = redisIter.hasNext() ? redisIter.next() : null;
-                } else {
-                    candidate = nextDb;
-                    nextDb = dbIter.hasNext() ? dbIter.next() : null;
-                }
-            }
-
+        // 1. Consume Redis window first (newest to oldest), tolerating legal ADR-0017 seq jumps/gaps.
+        for (ObjectNode candidate : redisBySeq.values()) {
             String messageId = candidate.path("messageId").asText();
             if (!seenMessageIds.add(messageId)) {
                 continue;
             }
             if (!includeSelf && botId.equals(candidate.path("senderId").asText())) {
-                if (!dbStarted && expectedSeq.compareTo(minIncluded) < 0) {
-                    break;
-                }
                 continue;
             }
-
             int cost = messageCharLength(candidate);
             if (selected.isEmpty()) {
                 selected.add(candidate);
                 totalChars += cost;
                 if (totalChars >= maxChars) {
+                    budgetFull = true;
                     break;
                 }
             } else {
                 if (totalChars + cost > maxChars) {
+                    budgetFull = true;
                     break;
                 }
                 selected.add(candidate);
                 totalChars += cost;
             }
-
-            if (!dbStarted && expectedSeq.compareTo(minIncluded) < 0) {
+            if (selected.size() >= MAX_HISTORY_ROWS) {
+                budgetFull = true;
                 break;
+            }
+        }
+
+        // 2. Only when Redis is exhausted without filling budget and older messages may exist before minRedisSeq,
+        //    query MySQL backwards with upper exclusive bound minRedisSeq (i.e. seq <= minRedisSeq - 1).
+        if (!budgetFull) {
+            BigInteger dbUpperExclusive = redisBySeq.isEmpty() ? triggerSeq : redisBySeq.lastKey();
+            int dbRowsRead = 0;
+            while (!budgetFull
+                    && selected.size() < MAX_HISTORY_ROWS
+                    && dbRowsRead < MAX_HISTORY_ROWS
+                    && dbUpperExclusive.compareTo(minIncluded) > 0) {
+                int batchLimit = Math.min(DB_PAGE_SIZE, MAX_HISTORY_ROWS - dbRowsRead);
+                List<ObjectNode> page = loadArchivedPage(roomId, effectiveAfterSeq, dbUpperExclusive, batchLimit);
+                dbRowsRead += page.size();
+                if (page.isEmpty()) {
+                    break;
+                }
+                dbUpperExclusive = seqOf(page.getLast());
+                for (ObjectNode candidate : page) {
+                    String messageId = candidate.path("messageId").asText();
+                    if (!seenMessageIds.add(messageId)) {
+                        continue;
+                    }
+                    if (!includeSelf && botId.equals(candidate.path("senderId").asText())) {
+                        continue;
+                    }
+                    int cost = messageCharLength(candidate);
+                    if (selected.isEmpty()) {
+                        selected.add(candidate);
+                        totalChars += cost;
+                        if (totalChars >= maxChars) {
+                            budgetFull = true;
+                            break;
+                        }
+                    } else {
+                        if (totalChars + cost > maxChars) {
+                            budgetFull = true;
+                            break;
+                        }
+                        selected.add(candidate);
+                        totalChars += cost;
+                    }
+                    if (selected.size() >= MAX_HISTORY_ROWS) {
+                        budgetFull = true;
+                        break;
+                    }
+                }
+                if (page.size() < batchLimit) {
+                    break;
+                }
             }
         }
 
@@ -403,7 +389,7 @@ class BotContextAssembler {
         } else {
             node.putNull("inReplyTo");
         }
-        node.put("committedAt", DirectRoomsController.time(row.get("committed_at")));
+        node.put("committedAt", RoomAccessPolicy.time(row.get("committed_at")));
         return node;
     }
 

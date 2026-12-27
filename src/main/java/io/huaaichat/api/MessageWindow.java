@@ -47,6 +47,7 @@ class MessageWindow {
             return 0
             """, Long.class);
     private static final RedisScript<List> READ = RedisScript.of(new ClassPathResource("redis/read-window.lua"), List.class);
+    static final RedisScript<List> READ_SUMMARY = RedisScript.of(new ClassPathResource("redis/read-room-summary.lua"), List.class);
 
     private final StringRedisTemplate redis;
     private final Outbox codec;
@@ -165,8 +166,50 @@ class MessageWindow {
         }
     }
 
+    record SummaryRange(String room, BigInteger after, BigInteger upper, BigInteger readSeq, int limit) {}
+
+    record RoomSummary(ObjectNode previewMessage, long visibleUnreadCount) {
+        static final RoomSummary EMPTY = new RoomSummary(null, 0L);
+    }
+
     List<ObjectNode> read(Range range) {
         return read(List.of(range)).get(range.room);
+    }
+
+    Map<String, RoomSummary> readSummaries(String actor, List<SummaryRange> ranges) {
+        Map<String, RoomSummary> result = new HashMap<>();
+        String safeActor = actor == null ? "" : actor;
+        // Even an empty list must distinguish a cache outage from an empty window.
+        for (int start = 0; start < Math.max(1, ranges.size()); start += 8) {
+            var keys = new ArrayList<String>();
+            var args = new ArrayList<String>();
+            args.add(safeActor);
+            for (SummaryRange range : ranges.subList(start, Math.min(start + 8, ranges.size()))) {
+                keys.add(INDEX + range.room);
+                result.put(range.room, RoomSummary.EMPTY);
+                args.add(member(range.upper));
+                args.add(member(range.after));
+                args.add(range.readSeq.max(BigInteger.ZERO).toString());
+                args.add(Integer.toString(Math.max(0, range.limit)));
+            }
+            List<?> raw = cached(() -> redis.execute(READ_SUMMARY, keys, args.toArray()));
+            if (raw == null) continue;
+            for (int i = 0; i + 3 < raw.size(); i += 4) {
+                String room = (String) raw.get(i);
+                String seq = (String) raw.get(i + 1);
+                JsonNode item = codec.parse((String) raw.get(i + 2));
+                long unread = Long.parseLong(raw.get(i + 3).toString());
+                ObjectNode preview = null;
+                if (item instanceof ObjectNode row && room.equals(row.path("roomId").textValue())
+                        && seq.equals(row.path("seq").textValue()) && row.hasNonNull("messageId")) {
+                    row.remove(List.of("sourceRunId", "roomId"));
+                    if (!row.hasNonNull("clientMessageId")) row.remove("clientMessageId");
+                    preview = row;
+                }
+                result.put(room, new RoomSummary(preview, unread));
+            }
+        }
+        return result;
     }
 
     Map<String, List<ObjectNode>> read(List<Range> ranges) {
