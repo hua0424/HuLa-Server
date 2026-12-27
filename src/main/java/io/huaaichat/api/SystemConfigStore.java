@@ -32,6 +32,21 @@ class SystemConfigStore {
     static final int DEFAULT_REPLY_INLINE_MAX_BYTES = 65_536;
     static final int MIN_REPLY_INLINE_MAX_BYTES = 256;
     static final int MAX_REPLY_INLINE_MAX_BYTES = 262_144;
+    static final String GROUP_BOT_CHAIN = "bot_chain";
+    static final String KEY_CHAIN_MAX_HOPS = "bot.chain.max_hops";
+    static final String KEY_CHAIN_MAX_TASKS = "bot.chain.max_tasks";
+    static final String KEY_CHAIN_WINDOW_SECONDS = "bot.chain.window_seconds";
+    static final int DEFAULT_CHAIN_MAX_HOPS = 5;
+    static final int MIN_CHAIN_MAX_HOPS = 1;
+    static final int MAX_CHAIN_MAX_HOPS = 50;
+    static final int DEFAULT_CHAIN_MAX_TASKS = 10;
+    static final int MIN_CHAIN_MAX_TASKS = 1;
+    static final int MAX_CHAIN_MAX_TASKS = 200;
+    static final int DEFAULT_CHAIN_WINDOW_SECONDS = 1800;
+    static final int MIN_CHAIN_WINDOW_SECONDS = 60;
+    static final int MAX_CHAIN_WINDOW_SECONDS = 86_400;
+
+    record BotChainLimits(int maxHops, int maxTasks, int windowSeconds) {}
 
     private final JdbcTemplate db;
     private final StringRedisTemplate redis;
@@ -109,23 +124,39 @@ class SystemConfigStore {
     }
 
     int replyInlineMaxBytes() {
-        String raw = getGroup(GROUP_BOT_REPLY).get(KEY_REPLY_INLINE_MAX_BYTES);
+        return parseBoundedInt(getGroup(GROUP_BOT_REPLY), GROUP_BOT_REPLY, KEY_REPLY_INLINE_MAX_BYTES,
+                MIN_REPLY_INLINE_MAX_BYTES, MAX_REPLY_INLINE_MAX_BYTES, DEFAULT_REPLY_INLINE_MAX_BYTES);
+    }
+
+    BotChainLimits botChainLimits() {
+        Map<String, String> values = getGroup(GROUP_BOT_CHAIN);
+        int maxHops = parseBoundedInt(values, GROUP_BOT_CHAIN, KEY_CHAIN_MAX_HOPS,
+                MIN_CHAIN_MAX_HOPS, MAX_CHAIN_MAX_HOPS, DEFAULT_CHAIN_MAX_HOPS);
+        int maxTasks = parseBoundedInt(values, GROUP_BOT_CHAIN, KEY_CHAIN_MAX_TASKS,
+                MIN_CHAIN_MAX_TASKS, MAX_CHAIN_MAX_TASKS, DEFAULT_CHAIN_MAX_TASKS);
+        int windowSeconds = parseBoundedInt(values, GROUP_BOT_CHAIN, KEY_CHAIN_WINDOW_SECONDS,
+                MIN_CHAIN_WINDOW_SECONDS, MAX_CHAIN_WINDOW_SECONDS, DEFAULT_CHAIN_WINDOW_SECONDS);
+        return new BotChainLimits(maxHops, maxTasks, windowSeconds);
+    }
+
+    private int parseBoundedInt(Map<String, String> values, String group, String key,
+                                int min, int max, int defaultValue) {
+        String raw = values.get(key);
         if (raw == null || raw.isBlank()) {
-            return DEFAULT_REPLY_INLINE_MAX_BYTES;
+            return defaultValue;
         }
         try {
             int parsed = Integer.parseInt(raw.trim());
-            if (parsed < MIN_REPLY_INLINE_MAX_BYTES || parsed > MAX_REPLY_INLINE_MAX_BYTES) {
+            if (parsed < min || parsed > max) {
                 LOG.warn("Out-of-range system_config group={} key={} value={} allowed={}..{}, using default={}",
-                        GROUP_BOT_REPLY, KEY_REPLY_INLINE_MAX_BYTES, raw,
-                        MIN_REPLY_INLINE_MAX_BYTES, MAX_REPLY_INLINE_MAX_BYTES, DEFAULT_REPLY_INLINE_MAX_BYTES);
-                return DEFAULT_REPLY_INLINE_MAX_BYTES;
+                        group, key, raw, min, max, defaultValue);
+                return defaultValue;
             }
             return parsed;
         } catch (NumberFormatException failure) {
             LOG.warn("Invalid integer system_config group={} key={} value={}, using default={}",
-                    GROUP_BOT_REPLY, KEY_REPLY_INLINE_MAX_BYTES, raw, DEFAULT_REPLY_INLINE_MAX_BYTES);
-            return DEFAULT_REPLY_INLINE_MAX_BYTES;
+                    group, key, raw, defaultValue);
+            return defaultValue;
         }
     }
 

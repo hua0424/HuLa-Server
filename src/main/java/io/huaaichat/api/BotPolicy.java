@@ -124,15 +124,25 @@ final class BotPolicy {
     }
 
     ChatApi.Problem checkGroupTrigger(String actorId, BotInfo bot) {
+        return checkGroupTrigger(actorId, null, bot);
+    }
+
+    ChatApi.Problem checkGroupTrigger(String actorId, String actorOwnerId, BotInfo bot) {
         if (!allowsGroup()) return denied();
         if (bot == null || !bot.enabled()) return ChatApi.problem(404, "USER_NOT_FOUND");
-        if (bot.isOwner(actorId)) return null;
+        boolean ownerOrSibling = bot.isOwner(actorId)
+                || (actorOwnerId != null && actorOwnerId.equals(bot.ownerId()));
+        if (ownerOrSibling) return null;
         if (bot.sharePolicy() == SharePolicy.PRIVATE) return privateDenied();
         return null;
     }
 
     void requireGroupTrigger(String actorId, BotInfo bot) {
-        ChatApi.Problem problem = checkGroupTrigger(actorId, bot);
+        requireGroupTrigger(actorId, null, bot);
+    }
+
+    void requireGroupTrigger(String actorId, String actorOwnerId, BotInfo bot) {
+        ChatApi.Problem problem = checkGroupTrigger(actorId, actorOwnerId, bot);
         if (problem != null) throw problem;
     }
 

@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Isolation;
@@ -109,6 +110,18 @@ class BotTasks {
         return Hosts.enabled(row) && host.equals(bot(target, true).get("host_id"));
     }
 
+    record ChainContext(String chainId, String rootTriggerUserId, String sourceRunId, int hopCount) {}
+
+    record EnqueuedBotTask(String botId, String state, String failureCode) {
+        Map<String, Object> toView() {
+            var view = fields("botId", botId, "state", state);
+            if (failureCode != null) {
+                view.put("failureCode", failureCode);
+            }
+            return view;
+        }
+    }
+
     void ensureNoInFlightLegacy(String room, String sender, BigInteger senderEpoch, List<String> mentions) {
         for (String actor : mentions.stream().sorted().toList()) {
             var instance = bot(actor, false);
@@ -116,15 +129,95 @@ class BotTasks {
             // A keyless legacy task cannot identify a retry. Wait only while it is in flight.
             if (!db.queryForList("""
                     SELECT delivery_id FROM bot_task WHERE trigger_user_id=? AND trigger_client_message_id IS NULL
+                      AND source_run_id IS NULL
                       AND room_id=? AND trigger_member_epoch=? AND target_bot_id=?
                       AND state IN ('PENDING_HANDOVER','QUEUED','RUNNING','UNKNOWN_AFTER_RESTART') LIMIT 1
                     """, sender, room, senderEpoch, actor).isEmpty()) throw problem(503, "SEND_IN_PROGRESS");
         }
     }
 
-    void enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq, List<String> mentions,
-                 String clientId, String digest, Timestamp committed) {
-        ensureNoInFlightLegacy(room, sender, senderEpoch, mentions);
+    ChainContext prepareBotChainTrigger(String hostId, String senderBotId, String sourceRunId,
+                                        List<String> targetBotIds, SystemConfigStore.BotChainLimits limits) {
+        var sourceTask = find("run_id", sourceRunId, true);
+        if (sourceTask.isEmpty()
+                || !hostId.equals(sourceTask.get("host_id"))
+                || !senderBotId.equals(sourceTask.get("target_bot_id"))
+                || !"RUNNING".equals(sourceTask.get("state"))) {
+            throw problem(404, "RUN_NOT_FOUND");
+        }
+        String chainId = str(sourceTask, "chain_id");
+        if (chainId == null) {
+            chainId = str(sourceTask, "delivery_id");
+        }
+        String rootTriggerUserId = str(sourceTask, "root_trigger_user_id");
+        if (rootTriggerUserId == null) {
+            rootTriggerUserId = str(sourceTask, "trigger_user_id");
+        }
+        Object hopObj = sourceTask.get("hop_count");
+        int sourceHop = hopObj instanceof Number n ? n.intValue() : 0;
+        int nextHop = sourceHop + 1;
+
+        List<String> sortedTargets = targetBotIds.stream().distinct().sorted().toList();
+        if (!sortedTargets.isEmpty()) {
+            String placeholders = String.join(",", Collections.nCopies(sortedTargets.size(), "?"));
+            var dupArgs = new ArrayList<Object>(sortedTargets.size() + 1);
+            dupArgs.add(sourceRunId);
+            dupArgs.addAll(sortedTargets);
+            if (!db.queryForList(
+                    "SELECT target_bot_id FROM bot_task WHERE source_run_id=? AND target_bot_id IN ("
+                            + placeholders + ") LIMIT 1",
+                    dupArgs.toArray()).isEmpty()) {
+                throw problem(403, "BOT_DUPLICATE_MENTION_IN_TURN");
+            }
+        }
+
+        var windowRows = db.queryForList("""
+                SELECT COUNT(*) AS recent_bot_tasks, MIN(hop_count) AS min_recent_hop
+                FROM bot_task
+                WHERE chain_id = ?
+                  AND created_at >= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL ? SECOND)
+                  AND source_run_id IS NOT NULL
+                """, chainId, limits.windowSeconds());
+        long recentBotTasks = 0L;
+        Integer minRecentHop = null;
+        if (!windowRows.isEmpty()) {
+            var row = windowRows.getFirst();
+            Object countObj = row.get("recent_bot_tasks");
+            if (countObj instanceof Number n) {
+                recentBotTasks = n.longValue();
+            }
+            Object minHopObj = row.get("min_recent_hop");
+            if (minHopObj instanceof Number n) {
+                minRecentHop = n.intValue();
+            }
+        }
+        int windowHop = (recentBotTasks == 0L || minRecentHop == null) ? 1 : (nextHop - minRecentHop) + 1;
+        if (windowHop > limits.maxHops()) {
+            throw problem(403, "BOT_CHAIN_LIMIT_EXCEEDED",
+                    "Bot-to-Bot chain max hops exceeded (" + windowHop + " > " + limits.maxHops()
+                            + " within " + limits.windowSeconds() + "s)");
+        }
+        if (recentBotTasks + sortedTargets.size() > limits.maxTasks()) {
+            throw problem(403, "BOT_CHAIN_LIMIT_EXCEEDED",
+                    "Bot-to-Bot chain max tasks exceeded (" + (recentBotTasks + sortedTargets.size())
+                            + " > " + limits.maxTasks() + " within " + limits.windowSeconds() + "s)");
+        }
+        return new ChainContext(chainId, rootTriggerUserId, sourceRunId, nextHop);
+    }
+
+    List<EnqueuedBotTask> enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq,
+                                  List<String> mentions, String clientId, String digest, Timestamp committed) {
+        return enqueue(room, sender, senderEpoch, message, seq, mentions, clientId, digest, committed, null);
+    }
+
+    List<EnqueuedBotTask> enqueue(String room, String sender, BigInteger senderEpoch, String message, BigInteger seq,
+                                  List<String> mentions, String clientId, String digest, Timestamp committed,
+                                  ChainContext chain) {
+        String sourceRunId = chain == null ? null : chain.sourceRunId();
+        if (clientId == null && sourceRunId == null) {
+            ensureNoInFlightLegacy(room, sender, senderEpoch, mentions);
+        }
+        var enqueued = new ArrayList<EnqueuedBotTask>();
         for (String actor : mentions.stream().sorted().toList()) {
             var instance = bot(actor, false);
             if (!Hosts.enabled(instance)) continue;
@@ -133,6 +226,8 @@ class BotTasks {
             String epoch = null;
             String delivery = id("del_");
             String state = missing ? "FAILED" : "OFFLINE";
+            String failureCode = missing ? "FRAMEWORK_NOT_CONFIGURED" : null;
+            String failureSummary = missing ? "该 Bot 尚未配置 Agent 框架，请先在管理面板选择框架" : null;
             if (!missing) {
                 var parent = hosts.route(host, false);
                 epoch = str(parent, "active_connection_epoch");
@@ -146,18 +241,32 @@ class BotTasks {
             }
             Object targetEpoch = db.queryForObject("SELECT member_epoch FROM room_member WHERE room_id=? AND user_id=?",
                     BigInteger.class, room, actor);
-            db.update("""
-                    INSERT INTO bot_task(delivery_id,host_id,room_id,message_id,message_seq,trigger_user_id,trigger_member_epoch,
-                      target_bot_id,target_member_epoch,expected_connection_epoch,handover_deadline,state,created_at,updated_at,
-                      trigger_client_message_id,trigger_request_digest,trigger_committed_at,failure_code,failure_summary,finished_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,IF(?='PENDING_HANDOVER',UTC_TIMESTAMP(3)+INTERVAL 60 SECOND,NULL),
-                      ?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3),?,?,?,?,?,IF(?,UTC_TIMESTAMP(3),NULL))
-                    """, delivery, host, room, message, seq, sender, senderEpoch, actor, targetEpoch,
-                    state.equals("PENDING_HANDOVER") ? epoch : null, state, state, clientId, digest, committed,
-                    missing ? "FRAMEWORK_NOT_CONFIGURED" : null,
-                    missing ? "该 Bot 尚未配置 Agent 框架，请先在管理面板选择框架" : null, missing);
+            String chainId = chain != null ? chain.chainId() : delivery;
+            String rootTriggerUserId = chain != null ? chain.rootTriggerUserId() : sender;
+            int hopCount = chain != null ? chain.hopCount() : 0;
+            try {
+                db.update("""
+                        INSERT INTO bot_task(delivery_id,host_id,room_id,message_id,message_seq,trigger_user_id,
+                          chain_id,root_trigger_user_id,source_run_id,hop_count,trigger_member_epoch,
+                          target_bot_id,target_member_epoch,expected_connection_epoch,handover_deadline,state,created_at,updated_at,
+                          trigger_client_message_id,trigger_request_digest,trigger_committed_at,failure_code,failure_summary,finished_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,
+                          ?,?,?,IF(?='PENDING_HANDOVER',UTC_TIMESTAMP(3)+INTERVAL 60 SECOND,NULL),
+                          ?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3),?,?,?,?,?,IF(?,UTC_TIMESTAMP(3),NULL))
+                        """, delivery, host, room, message, seq, sender,
+                        chainId, rootTriggerUserId, sourceRunId, hopCount, senderEpoch,
+                        actor, targetEpoch, state.equals("PENDING_HANDOVER") ? epoch : null, state, state,
+                        clientId, digest, committed, failureCode, failureSummary, missing);
+            } catch (DuplicateKeyException duplicate) {
+                if (sourceRunId != null) {
+                    throw problem(403, "BOT_DUPLICATE_MENTION_IN_TURN");
+                }
+                throw duplicate;
+            }
             if (missing) changed(findDelivery(delivery), null);
+            enqueued.add(new EnqueuedBotTask(actor, state, failureCode));
         }
+        return List.copyOf(enqueued);
     }
 
     List<Map<String, Object>> deliveries(String message, String actor) {
@@ -483,7 +592,7 @@ class BotTasks {
     @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
     Map<String, Object> status(@PathVariable String room, @RequestBody JsonNode input, HttpServletRequest request) {
         String actor = humans.require(request).userId();
-        DirectRoomsController.access(db, identifier(room), actor, false, false);
+        var access = DirectRoomsController.access(db, identifier(room), actor, false, false);
         var messages = input.path("messageIds");
         if (!messages.isArray() || messages.size() > 50) throw problem(400, "INVALID_ARGUMENT");
         var items = new ArrayList<Map<String, Object>>();
@@ -491,8 +600,13 @@ class BotTasks {
         messages.forEach(message -> unique.add(identifier(message.textValue())));
         for (String message : unique) {
             db.queryForList("""
-                    SELECT * FROM bot_task WHERE message_id=? AND room_id=? AND trigger_user_id=?
-                    """, message, room, actor).stream().filter(this::allowed).map(this::view).forEach(items::add);
+                    SELECT * FROM bot_task WHERE message_id=? AND room_id=?
+                      AND (trigger_user_id=? OR root_trigger_user_id=?)
+                    """, message, room, actor, actor).stream()
+                    .filter(t -> sequence(t.get("message_seq").toString()).compareTo(access.joinAfter()) > 0)
+                    .filter(this::allowed)
+                    .map(this::view)
+                    .forEach(items::add);
         }
         return fields("items", items);
     }
@@ -779,6 +893,8 @@ class BotTasks {
         String room = str(task, "room_id");
         String roomType = str(task, "room_type");
         String sender = str(task, "trigger_user_id");
+        String root = str(task, "root_trigger_user_id");
+        String observer = root != null ? root : sender;
         String target = str(task, "target_bot_id");
         BigInteger messageSeq = sequence(task.get("message_seq").toString());
         boolean allowed = allowed(task);
@@ -787,11 +903,11 @@ class BotTasks {
             if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
             String actor = member.userId();
             String epoch = member.memberEpoch();
-            if (actor.equals(sender) && allowed) {
+            if (actor.equals(observer) && allowed) {
                 routes.deliver(eventId, actor, null, "chat.task.updated", outbox.parse(outbox.encode(
                         fields("roomId", room, "memberEpoch", epoch, "messageId", task.get("message_id"), "task", view(task)))), batches);
             }
-            if ("GROUP".equals(roomType) && !actor.equals(sender)
+            if ("GROUP".equals(roomType) && !actor.equals(observer)
                     && state != null && (allowed || "DONE".equals(state))
                     && (!"BUSY".equals(state) || RUNNING.contains(str(task, "state")))) {
                 routes.deliver(eventId, actor, null, "chat.run.status", outbox.parse(outbox.encode(

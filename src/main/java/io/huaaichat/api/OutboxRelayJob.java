@@ -269,8 +269,9 @@ class OutboxRelayJob implements SmartLifecycle {
                         outbox.parse(outbox.encode(fields("roomId", room, "memberEpoch", member.memberEpoch(),
                                 "message", view))), batches);
             }
-            if (tasks != null && !"BOT".equals(data.path("senderType").textValue())
-                    && (event.path("hasTasks").asBoolean() || data.path("mentions").size() > 0)) {
+            boolean isBotSender = "BOT".equals(data.path("senderType").textValue());
+            if (tasks != null && (event.path("hasTasks").asBoolean()
+                    || (!isBotSender && data.path("mentions").size() > 0))) {
                 tasks.triggers(eventId, data, batches);
             }
         } else if (tag.equals("bot.task.changed") && tasks != null) {

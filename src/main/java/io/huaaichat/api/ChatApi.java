@@ -78,18 +78,32 @@ final class ChatApi {
         return new Problem(status, code);
     }
 
+    static Problem problem(int status, String code, String detailMessage) {
+        return new Problem(status, code, null, detailMessage);
+    }
+
     static class Problem extends RuntimeException {
         final int status;
         final String contentRange;
+        final String detailMessage;
 
         Problem(int status, String code) {
-            this(status, code, null);
+            this(status, code, null, null);
         }
 
         Problem(int status, String code, String contentRange) {
+            this(status, code, contentRange, null);
+        }
+
+        Problem(int status, String code, String contentRange, String detailMessage) {
             super(code);
             this.status = status;
             this.contentRange = contentRange;
+            this.detailMessage = detailMessage;
+        }
+
+        String detailMessage() {
+            return detailMessage != null ? detailMessage : getMessage();
         }
     }
 }
@@ -117,6 +131,6 @@ class ChatErrors {
         if ("HEAD".equals(request.getMethod())) return response.build();
         return response.body(new ApiErrorController.ErrorBody(
                 (String) request.getAttribute(RequestIdFilter.ATTRIBUTE),
-                new ApiErrorController.ErrorDetail(failure.getMessage(), failure.getMessage())));
+                new ApiErrorController.ErrorDetail(failure.getMessage(), failure.detailMessage())));
     }
 }

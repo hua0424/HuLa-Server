@@ -131,7 +131,9 @@ class BotContextAssembler {
         if (quotedNode != null) {
             userIds.add(quotedNode.path("senderId").asText());
         }
-        Map<String, String> displayNames = resolveDisplayNames(roomId, group, userIds);
+        ResolvedSenders senders = resolveDisplayNames(roomId, group, userIds);
+        Map<String, String> displayNames = senders.displayNames();
+        String triggerSenderType = senders.accountTypes().getOrDefault(triggerSenderId, "HUMAN");
 
         List<Map<String, Object>> projectedContext = new ArrayList<>(contextNodes.size());
         for (var node : contextNodes) {
@@ -148,6 +150,7 @@ class BotContextAssembler {
                 "botDisplayName", displayNames.getOrDefault(botId, botId),
                 "triggerSenderId", triggerSenderId,
                 "triggerSenderDisplayName", displayNames.getOrDefault(triggerSenderId, triggerSenderId),
+                "triggerSenderType", triggerSenderType,
                 "triggerMessageSeq", triggerSeq.toString(),
                 "effectiveAfterSeq", effectiveAfterSeq.toString(),
                 "targetMemberEpoch", targetMemberEpoch.toString(),
@@ -337,10 +340,13 @@ class BotContextAssembler {
         return result;
     }
 
-    private Map<String, String> resolveDisplayNames(String roomId, boolean group, Set<String> userIds) {
+    private record ResolvedSenders(Map<String, String> displayNames, Map<String, String> accountTypes) {}
+
+    private ResolvedSenders resolveDisplayNames(String roomId, boolean group, Set<String> userIds) {
         Map<String, String> names = new HashMap<>(userIds.size());
+        Map<String, String> accountTypes = new HashMap<>(userIds.size());
         if (userIds.isEmpty()) {
-            return names;
+            return new ResolvedSenders(names, accountTypes);
         }
         List<String> allIds = new ArrayList<>(userIds);
         for (int start = 0; start < allIds.size(); start += NAME_BATCH_SIZE) {
@@ -348,13 +354,17 @@ class BotContextAssembler {
             String placeholders = String.join(",", Collections.nCopies(chunk.size(), "?"));
             // Do NOT filter account.status = 'ACTIVE' so deleted bots / disabled accounts keep historical display names.
             var accountRows = db.queryForList(
-                    "SELECT id, display_name FROM account WHERE id IN (" + placeholders + ")",
+                    "SELECT id, display_name, account_type FROM account WHERE id IN (" + placeholders + ")",
                     chunk.toArray());
             for (var row : accountRows) {
                 String id = (String) row.get("id");
                 String displayName = (String) row.get("display_name");
+                String accountType = (String) row.get("account_type");
                 if (id != null && displayName != null && !displayName.isBlank()) {
                     names.put(id, displayName);
+                }
+                if (id != null && accountType != null && !accountType.isBlank()) {
+                    accountTypes.put(id, accountType);
                 }
             }
             if (group) {
@@ -376,7 +386,7 @@ class BotContextAssembler {
                 }
             }
         }
-        return names;
+        return new ResolvedSenders(names, accountTypes);
     }
 
     private ObjectNode toMessageNode(Map<String, Object> row) {
