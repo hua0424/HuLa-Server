@@ -137,6 +137,27 @@ class BotPolicyTest {
         assertDoesNotThrow(() -> all.requireGroupTrigger(OTHER, pub));
     }
 
+    @Test void groupTriggerSupportsSameOwnerPrivateExemptionAndBlocksCrossOwnerPrivate() {
+        var all = new BotPolicy("ALL");
+        var directOnly = new BotPolicy("DIRECT_ONLY");
+        var priv = bot(true, BotPolicy.SharePolicy.PRIVATE);
+        var appr = bot(true, BotPolicy.SharePolicy.APPROVAL);
+        var pub = bot(true, BotPolicy.SharePolicy.PUBLIC);
+
+        // Same-owner sibling Bot triggers PRIVATE Bot -> exempt & allowed.
+        assertDoesNotThrow(() -> all.requireGroupTrigger("bot_sender", OWNER, priv));
+        // Cross-owner Bot triggers PRIVATE Bot -> 403 BOT_PRIVATE.
+        assertProblem(403, "BOT_PRIVATE", () -> all.requireGroupTrigger("bot_other", OTHER, priv));
+        // Cross-owner Bot triggers APPROVAL / PUBLIC Bot -> allowed.
+        assertDoesNotThrow(() -> all.requireGroupTrigger("bot_other", OTHER, appr));
+        assertDoesNotThrow(() -> all.requireGroupTrigger("bot_other", OTHER, pub));
+        // Human side passes null actorOwnerId: owner allowed, non-owner denied.
+        assertDoesNotThrow(() -> all.requireGroupTrigger(OWNER, null, priv));
+        assertProblem(403, "BOT_PRIVATE", () -> all.requireGroupTrigger(OTHER, null, priv));
+        // Non-ALL mode still short-circuits even for sibling PRIVATE Bots.
+        assertProblem(403, "BOT_POLICY_DENIED", () -> directOnly.requireGroupTrigger("bot_sender", OWNER, priv));
+    }
+
     @Test void sharePolicyParsingAndDescriptionNormalizationBoundaries() {
         assertEquals(BotPolicy.SharePolicy.PRIVATE, BotPolicy.SharePolicy.parse("PRIVATE"));
         assertEquals(BotPolicy.SharePolicy.APPROVAL, BotPolicy.SharePolicy.parse("APPROVAL"));

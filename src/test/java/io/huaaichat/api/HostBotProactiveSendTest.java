@@ -222,24 +222,22 @@ class HostBotProactiveSendTest {
         assertProblem(403, "BOT_NOT_FRIEND",
                 () -> controller.openDirectRoom("bot_1", json.valueToTree(fields("peerUserId", "u_revoked")), request));
 
-        // 6. Inactive human or disabled/deleted Bot peer -> 404 ROOM_FORBIDDEN.
+        // 6. Inactive/missing human or disabled Bot peer -> 404 ROOM_FORBIDDEN; active Bot peer -> 403 BOT_POLICY_DENIED (#629).
         stubActiveBot("h_1", "bot_1", "u_owner", "PUBLIC");
         stubFriendship("bot_1", "u_disabled", true);
-        stubActivePeer("u_disabled", false);
+        stubPeerAccount("u_disabled", "HUMAN", "DISABLED");
         assertProblem(404, "ROOM_FORBIDDEN",
                 () -> controller.openDirectRoom("bot_1", json.valueToTree(fields("peerUserId", "u_disabled")), request));
 
         stubFriendship("bot_1", "bot_disabled", true);
-        stubActivePeer("bot_disabled", false);
+        stubPeerAccount("bot_disabled", "BOT", "DISABLED");
         assertProblem(404, "ROOM_FORBIDDEN",
                 () -> controller.openDirectRoom("bot_1", json.valueToTree(fields("peerUserId", "bot_disabled")), request));
 
-        // Verify active peer SQL checks account.status='ACTIVE' and Bot enabled=1 AND deleted_at IS NULL.
-        var sqlCaptor = ArgumentCaptor.forClass(String.class);
-        verify(db, atLeastOnce()).queryForList(sqlCaptor.capture(), eq("bot_disabled"));
-        assertThat(sqlCaptor.getAllValues().getLast())
-                .contains("a.status='ACTIVE'")
-                .contains("b.enabled=1 AND b.deleted_at IS NULL");
+        stubFriendship("bot_1", "bot_peer", true);
+        stubPeerAccount("bot_peer", "BOT", "ACTIVE");
+        assertProblem(403, "BOT_POLICY_DENIED",
+                () -> controller.openDirectRoom("bot_1", json.valueToTree(fields("peerUserId", "bot_peer")), request));
 
         // 7. Bidirectional user_block -> 403 USER_BLOCKED.
         stubFriendship("bot_1", "u_blocked", true);
@@ -353,10 +351,11 @@ class HostBotProactiveSendTest {
         assertProblem(403, "BOT_POLICY_DENIED", () -> directOnlyController.sendMessage("bot_1", "r_group",
                 json.valueToTree(fields("text", "hello")), request));
 
-        // 5. Direct room #618 revocation & PRIVATE & inactive peer checks at messages entry.
+        // 5. Direct room #618 revocation & PRIVATE & inactive/BOT peer checks at messages entry.
         stubAccess("bot_1", "r_dir", "DIRECT", "BOT", false, null, "u_2", 0L, 10L, false);
         stubActiveBot("h_1", "bot_1", "u_owner", "PRIVATE");
         stubFriendship("bot_1", "u_2", true);
+        stubActivePeer("u_2", true);
         assertProblem(403, "BOT_PRIVATE", () -> controller.sendMessage("bot_1", "r_dir",
                 json.valueToTree(fields("text", "hi")), request));
 
@@ -368,6 +367,11 @@ class HostBotProactiveSendTest {
         stubFriendship("bot_1", "u_2", true);
         stubActivePeer("u_2", false);
         assertProblem(404, "ROOM_FORBIDDEN", () -> controller.sendMessage("bot_1", "r_dir",
+                json.valueToTree(fields("text", "hi")), request));
+
+        stubAccess("bot_1", "r_dir_bot", "DIRECT", "BOT", false, null, "bot_peer", 0L, 10L, false);
+        stubPeerAccount("bot_peer", "BOT", "ACTIVE");
+        assertProblem(403, "BOT_POLICY_DENIED", () -> controller.sendMessage("bot_1", "r_dir_bot",
                 json.valueToTree(fields("text", "hi")), request));
 
         // 6. Direct room forbids non-empty mentions (400 INVALID_ARGUMENT), explicit null mentions/inReplyTo -> 400,
@@ -426,7 +430,9 @@ class HostBotProactiveSendTest {
                 .andExpect(jsonPath("$.roomId").value("r_dir"))
                 .andExpect(jsonPath("$.messageId", isA(String.class)))
                 .andExpect(jsonPath("$.seq").value("42"))
-                .andExpect(jsonPath("$.length()").value(3))
+                .andExpect(jsonPath("$.triggeredBots").isArray())
+                .andExpect(jsonPath("$.triggeredBots.length()").value(0))
+                .andExpect(jsonPath("$.length()").value(4))
                 .andExpect(jsonPath("$.committedAt").doesNotExist())
                 .andExpect(jsonPath("$.message").doesNotExist())
                 .andExpect(jsonPath("$.receipt").doesNotExist())
@@ -544,7 +550,8 @@ class HostBotProactiveSendTest {
         var textResp = controller.sendMessage("bot_1", "r_text_fast",
                 json.valueToTree(fields("text", "fast plain text")), request);
         assertThat(textResp.getStatusCode().value()).isEqualTo(201);
-        assertThat(textResp.getBody()).containsOnlyKeys("roomId", "messageId", "seq");
+        assertThat(textResp.getBody()).containsOnlyKeys("roomId", "messageId", "seq", "triggeredBots");
+        assertThat(textResp.getBody().get("triggeredBots")).isEqualTo(List.of());
         verifyNoInteractions(txManager);
         verify(db, times(1)).queryForList(contains("FROM bot b JOIN account a"), eq("bot_1"), eq("h_1"));
         verify(db, times(1)).query(contains("JOIN room_member m"), any(RowMapper.class), eq("bot_1"), eq("r_text_fast"));
@@ -640,8 +647,13 @@ class HostBotProactiveSendTest {
     }
 
     private void stubActivePeer(String peerId, boolean active) {
-        when(db.queryForList(contains("LEFT JOIN bot b ON b.bot_id=a.id"), eq(peerId)))
-                .thenReturn(active ? List.of(Map.of("id", peerId)) : List.of());
+        when(db.queryForList(contains("SELECT a.account_type,a.status"), eq(peerId)))
+                .thenReturn(active ? List.of(Map.of("account_type", "HUMAN", "status", "ACTIVE")) : List.of());
+    }
+
+    private void stubPeerAccount(String peerId, String accountType, String status) {
+        when(db.queryForList(contains("SELECT a.account_type,a.status"), eq(peerId)))
+                .thenReturn(List.of(Map.of("account_type", accountType, "status", status)));
     }
 
     private java.sql.ResultSet mockAccessResultSet(String roomType, String role, boolean allMuted,

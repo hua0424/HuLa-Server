@@ -34,13 +34,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * #628 Core Test Group 2:
- * Zero bot-to-bot trigger guarantee:
- * 1) POST /api/v2/host/bots/{botId}/rooms/{roomId}/messages mentioning humans and other bots
- *    (including muted bots via checkBotMuted=false) persists & broadcasts with full mentions,
- *    returns 201 {roomId, messageId, seq}, and creates ZERO bot_task records.
- * 2) OutboxRelayJob.consume() skips tasks.triggers() whenever senderType == "BOT" (both group
- *    mentions and direct hasTasks=true) while preserving HUMAN triggers in both group and direct rooms.
+ * #628 / #629 Dual-track isolation & zero-trigger regression:
+ * 1) Proactive group message mentioning only humans ignores sourceRunId, persists & broadcasts mentions,
+ *    returns 201 {roomId, messageId, seq, triggeredBots: []}, and creates ZERO bot_task records.
+ * 2) OutboxRelayJob.consume() dual-track guard (#629):
+ *    - BOT + hasTasks=false (even with mentions) skips tasks.triggers() (zero DB query for passive finish & human-only mentions);
+ *    - BOT + hasTasks=true (explicit proactive Bot-to-Bot trigger) invokes tasks.triggers();
+ *    - HUMAN with mentions (group) or hasTasks=true (direct) preserves triggers.
  */
 class BotMessageZeroTriggerTest {
     private final ObjectMapper json = new ObjectMapper();
@@ -89,7 +89,7 @@ class BotMessageZeroTriggerTest {
     }
 
     @Test
-    void groupMessageMentioningHumanAndOtherMutedOrActiveBotsCommitsBroadcastsAndCreatesZeroTasks() throws Exception {
+    void groupMessageMentioningOnlyHumansIgnoresSourceRunIdCommitsBroadcastsAndCreatesZeroTasks() throws Exception {
         // Active sender bot_1.
         Map<String, Object> botRow = new LinkedHashMap<>();
         botRow.put("id", "bot_1");
@@ -125,13 +125,11 @@ class BotMessageZeroTriggerTest {
                     return List.of(inv.<RowMapper<?>>getArgument(1).mapRow(rs, 0));
                 });
 
-        // Mentions targets: active human u_2, active bot_2, AND speak-muted bot_muted (must NOT be rejected since checkBotMuted=false!).
+        // Mentions targets: active humans u_2 and u_3 (deduplicated).
         when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_group"), eq("u_2")))
                 .thenReturn(List.of(mentionRow("HUMAN", null)));
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_group"), eq("bot_2")))
-                .thenReturn(List.of(mentionRow("BOT", null)));
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_group"), eq("bot_muted")))
-                .thenReturn(List.of(mentionRow("BOT", Timestamp.from(now.plusSeconds(3600)))));
+        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_group"), eq("u_3")))
+                .thenReturn(List.of(mentionRow("HUMAN", null)));
 
         MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
                 .setControllerAdvice(new ChatErrors())
@@ -141,15 +139,18 @@ class BotMessageZeroTriggerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
-                                  "text": "@Alice @Bot2 @MutedBot 同步一下进度",
-                                  "mentions": ["u_2", "bot_2", "bot_muted", "bot_2"]
+                                  "text": "@Alice @Bob 同步一下进度",
+                                  "mentions": ["u_2", "u_3", "u_2"],
+                                  "sourceRunId": "ignored_when_no_bot_targets"
                                 }
                                 """))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.roomId").value("r_group"))
                 .andExpect(jsonPath("$.messageId", isA(String.class)))
                 .andExpect(jsonPath("$.seq").value("88"))
-                .andExpect(jsonPath("$.length()").value(3));
+                .andExpect(jsonPath("$.triggeredBots").isArray())
+                .andExpect(jsonPath("$.triggeredBots.length()").value(0))
+                .andExpect(jsonPath("$.length()").value(4));
 
         // 1. Verify staged message carries senderType=BOT, deduplicated mentions, hasTasks=false, sourceRunId=null.
         @SuppressWarnings("unchecked")
@@ -160,7 +161,7 @@ class BotMessageZeroTriggerTest {
         assertThat(committedMsg.path("senderType").asText()).isEqualTo("BOT");
         assertThat(committedMsg.path("kind").asText()).isEqualTo("TEXT");
         assertThat(committedMsg.path("mentions")).extracting(JsonNode::asText)
-                .containsExactly("u_2", "bot_2", "bot_muted");
+                .containsExactly("u_2", "u_3");
 
         // 2. Verify ZERO bot_task inserts occurred.
         verify(db, never()).update(contains("bot_task"), any(Object[].class));
@@ -192,15 +193,15 @@ class BotMessageZeroTriggerTest {
         verify(relayRoutes).deliver(eq("ev_bot_mention_1"), eq("u_2"), isNull(), eq("chat.message"),
                 any(JsonNode.class), anyMap());
         assertThat(payloadCaptor.getValue().at("/message/mentions")).extracting(JsonNode::asText)
-                .containsExactly("u_2", "bot_2", "bot_muted");
+                .containsExactly("u_2", "u_3");
         verify(relayRoutes).dispatch(anyMap());
 
-        // Defense-in-depth: tasks.triggers() MUST NOT be invoked for senderType=BOT!
+        // Dual-track guard: hasTasks=false for BOT sender MUST NOT invoke tasks.triggers()!
         verifyNoInteractions(relayTasks);
     }
 
     @Test
-    void outboxRelayJobSkipsTriggersForBotSenderTypeInBothGroupAndDirectWhilePreservingHumanTriggers() throws Exception {
+    void outboxRelayJobEnforcesDualTrackGuardForBotAndPreservesHumanTriggers() throws Exception {
         var relayRoutes = mock(ChatRoutes.class);
         var relayMembers = mock(RoomMembersCache.class);
         var relayTasks = mock(BotTasks.class);
@@ -210,21 +211,29 @@ class BotMessageZeroTriggerTest {
                 "namesrv:9876", "events", "ws", "core-1");
         ReflectionTestUtils.setField(relay, "tasks", relayTasks);
 
-        // 1. BOT message in direct room even if hasTasks=true -> skips tasks.triggers().
-        relay.consume("chat.message.committed", messageEvent("ev_bot_dir", "r_dir", "bot_1", "BOT", true, List.of()));
-        verify(relayTasks, never()).triggers(eq("ev_bot_dir"), any(), anyMap());
+        // 1. BOT passive finish (hasTasks=false, mentions=[]) -> skips tasks.triggers() with zero DB query.
+        relay.consume("chat.message.committed", messageEvent("ev_bot_finish", "r_grp", "bot_1", "BOT", false, List.of()));
+        verify(relayTasks, never()).triggers(eq("ev_bot_finish"), any(), anyMap());
 
-        // 2. BOT message in group room with mentions -> skips tasks.triggers().
-        relay.consume("chat.message.committed", messageEvent("ev_bot_grp", "r_grp", "bot_1", "BOT", false, List.of("bot_2")));
-        verify(relayTasks, never()).triggers(eq("ev_bot_grp"), any(), anyMap());
+        // 2. BOT message with hasTasks=false even if mentions contains bots -> skips tasks.triggers()!
+        relay.consume("chat.message.committed", messageEvent("ev_bot_no_tasks", "r_grp", "bot_1", "BOT", false, List.of("bot_2")));
+        verify(relayTasks, never()).triggers(eq("ev_bot_no_tasks"), any(), anyMap());
 
-        // 3. HUMAN message in group room with mentions -> regression: MUST invoke tasks.triggers().
+        // 3. BOT explicit proactive trigger with hasTasks=true -> MUST invoke tasks.triggers()!
+        relay.consume("chat.message.committed", messageEvent("ev_bot_trigger", "r_grp", "bot_1", "BOT", true, List.of("bot_2")));
+        verify(relayTasks, times(1)).triggers(eq("ev_bot_trigger"), any(), anyMap());
+
+        // 4. HUMAN message in group room with mentions -> regression: MUST invoke tasks.triggers().
         relay.consume("chat.message.committed", messageEvent("ev_hum_grp", "r_grp", "u_1", "HUMAN", false, List.of("bot_2")));
         verify(relayTasks, times(1)).triggers(eq("ev_hum_grp"), any(), anyMap());
 
-        // 4. HUMAN message in direct room with hasTasks=true -> regression: MUST invoke tasks.triggers().
+        // 5. HUMAN message in direct room with hasTasks=true -> regression: MUST invoke tasks.triggers().
         relay.consume("chat.message.committed", messageEvent("ev_hum_dir", "r_dir", "u_1", "HUMAN", true, List.of()));
         verify(relayTasks, times(1)).triggers(eq("ev_hum_dir"), any(), anyMap());
+
+        // 6. HUMAN message in group room with no mentions and hasTasks=false -> skips tasks.triggers().
+        relay.consume("chat.message.committed", messageEvent("ev_hum_plain", "r_grp", "u_1", "HUMAN", false, List.of()));
+        verify(relayTasks, never()).triggers(eq("ev_hum_plain"), any(), anyMap());
     }
 
     private JsonNode messageEvent(String eventId, String roomId, String senderId, String senderType,

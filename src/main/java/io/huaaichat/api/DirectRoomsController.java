@@ -406,7 +406,7 @@ class DirectRoomsController {
                 }
                 for (var botInfo : mentionedBots) {
                     if (!botInfo.enabled()) continue;
-                    var denied = policy.checkGroupTrigger(actor, botInfo);
+                    var denied = policy.checkGroupTrigger(actor, null, botInfo);
                     if (denied != null) return denied;
                 }
             }
@@ -546,7 +546,7 @@ class DirectRoomsController {
             } else {
                 for (var botInfo : mentionedBots) {
                     if (!botInfo.enabled()) continue;
-                    deniedProblem = policy.checkGroupTrigger(actor, botInfo);
+                    deniedProblem = policy.checkGroupTrigger(actor, null, botInfo);
                     if (deniedProblem != null) break;
                 }
             }
@@ -608,12 +608,13 @@ class DirectRoomsController {
         }
     }
 
-    void validateMentions(String room, List<String> mentions) {
-        validateMentions(room, mentions, true);
+    List<String> validateMentions(String room, List<String> mentions) {
+        return validateMentions(room, mentions, true);
     }
 
-    void validateMentions(String room, List<String> mentions, boolean checkBotMuted) {
+    List<String> validateMentions(String room, List<String> mentions, boolean checkBotMuted) {
         boolean anyBotMuted = false;
+        List<String> botTargets = new ArrayList<>();
         for (String mentioned : mentions) {
             var rows = db.queryForList("""
                     SELECT a.account_type,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now
@@ -627,9 +628,10 @@ class DirectRoomsController {
             if (rows.isEmpty()) {
                 throw problem(400, "INVALID_ARGUMENT");
             }
-            if (checkBotMuted) {
-                var row = rows.getFirst();
-                if ("BOT".equals(row.get("account_type"))) {
+            var row = rows.getFirst();
+            if ("BOT".equals(row.get("account_type"))) {
+                botTargets.add(mentioned);
+                if (checkBotMuted) {
                     Instant dbNow = toUtcInstant(row.get("db_now"));
                     Instant mutedUntil = toUtcInstant(row.get("speak_muted_until"));
                     if (GroupPolicy.isSpeakMuted(mutedUntil, dbNow != null ? dbNow : Instant.now())) {
@@ -641,6 +643,7 @@ class DirectRoomsController {
         if (anyBotMuted) {
             throw problem(403, "BOT_MUTED");
         }
+        return List.copyOf(botTargets);
     }
 
     private Map<String, Object> result(String messageId, String seq, String clientId, String committed,

@@ -68,14 +68,14 @@ class BotContextAssemblerTest {
                 dbTextRow("m_49", 49, "bot_old", "BOT", "deleted bot opinion", null)
         ));
 
-        // Account display_name query (must NOT filter status='ACTIVE'!).
-        when(db.queryForList(startsWith("SELECT id, display_name FROM account WHERE id IN"), any(Object[].class)))
+        // Account display_name & account_type query (must NOT filter status='ACTIVE'!).
+        when(db.queryForList(startsWith("SELECT id, display_name, account_type FROM account WHERE id IN"), any(Object[].class)))
                 .thenReturn(List.of(
-                        Map.of("id", "bot_1", "display_name", "Alpha Global"),
-                        Map.of("id", "u_alice", "display_name", "Alice Global"),
-                        Map.of("id", "u_bob", "display_name", "Bob Global"),
-                        Map.of("id", "u_left", "display_name", "Left User Global"),
-                        Map.of("id", "bot_old", "display_name", "Retired Bot")
+                        Map.of("id", "bot_1", "display_name", "Alpha Global", "account_type", "BOT"),
+                        Map.of("id", "u_alice", "display_name", "Alice Global", "account_type", "HUMAN"),
+                        Map.of("id", "u_bob", "display_name", "Bob Global", "account_type", "HUMAN"),
+                        Map.of("id", "u_left", "display_name", "Left User Global", "account_type", "HUMAN"),
+                        Map.of("id", "bot_old", "display_name", "Retired Bot", "account_type", "BOT")
                 ));
         // Active room_member nickname_in_room query: u_left is active=0 so NOT returned; u_bob has group nickname.
         when(db.queryForList(startsWith("SELECT user_id, nickname_in_room FROM room_member"), any(Object[].class)))
@@ -90,6 +90,7 @@ class BotContextAssemblerTest {
         assertThat(response.get("roomName")).isEqualTo("研发群");
         assertThat(response.get("botDisplayName")).isEqualTo("Alpha 群昵称");
         assertThat(response.get("triggerSenderDisplayName")).isEqualTo("Alice Global");
+        assertThat(response.get("triggerSenderType")).isEqualTo("HUMAN");
         assertThat(response.get("targetMemberEpoch")).isEqualTo("2");
         assertThat(response.get("replyInlineMaxBytes")).isEqualTo(65536);
         assertThat(response.get("effectiveAfterSeq")).isEqualTo("0");
@@ -447,9 +448,10 @@ class BotContextAssemblerTest {
     private void stubSimpleNames(String... userIds) {
         List<Map<String, Object>> rows = new ArrayList<>();
         for (String id : userIds) {
-            rows.add(Map.of("id", id, "display_name", "Name_" + id));
+            rows.add(Map.of("id", id, "display_name", "Name_" + id,
+                    "account_type", id.startsWith("bot_") ? "BOT" : "HUMAN"));
         }
-        when(db.queryForList(startsWith("SELECT id, display_name FROM account WHERE id IN"), any(Object[].class)))
+        when(db.queryForList(startsWith("SELECT id, display_name, account_type FROM account WHERE id IN"), any(Object[].class)))
                 .thenReturn(rows);
         when(db.queryForList(startsWith("SELECT user_id, nickname_in_room FROM room_member"), any(Object[].class)))
                 .thenReturn(List.of());
