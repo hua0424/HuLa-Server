@@ -268,7 +268,7 @@ class HotFanoutAndBotTasksTest {
         verify(redis, times(1)).execute(eq(BotTasks.RENEW_RUN_HB), eq(List.of("aichat:v2:runhb:run_1")),
                 eq("RUNNING"), anyString(), eq("9"));
 
-        // 1b. Mismatched expected_connection_epoch is rejected cleanly without touching Redis or txManager.
+        // 1b. Replaced old connection (epoch != active_connection_epoch) is rejected cleanly without touching Redis or txManager.
         clearInvocations(redis, txManager);
         var staleConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_old", null);
         when(routes.currentHost(staleConn)).thenReturn(true);
@@ -356,5 +356,288 @@ class HotFanoutAndBotTasksTest {
         verify(db, times(1)).query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_root"), eq("r_1"));
         verify(db, times(1)).queryForList(contains("t.message_id IN (?,?,?,?,?)"), any(Object[].class));
         assertThat(pipeCount.get()).isEqualTo(1);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void botTasksHeartbeatUsesActiveConnectionEpochInsteadOfExpectedAndSupportsHostReconnect() {
+        var db = mock(JdbcTemplate.class);
+        var routes = mock(ChatRoutes.class);
+        var humans = mock(HumanSession.class);
+        var hosts = mock(Hosts.class);
+        var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
+        var redis = mock(StringRedisTemplate.class);
+        var txManager = mock(PlatformTransactionManager.class);
+        when(txManager.getTransaction(any(TransactionDefinition.class))).thenReturn(new SimpleTransactionStatus());
+
+        var tasks = new BotTasks(db, routes, humans, hosts, outbox, redis, mock(MessageWindow.class),
+                new BotPolicy("ALL"), mock(RoomMembersCache.class), mock(RoomSequence.class), true);
+        ReflectionTestUtils.setField(tasks, "transactions", txManager);
+
+        // Host reconnected: bot_task still holds initial expected_connection_epoch="ce_old",
+        // while bot_host.active_connection_epoch has advanced to "ce_new".
+        when(hosts.route("h_1", false)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_new"));
+        when(hosts.route("h_1", true)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_new"));
+        when(db.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM room_member p"), eq(Boolean.class), any(Object[].class)))
+                .thenReturn(true);
+        when(db.queryForList(eq("SELECT * FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_1")))
+                .thenReturn(List.of(fields("bot_id", "bot_1", "host_id", "h_1", "enabled", 1, "deleted_at", null)));
+
+        Map<String, Object> runningTask = new LinkedHashMap<>();
+        runningTask.put("delivery_id", "del_rc");
+        runningTask.put("run_id", "run_rc");
+        runningTask.put("host_id", "h_1");
+        runningTask.put("room_id", "r_1");
+        runningTask.put("message_id", "m_1");
+        runningTask.put("message_seq", BigInteger.valueOf(5));
+        runningTask.put("trigger_user_id", "u_1");
+        runningTask.put("trigger_member_epoch", BigInteger.ONE);
+        runningTask.put("target_bot_id", "bot_1");
+        runningTask.put("target_member_epoch", BigInteger.ONE);
+        runningTask.put("state", "RUNNING");
+        runningTask.put("state_version", 2);
+        runningTask.put("expected_connection_epoch", "ce_old");
+        when(db.queryForList(eq("SELECT * FROM bot_task WHERE run_id=?"), eq("run_rc"))).thenReturn(List.of(runningTask));
+
+        // 1. Replaced old connection (epoch == expected_connection_epoch != active_connection_epoch) is REJECTED.
+        var replacedConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_old", null);
+        when(routes.currentHost(replacedConn)).thenReturn(true);
+        tasks.heartbeat(replacedConn, json.valueToTree(fields("runId", "run_rc", "botId", "bot_1", "state", "RUNNING", "progressSeq", 2)));
+        verifyNoInteractions(txManager, redis);
+
+        // 2. Active epoch failing Redis currentHost fence is also REJECTED.
+        var unfencedConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_new", null);
+        when(routes.currentHost(unfencedConn)).thenReturn(false);
+        tasks.heartbeat(unfencedConn, json.valueToTree(fields("runId", "run_rc", "botId", "bot_1", "state", "RUNNING", "progressSeq", 3)));
+        verifyNoInteractions(txManager, redis);
+
+        // 3. New connection (epoch == active_connection_epoch != expected_connection_epoch) + currentHost=true:
+        //    steady RUNNING renews with ZERO write tx and reuses single hosts.route(..., false) lookup!
+        clearInvocations(hosts);
+        when(routes.currentHost(unfencedConn)).thenReturn(true);
+        tasks.heartbeat(unfencedConn, json.valueToTree(fields("runId", "run_rc", "botId", "bot_1", "state", "RUNNING", "progressSeq", 4)));
+        verify(hosts, times(1)).route("h_1", false);
+        verifyNoInteractions(txManager);
+        verify(redis, times(1)).execute(eq(BotTasks.RENEW_RUN_HB), eq(List.of("aichat:v2:runhb:run_rc")),
+                eq("RUNNING"), anyString(), eq("4"));
+
+        // 4. Reconnected new connection also transitions QUEUED -> RUNNING cleanly despite expected_connection_epoch="ce_old"!
+        Map<String, Object> queuedTask = new LinkedHashMap<>(runningTask);
+        queuedTask.put("run_id", "run_rc_q");
+        queuedTask.put("state", "QUEUED");
+        when(db.queryForList(eq("SELECT * FROM bot_task WHERE run_id=?"), eq("run_rc_q")))
+                .thenReturn(List.of(queuedTask), List.of(runningTask));
+        when(db.queryForList(eq("SELECT * FROM bot_task WHERE run_id=? FOR UPDATE"), eq("run_rc_q")))
+                .thenReturn(List.of(queuedTask));
+        tasks.heartbeat(unfencedConn, json.valueToTree(fields("runId", "run_rc_q", "botId", "bot_1", "state", "RUNNING", "progressSeq", 1)));
+        verify(txManager, times(1)).getTransaction(any(TransactionDefinition.class));
+        verify(db, times(1)).update(contains("UPDATE bot_task SET state='RUNNING'"), eq("run_rc_q"));
+        verify(redis, times(1)).execute(eq(BotTasks.RENEW_RUN_HB), eq(List.of("aichat:v2:runhb:run_rc_q")),
+                eq("RUNNING"), anyString(), eq("1"));
+    }
+
+    @Test
+    void botTasksHeartbeatRejectsPermissionAndBroadcastsDoneOnLostPermissionWhileDisabledHostReturnsQuietly() {
+        var db = mock(JdbcTemplate.class);
+        var routes = mock(ChatRoutes.class);
+        var hosts = mock(Hosts.class);
+        var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
+        var redis = mock(StringRedisTemplate.class);
+        var txManager = mock(PlatformTransactionManager.class);
+        when(txManager.getTransaction(any(TransactionDefinition.class))).thenReturn(new SimpleTransactionStatus());
+
+        var tasks = new BotTasks(db, routes, mock(HumanSession.class), hosts, outbox, redis, mock(MessageWindow.class),
+                new BotPolicy("ALL"), mock(RoomMembersCache.class), mock(RoomSequence.class), true);
+        ReflectionTestUtils.setField(tasks, "transactions", txManager);
+
+        var conn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_1", null);
+        when(routes.currentHost(conn)).thenReturn(true);
+
+        Map<String, Object> runningTask = new LinkedHashMap<>();
+        runningTask.put("delivery_id", "del_perm");
+        runningTask.put("run_id", "run_perm");
+        runningTask.put("host_id", "h_1");
+        runningTask.put("room_id", "r_1");
+        runningTask.put("message_id", "m_1");
+        runningTask.put("message_seq", BigInteger.valueOf(5));
+        runningTask.put("trigger_user_id", "u_1");
+        runningTask.put("trigger_member_epoch", BigInteger.ONE);
+        runningTask.put("target_bot_id", "bot_1");
+        runningTask.put("target_member_epoch", BigInteger.ONE);
+        runningTask.put("state", "RUNNING");
+        runningTask.put("state_version", 2);
+        Map<String, Object> rejectedTask = new LinkedHashMap<>(runningTask);
+        rejectedTask.put("state", "REJECTED_PERMISSION");
+        rejectedTask.put("state_version", 3);
+
+        when(db.queryForList(eq("SELECT * FROM bot_task WHERE run_id=?"), eq("run_perm"))).thenReturn(List.of(runningTask));
+        when(db.queryForList(eq("SELECT * FROM bot_task WHERE run_id=? FOR UPDATE"), eq("run_perm"))).thenReturn(List.of(runningTask));
+        when(db.queryForList(eq("SELECT * FROM bot_task WHERE delivery_id=?"), eq("del_perm"))).thenReturn(List.of(rejectedTask));
+        when(db.queryForList(eq("SELECT * FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_1")))
+                .thenReturn(List.of(fields("bot_id", "bot_1", "host_id", "h_1", "enabled", 1, "deleted_at", null)));
+
+        // 1. Disabled host returns directly with ZERO write tx, ZERO reject, ZERO Redis call.
+        when(hosts.route("h_1", false)).thenReturn(fields("enabled", 0, "deleted_at", null, "active_connection_epoch", "ce_1"));
+        tasks.heartbeat(conn, json.valueToTree(fields("runId", "run_perm", "botId", "bot_1", "state", "RUNNING", "progressSeq", 2)));
+        verifyNoInteractions(txManager, redis);
+        verify(db, never()).update(anyString(), any(Object[].class));
+        verify(outbox, never()).append(anyString(), anyString(), anyMap());
+
+        // 2. Active host + steady RUNNING loses execution permission (!canExecute):
+        //    enters executeHeartbeatTransitionTx -> locks in order -> re-checks -> persists REJECTED_PERMISSION
+        //    and emits bot.task.changed with status="DONE" to clear BUSY, without renewing heartbeat!
+        when(hosts.route("h_1", false)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
+        when(hosts.route("h_1", true)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
+        when(db.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM room_member p"), eq(Boolean.class), any(Object[].class)))
+                .thenReturn(false);
+
+        tasks.heartbeat(conn, json.valueToTree(fields("runId", "run_perm", "botId", "bot_1", "state", "RUNNING", "progressSeq", 3)));
+
+        var lockOrder = inOrder(hosts, db, outbox);
+        lockOrder.verify(hosts).route("h_1", true);
+        lockOrder.verify(db).queryForList("SELECT * FROM bot WHERE bot_id=? FOR UPDATE", "bot_1");
+        lockOrder.verify(db).queryForList("SELECT * FROM bot_task WHERE run_id=? FOR UPDATE", "run_perm");
+        lockOrder.verify(db).update(contains("SET state='REJECTED_PERMISSION'"), eq("del_perm"));
+        var eventCaptor = ArgumentCaptor.forClass(Map.class);
+        lockOrder.verify(outbox).append(eq("bot.task.changed"), eq("r_1"), eventCaptor.capture());
+        assertThat(eventCaptor.getValue().get("deliveryId")).isEqualTo("del_perm");
+        assertThat(eventCaptor.getValue().get("status")).isEqualTo("DONE");
+        assertThat(eventCaptor.getValue().get("version")).isEqualTo("3");
+        verify(txManager, times(1)).getTransaction(any(TransactionDefinition.class));
+        verifyNoInteractions(redis);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void chatRoutesRegisterLocalAtomicComputePreventsConcurrentRemoveFromDroppingNewIndex() throws Exception {
+        var redis = mock(StringRedisTemplate.class);
+        when(redis.opsForSet()).thenReturn(mock(SetOperations.class));
+        var routes = new ChatRoutes(redis, json, AichatRole.GATEWAY, null, "gw-1", "secret", "", 2500L);
+        var channels = new ArrayList<EmbeddedChannel>();
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            // Stress concurrent remove(old) + registerLocal(new) on the same actor so empty-set removal can never drop new epochs.
+            for (int i = 0; i < 400; i++) {
+                var chOld = new EmbeddedChannel();
+                var chNew = new EmbeddedChannel();
+                channels.add(chOld);
+                channels.add(chNew);
+                var oldConn = new ChatRoutes.Connection("u_race", "s_old", "WINDOWS", "ce_old_" + i, chOld);
+                var newConn = new ChatRoutes.Connection("u_race", "s_new", "H5", "ce_new_" + i, chNew);
+                ReflectionTestUtils.invokeMethod(routes, "registerLocal", oldConn);
+
+                var start = new CountDownLatch(1);
+                var f1 = pool.submit(() -> {
+                    start.await();
+                    routes.remove(oldConn);
+                    return null;
+                });
+                var f2 = pool.submit(() -> {
+                    start.await();
+                    ReflectionTestUtils.invokeMethod(routes, "registerLocal", newConn);
+                    return null;
+                });
+                start.countDown();
+                f1.get(2, TimeUnit.SECONDS);
+                f2.get(2, TimeUnit.SECONDS);
+
+                // newConn MUST remain indexed in localByActor (never lost to concurrent empty-set deletion!).
+                Map<String, Set<String>> localByActor =
+                        (Map<String, Set<String>>) ReflectionTestUtils.getField(routes, "localByActor");
+                assertThat(localByActor.get("u_race")).contains(newConn.epoch());
+                var probe = routes.deliverLocal(json.valueToTree(fields("items", List.of(
+                        fields("eventId", "ev_r_" + i, "targetChannel", "chat", "actorId", "u_race",
+                                "connectionEpoch", "ce_missing", "frame", fields("v", 2, "type", "rooms.changed"))))), "core-1");
+                assertThat(json.valueToTree(probe).at("/items/0/status").asText()).isEqualTo("EPOCH_MISMATCH");
+
+                routes.remove(newConn);
+                assertThat(localByActor).doesNotContainKey("u_race");
+            }
+        } finally {
+            pool.shutdownNow();
+            for (var ch : channels) ch.finishAndReleaseAll();
+            routes.shutdown();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void chatRoutesOnlineBatchGuardsNullEmptyShortMultiGetAgainstFalseSrem() {
+        var redis = mock(StringRedisTemplate.class);
+        var values = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+
+        // Two candidate connections for u_1 in fixed insertion order: ce_1a, ce_1b.
+        Set<String> orderedEpochs = new LinkedHashSet<>(List.of("ce_1a", "ce_1b"));
+        List<String> pruned = new ArrayList<>();
+        when(redis.executePipelined(any(SessionCallback.class))).thenAnswer(inv -> {
+            SessionCallback<?> cb = inv.getArgument(0);
+            List<Object> results = new ArrayList<>();
+            RedisOperations<String, String> ops = mock(RedisOperations.class);
+            SetOperations<String, String> pipeSets = mock(SetOperations.class);
+            when(ops.opsForSet()).thenReturn(pipeSets);
+            when(pipeSets.members(anyString())).thenAnswer(m -> {
+                results.add(orderedEpochs);
+                return null;
+            });
+            when(pipeSets.remove(anyString(), any())).thenAnswer(m -> {
+                String k = m.getArgument(0);
+                for (int idx = 1; idx < m.getArguments().length; idx++) {
+                    pruned.add(k + ":" + m.getArgument(idx));
+                }
+                results.add(1L);
+                return null;
+            });
+            cb.execute(ops);
+            return results;
+        });
+
+        var routes = new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class), "core-1", "secret", "", 2500L);
+        try {
+            // 1. multiGet returns null -> returns empty map, ZERO SREM.
+            when(values.multiGet(anyCollection())).thenReturn(null);
+            assertThat(routes.onlineBatch(List.of("u_1"))).isEmpty();
+            assertThat(pruned).isEmpty();
+            verify(redis, times(1)).executePipelined(any(SessionCallback.class));
+
+            // 2. multiGet returns empty list -> returns empty map, ZERO SREM.
+            clearInvocations(redis);
+            when(values.multiGet(anyCollection())).thenReturn(List.of());
+            assertThat(routes.onlineBatch(List.of("u_1"))).isEmpty();
+            assertThat(pruned).isEmpty();
+            verify(redis, times(1)).executePipelined(any(SessionCallback.class));
+
+            // 3. multiGet returns short list (1 live entry for 2 keys) -> breaks cleanly, ZERO SREM for truncated entry!
+            clearInvocations(redis);
+            when(values.multiGet(anyCollection())).thenReturn(List.of("{\"sessionId\":\"s1\",\"podUid\":\"gw-1\"}"));
+            var shortRes = routes.onlineBatch(List.of("u_1"));
+            assertThat(shortRes).containsOnlyKeys("u_1");
+            assertThat(shortRes.get("u_1")).containsOnlyKeys("ce_1a");
+            assertThat(pruned).isEmpty();
+            verify(redis, times(1)).executePipelined(any(SessionCallback.class));
+
+            // 4. multiGet returns explicit null element -> SREM ONLY the explicitly null epoch!
+            clearInvocations(redis);
+            when(values.multiGet(anyCollection())).thenReturn(Arrays.asList("{\"sessionId\":\"s1\",\"podUid\":\"gw-1\"}", null));
+            var staleRes = routes.onlineBatch(List.of("u_1"));
+            assertThat(staleRes).containsOnlyKeys("u_1");
+            assertThat(staleRes.get("u_1")).containsOnlyKeys("ce_1a");
+            assertThat(pruned).containsExactly("aichat:v2:uconns:u_1:ce_1b");
+            verify(redis, times(2)).executePipelined(any(SessionCallback.class));
+
+            // 5. Normal all-live multiGet -> exact 2 RTTs (1 pipeline SMEMBERS + 1 MGET), ZERO SREM!
+            clearInvocations(redis, values);
+            pruned.clear();
+            when(values.multiGet(anyCollection())).thenReturn(List.of(
+                    "{\"sessionId\":\"s1\",\"podUid\":\"gw-1\"}",
+                    "{\"sessionId\":\"s2\",\"podUid\":\"gw-2\"}"));
+            var fullRes = routes.onlineBatch(List.of("u_1"));
+            assertThat(fullRes.get("u_1")).containsOnlyKeys("ce_1a", "ce_1b");
+            assertThat(pruned).isEmpty();
+            verify(redis, times(1)).executePipelined(any(SessionCallback.class));
+            verify(values, times(1)).multiGet(anyCollection());
+        } finally {
+            routes.shutdown();
+        }
     }
 }

@@ -174,7 +174,11 @@ public class ChatRoutes {
 
     private void registerLocal(Connection conn) {
         local.put(conn.epoch(), conn);
-        localByActor.computeIfAbsent(conn.actor(), k -> ConcurrentHashMap.newKeySet()).add(conn.epoch());
+        localByActor.compute(conn.actor(), (actor, epochs) -> {
+            Set<String> target = epochs != null ? epochs : ConcurrentHashMap.newKeySet();
+            target.add(conn.epoch());
+            return target;
+        });
     }
 
     private boolean hasLocalActor(String actor) {
@@ -774,11 +778,13 @@ public class ChatRoutes {
 
         // Round 2 (1 RTT): single MGET conn:{actor}:{epoch} for all candidate connections.
         List<String> values = redis.opsForValue().multiGet(connKeys);
+        if (values == null || values.isEmpty()) return Map.of();
         Map<String, Map<String, JsonNode>> routesByActor = new LinkedHashMap<>();
         Map<String, List<String>> staleByActor = new LinkedHashMap<>();
         for (int i = 0; i < entries.size(); i++) {
+            if (i >= values.size()) break;
             ActorEpoch entry = entries.get(i);
-            String value = values == null || i >= values.size() ? null : values.get(i);
+            String value = values.get(i);
             if (value == null) {
                 staleByActor.computeIfAbsent(entry.actor(), k -> new ArrayList<>()).add(entry.epoch());
             } else {

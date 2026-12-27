@@ -423,15 +423,15 @@ class BotTasks {
         }
         String currentState = str(base, "state");
         if (!RUNNING.contains(currentState)) return;
-        String expectedEpoch = str(base, "expected_connection_epoch");
-        if (expectedEpoch != null && !conn.epoch().equals(expectedEpoch)) return;
-        if (!routes.currentHost(conn)) return;
+        var hostRow = hosts.route(conn.actor(), false);
+        if (!Hosts.enabled(hostRow)
+                || !conn.epoch().equals(hostRow.get("active_connection_epoch"))
+                || !routes.currentHost(conn)) {
+            return;
+        }
 
         boolean needsTransition = "RUNNING".equals(state) && "QUEUED".equals(currentState);
-        if (!needsTransition) {
-            if (!Hosts.enabled(hosts.route(conn.actor(), false)) || !canExecute(base)) {
-                return;
-            }
+        if (!needsTransition && canExecute(base)) {
             renewRunHeartbeat(run, state, progressSeq);
             return;
         }
