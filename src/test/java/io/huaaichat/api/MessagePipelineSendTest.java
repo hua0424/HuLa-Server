@@ -205,7 +205,7 @@ class MessagePipelineSendTest {
         var hostReq = new MockHttpServletRequest();
         when(hosts.require(hostReq)).thenReturn(new Hosts.Session("hs_1", "h_1"));
         when(hosts.byId("hs_1")).thenReturn(new Hosts.Session("hs_1", "h_1"));
-        when(hosts.route("h_1", true)).thenReturn(Map.of("enabled", 1));
+        when(hosts.routeForShare("h_1")).thenReturn(Map.of("enabled", 1));
         when(db.queryForList(contains("SELECT * FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_1")))
                 .thenReturn(List.of(Map.of("bot_id", "bot_1", "host_id", "h_1")));
         Map<String, Object> runningTask = new java.util.LinkedHashMap<>();

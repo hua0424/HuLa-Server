@@ -12,8 +12,10 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeSet;
 
 import static io.huaaichat.api.ChatApi.*;
 
@@ -156,6 +158,24 @@ class Hosts {
         return db.queryForList("""
                 SELECT enabled,deleted_at,active_connection_epoch,route_version FROM bot_host WHERE host_id=?
                 """ + (lock ? " FOR UPDATE" : ""), hostId).stream().findFirst().orElseGet(Map::of);
+    }
+
+    Map<String, Object> routeForShare(String hostId) {
+        return db.queryForList("""
+                SELECT enabled,deleted_at,active_connection_epoch,route_version FROM bot_host WHERE host_id=? LOCK IN SHARE MODE
+                """, hostId).stream().findFirst().orElseGet(Map::of);
+    }
+
+    static boolean isActiveConnection(Map<String, Object> hostRow, String connectionEpoch) {
+        return hostRow != null && enabled(hostRow)
+                && connectionEpoch != null && connectionEpoch.equals(hostRow.get("active_connection_epoch"));
+    }
+
+    static void lockHostsForShare(JdbcTemplate db, Collection<String> hostIds) {
+        if (hostIds == null || hostIds.isEmpty()) return;
+        for (String hostId : new TreeSet<>(hostIds)) {
+            db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? LOCK IN SHARE MODE", hostId);
+        }
     }
 
     String requireActiveEpoch(String hostId) {

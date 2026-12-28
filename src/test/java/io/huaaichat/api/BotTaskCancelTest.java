@@ -262,7 +262,7 @@ class BotTaskCancelTest {
 
         when(f.db.queryForList(contains("SELECT * FROM bot_task WHERE run_id=?"), eq("run_1")))
                 .thenReturn(List.of(cancelled));
-        when(f.hosts.route("h_1", true)).thenReturn(fields("host_id", "h_1", "enabled", 1));
+        when(f.hosts.routeForShare("h_1")).thenReturn(fields("host_id", "h_1", "enabled", 1));
         when(f.db.queryForList(contains("SELECT * FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_1")))
                 .thenReturn(List.of(fields("bot_id", "bot_1", "host_id", "h_1", "enabled", 1)));
         var hostSession = new Hosts.Session("hs_1", "h_1");

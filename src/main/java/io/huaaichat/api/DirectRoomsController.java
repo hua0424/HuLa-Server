@@ -335,10 +335,7 @@ class DirectRoomsController {
         if (!needsTx) {
             return commitPlainTextSend(room, actor, clientId, epoch, pending, probe);
         }
-        if (hasAttachments) {
-            return sendWithAttachments(room, actor, clientId, epoch, pending, probe);
-        }
-        return sends.execute(status -> commitTransactionalSend(room, actor, clientId, epoch, pending, List.of(), null));
+        return sendTransactional(room, actor, clientId, epoch, pending, probe, hasAttachments);
     }
 
     @Autowired
@@ -350,8 +347,8 @@ class DirectRoomsController {
         boolean isPureText() { return input.isPureText(); }
     }
 
-    private ResponseEntity<?> sendWithAttachments(String room, String actor, String clientId, BigInteger epoch,
-                                                  PendingMessage pending, RoomAccess probe) {
+    private ResponseEntity<?> sendTransactional(String room, String actor, String clientId, BigInteger epoch,
+                                                PendingMessage pending, RoomAccess probe, boolean hasAttachments) {
         if (!probe.epoch().equals(epoch)) throw problem(409, "MEMBER_EPOCH_STALE");
         ChatApi.Problem probeDenied = checkPreliminaryBotPolicy(probe, actor, pending);
         if (probeDenied != null) {
@@ -367,7 +364,7 @@ class DirectRoomsController {
             throw probeDenied;
         }
 
-        // Idempotency-first invariant: MUST check SendReceipts BEFORE any staging statObject/copyObject/bind!
+        // Idempotency-first invariant: MUST check SendReceipts BEFORE any staging statObject/copyObject/bind or DB tx!
         var claim = receipts.acquire(actor, clientId, pending.digest);
         if (claim.receipt() != null) {
             var prior = claim.receipt();
@@ -382,7 +379,9 @@ class DirectRoomsController {
             validateReplyTarget(room, probe, pending.reply);
             validateMentions(room, pending.mentions, true);
             // Strictly OUTSIDE any DB transaction/lock: statObject + 12B magic sniff + copyObject(staging -> attachments).
-            List<AttachmentService.StagedAttachment> staged = sender.stageAttachments(pending.attachmentIds(), room, actor, epoch);
+            List<AttachmentService.StagedAttachment> staged = hasAttachments
+                    ? sender.stageAttachments(pending.attachmentIds(), room, actor, epoch)
+                    : List.of();
             return sends.execute(status -> commitTransactionalSend(room, actor, clientId, epoch, pending, staged, claim));
         } catch (RuntimeException failure) {
             releaseClaimSafely(claim);
@@ -503,14 +502,12 @@ class DirectRoomsController {
         RoomAccess candidate = access(room, actor, false, true);
         List<String> targets = candidate.peer() == null ? pending.mentions()
                 : candidate.botPeer() ? List.of(candidate.peer()) : List.of();
-        // Lock every host before any bot, including multi-mention sends.
-        var hosts = new TreeSet<String>();
+        // Lock every host in shared mode before any bot, including multi-mention sends.
+        var hostIds = new TreeSet<String>();
         for (String target : targets) {
-            hosts.addAll(db.queryForList("SELECT host_id FROM bot WHERE bot_id=?", String.class, target));
+            hostIds.addAll(db.queryForList("SELECT host_id FROM bot WHERE bot_id=?", String.class, target));
         }
-        for (String host : hosts) {
-            db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", host);
-        }
+        Hosts.lockHostsForShare(db, hostIds);
         var directBotRows = candidate.botPeer() ? db.queryForList("""
                 SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=? FOR UPDATE
                 """, candidate.peer()) : List.<Map<String, Object>>of();
@@ -554,37 +551,21 @@ class DirectRoomsController {
             }
         }
 
-        SendReceipts.Claim claim = existingClaim;
-        if (claim == null) {
-            claim = deniedProblem != null ? receipts.probe(actor, clientId, pending.digest)
-                    : receipts.acquire(actor, clientId, pending.digest);
-            if (claim.receipt() != null) {
-                var prior = claim.receipt();
-                return replay(room, actor, access, clientId, prior.path("messageId").asText(),
-                        prior.path("seq").asText(), prior.path("committedAt").asText());
-            }
-            // Even a plain TEXT sent to a different room may reuse a durable task key.
-            var durableReplay = checkDurableBotTaskReplay(room, actor, access, clientId, pending.digest, claim);
-            if (durableReplay != null) return durableReplay;
-        }
-
         if (deniedProblem != null) {
             validateMentions(room, pending.mentions, false);
             throw deniedProblem;
         }
 
         if (access.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
-        validateReplyTarget(room, access, pending.reply);
         validateMentions(room, pending.mentions, true);
         if (tasks != null && !targets.isEmpty()) {
             tasks.ensureNoInFlightLegacy(room, actor, epoch, targets);
         }
         // Synchronizations run in registration order: finalize the receipt before staging/publishing.
-        var finalClaim = claim;
         var command = SendCommand.transactional(room, actor, "HUMAN", epoch, pending.text(), staged,
                 pending.mentions(), pending.reply, clientId, null, access.botPeer(), access.last());
         var sent = sender.commitInTransaction(command,
-                committed -> receipts.onCommit(finalClaim, room, epoch.toString(),
+                committed -> receipts.onCommit(existingClaim, room, epoch.toString(),
                         committed.messageId(), committed.seq().toString(), committed.committedAtIso()));
         if (tasks != null && !targets.isEmpty()) {
             tasks.enqueue(room, actor, epoch, sent.messageId(), sent.seq(), targets, clientId,

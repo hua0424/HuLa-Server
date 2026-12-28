@@ -113,10 +113,25 @@ class BotTasks {
                 .stream().findFirst().orElseGet(Map::of);
     }
 
-    private boolean lockTarget(Map<String,Object> task, String host, String target) {
-        if (!host.equals(task.get("host_id")) || !target.equals(task.get("target_bot_id"))) return false;
-        var row = hosts.route(host, true);
-        return Hosts.enabled(row) && host.equals(bot(target, true).get("host_id"));
+    private boolean lockTargetForConnection(Map<String, Object> task, HostIdentity host, String target) {
+        if (host == null || target == null
+                || !host.hostId().equals(task.get("host_id"))
+                || !target.equals(task.get("target_bot_id"))) {
+            return false;
+        }
+        var row = hosts.routeForShare(host.hostId());
+        return Hosts.isActiveConnection(row, host.connectionEpoch())
+                && host.hostId().equals(bot(target, true).get("host_id"));
+    }
+
+    private boolean lockTargetForSession(Map<String, Object> task, String hostId, String target) {
+        if (hostId == null || target == null
+                || !hostId.equals(task.get("host_id"))
+                || !target.equals(task.get("target_bot_id"))) {
+            return false;
+        }
+        var row = hosts.routeForShare(hostId);
+        return Hosts.enabled(row) && hostId.equals(bot(target, true).get("host_id"));
     }
 
     record ChainContext(String chainId, String rootTriggerUserId, String sourceRunId, int hopCount) {}
@@ -326,34 +341,42 @@ class BotTasks {
         }
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Map<String, Object> receipt(HostIdentity host, JsonNode data) {
         String delivery = identifier(data, "deliveryId");
         String target = identifier(data, "botId");
+        if (host == null || !routes.isCurrentHost(host.hostId(), host.connectionEpoch())) {
+            return receipt(delivery, target, null);
+        }
         var base = findDelivery(delivery);
-        if (host == null || !lockTarget(base, host.hostId(), target)
-                || !routes.isCurrentHost(host.hostId(), host.connectionEpoch())) {
+        if (base.isEmpty()
+                || !host.hostId().equals(base.get("host_id"))
+                || !target.equals(base.get("target_bot_id"))) {
             return receipt(delivery, target, null);
         }
-        var task = find("delivery_id", delivery, true);
-        if (!admitted(task)) return receipt(delivery, target, null);
-        if (!canExecute(task)) {
-            reject(task);
-            return receipt(delivery, target, null);
-        }
-        if ("REJECTED_PERMISSION".equals(task.get("state"))) return receipt(delivery, target, null);
-        String prior = str(task, "run_id");
-        if (prior != null) return receipt(delivery, target, prior);
-        if (!host.connectionEpoch().equals(task.get("expected_connection_epoch"))) return receipt(delivery, target, null);
-        String run = id("run_");
-        int accepted = db.update("""
-                UPDATE bot_task SET run_id=?,state='QUEUED',state_version=state_version+1,
-                  accepted_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
-                WHERE delivery_id=? AND state='PENDING_HANDOVER' AND handover_deadline>=UTC_TIMESTAMP(3)
-                """, run, delivery);
-        if (accepted == 0) return fields("deliveryId", delivery, "botId", target, "status", "EXPIRED");
-        changed(find("delivery_id", delivery, false), "BUSY");
-        return receipt(delivery, target, run);
+        return executeReadCommittedTx(() -> {
+            if (!lockTargetForConnection(base, host, target)) {
+                return receipt(delivery, target, null);
+            }
+            var task = find("delivery_id", delivery, true);
+            if (!admitted(task)) return receipt(delivery, target, null);
+            if (!canExecute(task)) {
+                reject(task);
+                return receipt(delivery, target, null);
+            }
+            if ("REJECTED_PERMISSION".equals(task.get("state"))) return receipt(delivery, target, null);
+            String prior = str(task, "run_id");
+            if (prior != null) return receipt(delivery, target, prior);
+            if (!host.connectionEpoch().equals(task.get("expected_connection_epoch"))) return receipt(delivery, target, null);
+            String run = id("run_");
+            int accepted = db.update("""
+                    UPDATE bot_task SET run_id=?,state='QUEUED',state_version=state_version+1,
+                      accepted_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                    WHERE delivery_id=? AND state='PENDING_HANDOVER' AND handover_deadline>=UTC_TIMESTAMP(3)
+                    """, run, delivery);
+            if (accepted == 0) return fields("deliveryId", delivery, "botId", target, "status", "EXPIRED");
+            changed(find("delivery_id", delivery, false), "BUSY");
+            return receipt(delivery, target, run);
+        });
     }
 
     private static Map<String, Object> receipt(String delivery, String target, String run) {
@@ -419,6 +442,7 @@ class BotTasks {
         String state = text(input, "state", 32, true);
         if (!Set.of("QUEUED", "RUNNING").contains(state)) return;
         String progressSeq = sequence(input.path("progressSeq").asText()).toString();
+        if (!routes.isCurrentHost(host.hostId(), host.connectionEpoch())) return;
 
         var base = find("run_id", run, false);
         if (base.isEmpty()
@@ -429,9 +453,7 @@ class BotTasks {
         String currentState = str(base, "state");
         if (!RUNNING.contains(currentState)) return;
         var hostRow = hosts.route(host.hostId(), false);
-        if (!Hosts.enabled(hostRow)
-                || !host.connectionEpoch().equals(hostRow.get("active_connection_epoch"))
-                || !routes.isCurrentHost(host.hostId(), host.connectionEpoch())) {
+        if (!Hosts.isActiveConnection(hostRow, host.connectionEpoch())) {
             return;
         }
 
@@ -442,8 +464,7 @@ class BotTasks {
         }
 
         boolean transitioned = executeHeartbeatTransitionTx(() -> {
-            if (!lockTarget(base, host.hostId(), botId)) return false;
-            if (!routes.isCurrentHost(host.hostId(), host.connectionEpoch())) return false;
+            if (!lockTargetForConnection(base, host, botId)) return false;
             var task = find("run_id", run, true);
             if (!RUNNING.contains(str(task, "state"))) return false;
             if (!canExecute(task)) {
@@ -464,13 +485,17 @@ class BotTasks {
         }
     }
 
-    private boolean executeHeartbeatTransitionTx(Supplier<Boolean> action) {
+    private <T> T executeReadCommittedTx(Supplier<T> action) {
         if (transactions == null) {
-            return Boolean.TRUE.equals(action.get());
+            return action.get();
         }
         var tx = new TransactionTemplate(transactions);
         tx.setIsolationLevel(Isolation.READ_COMMITTED.value());
-        return Boolean.TRUE.equals(tx.execute(status -> action.get()));
+        return tx.execute(status -> action.get());
+    }
+
+    private boolean executeHeartbeatTransitionTx(Supplier<Boolean> action) {
+        return Boolean.TRUE.equals(executeReadCommittedTx(action));
     }
 
     private void renewRunHeartbeatAfterCommit(String run, String state, String progressSeq) {
@@ -831,7 +856,7 @@ class BotTasks {
         // Step 3 (short transaction): re-verify locks/permissions/state, atomically bind & publish via MessageSender.
         List<AttachmentService.StagedAttachment> finalStaged = staged;
         FinishTxOutcome txOutcome = executeFinishTx(() -> {
-            if (!lockTarget(base, session.actor(), targetBotId) || hosts.byId(session.id()) == null) {
+            if (!lockTargetForSession(base, session.actor(), targetBotId) || hosts.byId(session.id()) == null) {
                 throw problem(404, "RUN_NOT_FOUND");
             }
             var task = find("run_id", run, true);
@@ -881,7 +906,7 @@ class BotTasks {
     private Map<String, Object> finishNonTerminal(String run, Hosts.Session session, JsonNode input, String state) {
         FinishTxOutcome txOutcome = executeFinishTx(() -> {
             var base = find("run_id", run, false);
-            if (!lockTarget(base, session.actor(), str(base, "target_bot_id")) || hosts.byId(session.id()) == null
+            if (!lockTargetForSession(base, session.actor(), str(base, "target_bot_id")) || hosts.byId(session.id()) == null
                     || (input.has("botId") && !str(base, "target_bot_id").equals(input.path("botId").textValue()))) {
                 throw problem(404, "RUN_NOT_FOUND");
             }
@@ -969,21 +994,20 @@ class BotTasks {
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 60000)
     public void expire() {
-        var tx = new org.springframework.transaction.support.TransactionTemplate(transactions);
-        tx.setIsolationLevel(Isolation.READ_COMMITTED.value());
-        for (var task : db.queryForList("""
-                SELECT delivery_id,host_id,target_bot_id,room_id FROM bot_task
+        for (String delivery : db.queryForList("""
+                SELECT delivery_id FROM bot_task
                 WHERE state='PENDING_HANDOVER' AND handover_deadline<UTC_TIMESTAMP(3)
                 ORDER BY handover_deadline LIMIT 1024
-                """)) {
-            tx.executeWithoutResult(status -> {
-                if (!lockTarget(task, str(task, "host_id"), str(task, "target_bot_id"))) return;
-                String delivery = str(task, "delivery_id");
+                """, String.class)) {
+            executeReadCommittedTx(() -> {
                 if (db.update("""
                         UPDATE bot_task SET state='DELIVERY_EXPIRED',state_version=state_version+1,
                           finished_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
                         WHERE delivery_id=? AND state='PENDING_HANDOVER' AND handover_deadline<UTC_TIMESTAMP(3)
-                        """, delivery) != 0) changed(findDelivery(delivery), null);
+                        """, delivery) != 0) {
+                    changed(findDelivery(delivery), null);
+                }
+                return null;
             });
         }
     }

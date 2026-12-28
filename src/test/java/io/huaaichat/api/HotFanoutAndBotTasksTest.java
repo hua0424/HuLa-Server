@@ -261,7 +261,7 @@ class HotFanoutAndBotTasksTest {
         when(routes.isCurrentHost("h_1", "ce_1")).thenReturn(true);
         when(hosts.byId("hs_1")).thenReturn(new Hosts.Session("hs_1", "h_1"));
         when(hosts.route("h_1", false)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
-        when(hosts.route("h_1", true)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
+        when(hosts.routeForShare("h_1")).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
 
         // 1. Steady-state RUNNING heartbeat: ZERO MySQL write transaction, ZERO lockRoom(), invokes constant RENEW_RUN_HB!
         Map<String, Object> runningTask = new LinkedHashMap<>();
@@ -322,8 +322,8 @@ class HotFanoutAndBotTasksTest {
         when(db.queryForList(eq("SELECT * FROM bot_task WHERE delivery_id=? FOR UPDATE"), eq("del_1"))).thenReturn(List.of(pendingTask));
         tasks.receipt(conn, json.valueToTree(fields("deliveryId", "del_1", "botId", "bot_1")));
 
-        when(db.queryForList(contains("WHERE state='PENDING_HANDOVER' AND handover_deadline<UTC_TIMESTAMP(3)")))
-                .thenReturn(List.of(fields("delivery_id", "del_exp", "host_id", "h_1", "target_bot_id", "bot_1", "room_id", "r_1")));
+        when(db.queryForList(contains("WHERE state='PENDING_HANDOVER' AND handover_deadline<UTC_TIMESTAMP(3)"), eq(String.class)))
+                .thenReturn(List.of("del_exp"));
         when(db.update(contains("SET state='DELIVERY_EXPIRED'"), eq("del_exp"))).thenReturn(1);
         when(db.queryForList(eq("SELECT * FROM bot_task WHERE delivery_id=?"), eq("del_exp"))).thenReturn(List.of(pendingTask));
         tasks.expire();
@@ -399,7 +399,7 @@ class HotFanoutAndBotTasksTest {
         // Host reconnected: bot_task still holds initial expected_connection_epoch="ce_old",
         // while bot_host.active_connection_epoch has advanced to "ce_new".
         when(hosts.route("h_1", false)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_new"));
-        when(hosts.route("h_1", true)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_new"));
+        when(hosts.routeForShare("h_1")).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_new"));
         when(db.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM room_member p"), eq(Boolean.class), any(Object[].class)))
                 .thenReturn(true);
         when(db.queryForList(eq("SELECT * FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_1")))
@@ -509,14 +509,14 @@ class HotFanoutAndBotTasksTest {
         //    enters executeHeartbeatTransitionTx -> locks in order -> re-checks -> persists REJECTED_PERMISSION
         //    and emits bot.task.changed with status="DONE" to clear BUSY, without renewing heartbeat!
         when(hosts.route("h_1", false)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
-        when(hosts.route("h_1", true)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
+        when(hosts.routeForShare("h_1")).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
         when(db.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM room_member p"), eq(Boolean.class), any(Object[].class)))
                 .thenReturn(false);
 
         tasks.heartbeat(conn, json.valueToTree(fields("runId", "run_perm", "botId", "bot_1", "state", "RUNNING", "progressSeq", 3)));
 
         var lockOrder = inOrder(hosts, db, outbox);
-        lockOrder.verify(hosts).route("h_1", true);
+        lockOrder.verify(hosts).routeForShare("h_1");
         lockOrder.verify(db).queryForList("SELECT * FROM bot WHERE bot_id=? FOR UPDATE", "bot_1");
         lockOrder.verify(db).queryForList("SELECT * FROM bot_task WHERE run_id=? FOR UPDATE", "run_perm");
         lockOrder.verify(db).update(contains("SET state='REJECTED_PERMISSION'"), eq("del_perm"));
