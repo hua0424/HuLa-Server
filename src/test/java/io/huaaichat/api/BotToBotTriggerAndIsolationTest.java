@@ -293,7 +293,7 @@ class BotToBotTriggerAndIsolationTest {
         var hostReq = new MockHttpServletRequest("POST", "/api/v2/host/runs/run_q/result");
         when(hosts.require(hostReq)).thenReturn(hostSession);
         when(hosts.byId("hs_1")).thenReturn(hostSession);
-        when(hosts.route("h_1", true)).thenReturn(fields("host_id", "h_1", "enabled", 1));
+        when(hosts.routeForShare("h_1")).thenReturn(fields("host_id", "h_1", "enabled", 1));
         when(db.queryForList("SELECT * FROM bot WHERE bot_id=? FOR UPDATE", "bot_b"))
                 .thenReturn(List.of(fields("bot_id", "bot_b", "host_id", "h_1", "enabled", 1)));
         when(db.queryForObject(contains("SELECT EXISTS"), eq(Boolean.class), any(Object[].class)))
@@ -419,7 +419,7 @@ class BotToBotTriggerAndIsolationTest {
     private void stubTargetHostAndBot(String botId, String hostId, String ownerId, String sharePolicy, String frameworkId) {
         when(db.queryForList("SELECT host_id FROM bot WHERE bot_id=?", String.class, botId))
                 .thenReturn(List.of(hostId));
-        when(db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", hostId))
+        when(db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? LOCK IN SHARE MODE", hostId))
                 .thenReturn(List.of(Map.of("host_id", hostId)));
         stubLockedBotRow(botId, hostId, ownerId, sharePolicy);
         Map<String, Object> fullBot = new LinkedHashMap<>();

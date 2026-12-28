@@ -78,7 +78,7 @@ class BotTasksFinishMixedAndTxTest {
         var session = new Hosts.Session("hs_1", "h_1");
         when(hosts.require(hostReq)).thenReturn(session);
         when(hosts.byId("hs_1")).thenReturn(session);
-        when(hosts.route("h_1", true)).thenReturn(fields("host_id", "h_1", "enabled", 1, "deleted_at", null));
+        when(hosts.routeForShare("h_1")).thenReturn(fields("host_id", "h_1", "enabled", 1, "deleted_at", null));
         when(db.queryForList("SELECT * FROM bot WHERE bot_id=? FOR UPDATE", "bot_1"))
                 .thenReturn(List.of(fields("bot_id", "bot_1", "host_id", "h_1", "enabled", 1, "deleted_at", null)));
         when(db.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM room_member p"), eq(Boolean.class), any(Object[].class)))

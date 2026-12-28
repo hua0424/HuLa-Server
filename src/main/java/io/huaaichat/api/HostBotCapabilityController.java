@@ -413,8 +413,10 @@ class HostBotCapabilityController {
         if (botTasks == null) {
             throw problem(503, "ROUTE_UNCERTAIN");
         }
+        SystemConfigStore.BotChainLimits limits =
+                configStore != null ? configStore.botChainLimits() : DEFAULT_CHAIN_LIMITS;
         java.util.function.Supplier<TriggeredSendResult> action = () -> {
-            // Strict global lock order: bot_host (host_id ASC) -> bot (bot_id ASC) -> bot_task (sourceRunId).
+            // Strict global lock order: bot_host (S, host_id ASC) -> bot (X, bot_id ASC) -> bot_task (X: sourceRunId).
             var hostIds = new TreeSet<String>();
             hostIds.add(hostId);
             var allBotIds = new TreeSet<String>();
@@ -423,9 +425,7 @@ class HostBotCapabilityController {
             for (String target : targetBotIds) {
                 hostIds.addAll(db.queryForList("SELECT host_id FROM bot WHERE bot_id=?", String.class, target));
             }
-            for (String lockedHost : hostIds) {
-                db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", lockedHost);
-            }
+            Hosts.lockHostsForShare(db, hostIds);
             Map<String, Map<String, Object>> lockedBots = new LinkedHashMap<>();
             for (String lockedBot : allBotIds) {
                 var rows = db.queryForList("""
@@ -454,8 +454,6 @@ class HostBotCapabilityController {
                 policy.requireGroupTrigger(botId, senderOwnerId, BotPolicy.BotInfo.fromRow(targetRow));
             }
 
-            SystemConfigStore.BotChainLimits limits =
-                    configStore != null ? configStore.botChainLimits() : DEFAULT_CHAIN_LIMITS;
             BotTasks.ChainContext chainContext = botTasks.prepareBotChainTrigger(
                     hostId, botId, sourceRunId, lockedTargetBotIds, limits);
 

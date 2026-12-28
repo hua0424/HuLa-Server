@@ -172,6 +172,8 @@ class BotToBotChainDatabaseTest {
         when(hosts.byId("hs_629")).thenReturn(hostSession);
         when(hosts.route(eq("h_629"), anyBoolean())).thenReturn(
                 fields("host_id", "h_629", "enabled", 1, "deleted_at", null, "active_connection_epoch", "ep_1"));
+        when(hosts.routeForShare("h_629")).thenReturn(
+                fields("host_id", "h_629", "enabled", 1, "deleted_at", null, "active_connection_epoch", "ep_1"));
 
         var routes = mock(RealtimeRouter.class);
         when(routes.hostRoute("h_629")).thenReturn(json.valueToTree(fields("connectionEpoch", "ep_1")));

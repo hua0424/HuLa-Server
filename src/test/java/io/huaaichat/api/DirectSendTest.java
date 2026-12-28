@@ -87,18 +87,27 @@ class DirectSendTest {
         when(sessions.require(request)).thenReturn(new HumanSession.Session("s_1", "u_1", "WINDOWS", Instant.MAX, Map.of()));
         when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
         when(roomSequence.effectiveLastSeq("r_1", BigInteger.ZERO)).thenReturn(BigInteger.ZERO);
+        var claim = new SendReceipts.Claim("key", "owner", "digest", null);
+        when(receipts.acquire(eq("u_1"), eq(CLIENT_ID), anyString())).thenReturn(claim);
+        when(db.queryForList(contains("FROM bot_task WHERE trigger_user_id=?"), eq("u_1"), eq(CLIENT_ID)))
+                .thenReturn(List.of());
         when(db.queryForList(contains("SELECT host_id FROM bot WHERE"), eq(String.class), eq("bot_1"))).thenReturn(List.of("h_1"));
-        when(db.queryForList(contains("FROM bot"), eq("bot_1"))).thenReturn(List.of(Map.of("bot_id", "bot_1")));
+        when(db.queryForList(contains("FROM bot WHERE bot_id=?"), eq("bot_1"))).thenReturn(List.of(Map.of(
+                "bot_id", "bot_1", "owner_id", "u_1", "enabled", 1, "share_policy", "PUBLIC")));
 
+        var probeAvailable = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var recheckAvailable = new java.util.concurrent.atomic.AtomicBoolean(false);
         var peer = new AtomicReference<>("bot_1");
         var blocked = new java.util.concurrent.atomic.AtomicBoolean();
         var queries = new java.util.concurrent.atomic.AtomicInteger();
         when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"))).thenAnswer(call -> {
-            // Query 1: probe before tx; Query 2: candidate in tx; Query 3: recheck after bot locks.
-            boolean recheck = queries.incrementAndGet() % 3 == 0;
+            int n = queries.incrementAndGet();
+            boolean isProbe = n == 1;
+            boolean recheck = !isProbe && (n - 1) % 3 == 0;
             var result = mock(java.sql.ResultSet.class);
             when(result.getString("direct_peer")).thenReturn(recheck ? peer.get() : "bot_1");
             when(result.getBoolean("bot_peer")).thenReturn(true);
+            when(result.getBoolean("bot_available")).thenReturn(isProbe ? probeAvailable.get() : !recheck || recheckAvailable.get());
             when(result.getBoolean("blocked")).thenReturn(recheck && blocked.get());
             when(result.getString("last_seq")).thenReturn("0");
             when(result.getString("membership_version")).thenReturn("1");
@@ -109,20 +118,40 @@ class DirectSendTest {
         });
         var body = json.createObjectNode().put("clientMessageId", CLIENT_ID).put("memberEpoch", "1").put("kind", "TEXT");
         body.putObject("body").put("text", "hello");
+
+        // 1. Unavailable bot fast-fails 404 USER_NOT_FOUND outside transaction and before SendReceipts.acquire.
+        assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("USER_NOT_FOUND");
+        verifyNoInteractions(transactions, receipts);
+
+        // 2. Policy flip inside transaction: locks bot_host(LOCK IN SHARE MODE) -> bot(FOR UPDATE),
+        //    never locks room, re-checks availability -> 404 USER_NOT_FOUND and releases PENDING claim.
+        probeAvailable.set(true);
+        queries.set(1);
         assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("USER_NOT_FOUND");
         var ordered = inOrder(db);
-        ordered.verify(db).queryForList(contains("FROM bot_host WHERE host_id=? FOR UPDATE"), eq("h_1"));
-        ordered.verify(db).queryForList(contains("FROM bot"), eq("bot_1"));
+        ordered.verify(db).queryForList(contains("FROM bot_host WHERE host_id=? LOCK IN SHARE MODE"), eq("h_1"));
+        ordered.verify(db).queryForList(contains("FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_1"));
         verify(db, never()).queryForList(contains("FROM room WHERE"), eq("r_1"));
+        verify(receipts, times(1)).release(claim);
 
+        // 3. Peer changed between candidate and recheck -> 503 ROUTE_UNCERTAIN, never locks bot_2, releases claim.
+        recheckAvailable.set(true);
         peer.set("bot_2");
         assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("ROUTE_UNCERTAIN");
         verify(db, never()).queryForList(contains("FROM bot"), eq("bot_2"));
+        verify(receipts, times(2)).release(claim);
+
+        // 4. Stale memberEpoch fails fast outside tx before acquiring claim.
         peer.set("bot_1");
         body.put("memberEpoch", "2");
         assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("MEMBER_EPOCH_STALE");
+
+        // 5. Blocked on recheck inside tx -> 403 USER_BLOCKED and releases claim.
+        body.put("memberEpoch", "1");
         blocked.set(true);
+        queries.set(1);
         assertThatThrownBy(() -> rooms.send("r_1", body, request)).hasMessage("USER_BLOCKED");
+        verify(receipts, times(3)).release(claim);
         verify(db, never()).update(anyString(), any(Object[].class));
     }
 }

@@ -197,7 +197,7 @@ class BotToBotGuardAndPolicyTest {
         stubLockedBotRow("bot_m", "h_2", "u_owner", "PUBLIC");
         stubTarget("bot_z", "h_3", "u_owner", "PUBLIC", "claude");
         stubTarget("bot_a", "h_1", "u_owner", "PUBLIC", "claude");
-        when(db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", "h_2"))
+        when(db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? LOCK IN SHARE MODE", "h_2"))
                 .thenReturn(List.of(Map.of("host_id", "h_2")));
         stubRunningSourceTask("run_m", "h_2", "bot_m", "del_root", "u_root", 0);
         stubNoDuplicateAndWindow("del_root", 0L, null);
@@ -207,9 +207,9 @@ class BotToBotGuardAndPolicyTest {
         assertThat(resp.getStatusCode().value()).isEqualTo(201);
 
         InOrder lockOrder = inOrder(db);
-        lockOrder.verify(db).queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", "h_1");
-        lockOrder.verify(db).queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", "h_2");
-        lockOrder.verify(db).queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", "h_3");
+        lockOrder.verify(db).queryForList("SELECT host_id FROM bot_host WHERE host_id=? LOCK IN SHARE MODE", "h_1");
+        lockOrder.verify(db).queryForList("SELECT host_id FROM bot_host WHERE host_id=? LOCK IN SHARE MODE", "h_2");
+        lockOrder.verify(db).queryForList("SELECT host_id FROM bot_host WHERE host_id=? LOCK IN SHARE MODE", "h_3");
         lockOrder.verify(db).queryForList(contains("FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_a"));
         lockOrder.verify(db).queryForList(contains("FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_m"));
         lockOrder.verify(db).queryForList(contains("FROM bot WHERE bot_id=? FOR UPDATE"), eq("bot_z"));
@@ -357,7 +357,7 @@ class BotToBotGuardAndPolicyTest {
                 .thenReturn(List.of(mentionRow("BOT", null)));
         when(db.queryForList("SELECT host_id FROM bot WHERE bot_id=?", String.class, botId))
                 .thenReturn(List.of(hostId));
-        when(db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? FOR UPDATE", hostId))
+        when(db.queryForList("SELECT host_id FROM bot_host WHERE host_id=? LOCK IN SHARE MODE", hostId))
                 .thenReturn(List.of(Map.of("host_id", hostId)));
         stubLockedBotRow(botId, hostId, ownerId, sharePolicy);
         Map<String, Object> full = new LinkedHashMap<>();
