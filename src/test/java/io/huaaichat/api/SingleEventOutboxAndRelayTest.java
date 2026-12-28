@@ -65,7 +65,7 @@ class SingleEventOutboxAndRelayTest {
     @Test
     void outboxRelayJobConsumesRoomsChangedAcrossRegularExtraRecipientsDissolveAndLegacyActorId() throws Exception {
         var db = mock(JdbcTemplate.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         var roomMembers = mock(RoomMembersCache.class);
         var relay = new OutboxRelayJob(db, routes, outbox, roomMembers, "namesrv:9876", "events", "group", "core-1");
@@ -109,7 +109,7 @@ class SingleEventOutboxAndRelayTest {
     @Test
     void outboxRelayJobThrottlesExpiryTo30SecondsAndClaimsSmallBatchesWithPartialRetry() throws Exception {
         var db = mock(JdbcTemplate.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         var relay = new OutboxRelayJob(db, routes, outbox, "namesrv:9876", "events", "group", "core-1");
         var producer = mock(DefaultMQProducer.class);

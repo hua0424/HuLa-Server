@@ -3,7 +3,11 @@ package io.huaaichat.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
-import io.huaaichat.AichatRole;
+import io.huaaichat.ws.HostIdentity;
+import io.huaaichat.ws.HttpCoreWsCallbackAdapter;
+import io.huaaichat.ws.WsConnection;
+import io.huaaichat.ws.WsConnectionHub;
+import io.huaaichat.ws.WsDeliveryPort;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -88,8 +92,9 @@ class HotFanoutAndBotTasksTest {
             return out;
         });
 
-        var routes = new ChatRoutes(redis, json, AichatRole.GATEWAY, null, "gw-1", "secret", "", 2500L);
-        var resolved = routes.onlineBatch(List.of("u_1", "u_2", "u_3", "u_1"));
+        var router = new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "secret");
+        var hub = new WsConnectionHub(redis, json, "gw-1", "secret", true);
+        var resolved = router.onlineBatch(List.of("u_1", "u_2", "u_3", "u_1"));
 
         // Exactly 1 pipeline SMEMBERS + 1 MGET + 1 pipeline SREM for stale member = 2 read RTTs + 1 cleanup RTT.
         verify(redis, times(2)).executePipelined(any(SessionCallback.class));
@@ -104,38 +109,38 @@ class HotFanoutAndBotTasksTest {
         var ch1 = new EmbeddedChannel();
         var ch2 = new EmbeddedChannel();
         try {
-            var c1 = new ChatRoutes.Connection("u_1", "s1", "WINDOWS", "ce_live1", ch1);
-            var c2 = new ChatRoutes.Connection("u_1", "s2", "H5", "ce_live2", ch2);
-            ReflectionTestUtils.invokeMethod(routes, "registerLocal", c1);
-            ReflectionTestUtils.invokeMethod(routes, "registerLocal", c2);
+            var c1 = new WsConnection("u_1", "s1", "WINDOWS", "ce_live1", ch1);
+            var c2 = new WsConnection("u_1", "s2", "H5", "ce_live2", ch2);
+            hub.registerLocal(c1);
+            hub.registerLocal(c2);
 
-            var missWhileActive = routes.deliverLocal(json.valueToTree(fields("items", List.of(
+            var missWhileActive = hub.deliverLocal(json.valueToTree(fields("items", List.of(
                     fields("eventId", "ev_1", "targetChannel", "chat", "actorId", "u_1",
                             "connectionEpoch", "ce_old", "frame", fields("v", 2, "type", "rooms.changed"))))), "core-1");
             assertThat(json.valueToTree(missWhileActive).at("/items/0/status").asText()).isEqualTo("EPOCH_MISMATCH");
 
-            routes.remove(c1);
-            var stillHasC2 = routes.deliverLocal(json.valueToTree(fields("items", List.of(
+            hub.remove(c1);
+            var stillHasC2 = hub.deliverLocal(json.valueToTree(fields("items", List.of(
                     fields("eventId", "ev_2", "targetChannel", "chat", "actorId", "u_1",
                             "connectionEpoch", "ce_live1", "frame", fields("v", 2, "type", "rooms.changed"))))), "core-1");
             assertThat(json.valueToTree(stillHasC2).at("/items/0/status").asText()).isEqualTo("EPOCH_MISMATCH");
 
-            routes.remove(c2);
-            var allGone = routes.deliverLocal(json.valueToTree(fields("items", List.of(
+            hub.remove(c2);
+            var allGone = hub.deliverLocal(json.valueToTree(fields("items", List.of(
                     fields("eventId", "ev_3", "targetChannel", "chat", "actorId", "u_1",
                             "connectionEpoch", "ce_live2", "frame", fields("v", 2, "type", "rooms.changed"))))), "core-1");
             assertThat(json.valueToTree(allGone).at("/items/0/status").asText()).isEqualTo("CONN_NOT_FOUND");
         } finally {
             ch1.finishAndReleaseAll();
             ch2.finishAndReleaseAll();
-            routes.shutdown();
+            router.shutdown();
         }
     }
 
     @Test
     void outboxRelayJobSharesSingleViewWithoutClientMessageIdForReceiversAndSpecializesSender() throws Exception {
         var db = mock(JdbcTemplate.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         var roomMembers = mock(RoomMembersCache.class);
         when(roomMembers.activeHumans("r_1")).thenReturn(List.of(
@@ -193,24 +198,41 @@ class HotFanoutAndBotTasksTest {
         });
         server.start();
         var channel = new EmbeddedChannel();
-        var routes = new ChatRoutes(mock(StringRedisTemplate.class), json, AichatRole.GATEWAY,
-                null, "gw-1", "s3cr3t", "http://127.0.0.1:" + server.getAddress().getPort(), 2500L, true);
+        var hub = new WsConnectionHub(mock(StringRedisTemplate.class), json, "gw-1", "s3cr3t", true);
+        var callback = new HttpCoreWsCallbackAdapter(json, "gw-1", "s3cr3t",
+                "http://127.0.0.1:" + server.getAddress().getPort(), 2500L);
+        var dispatchedOnVirtual = new AtomicBoolean(false);
+        var deliveryStub = new WsDeliveryPort() {
+            @Override
+            public void deliverBatch(String targetPod, List<Map<String, Object>> items) {
+                dispatchedOnVirtual.set(Thread.currentThread().isVirtual());
+            }
+
+            @Override
+            public void kick(String targetPod, JsonNode kickPayload) {}
+
+            @Override
+            public JsonNode hostRpc(String targetPod, JsonNode rpcRequest) {
+                return json.createObjectNode().put("status", "OFFLINE");
+            }
+        };
+        var router = new RealtimeRouter(mock(StringRedisTemplate.class), json, deliveryStub, "s3cr3t");
         try {
-            var conn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_1", channel);
+            var conn = new WsConnection("h_1", "hs_1", "HOST", "ce_1", channel);
             var progressFrame = json.valueToTree(fields("v", 2, "type", "run.progress",
                     "payload", fields("runId", "run_1", "chunkSeq", 1, "text", "streaming...")));
             long t0 = System.nanoTime();
-            assertThat(routes.hostFrame(conn, progressFrame)).isTrue();
+            assertThat(hub.hostFrame(conn, progressFrame, callback)).isTrue();
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
             assertThat(elapsedMs).isLessThan(150L);
             assertThat(coreReceived.await(3, TimeUnit.SECONDS)).isTrue();
 
-            // 2. ChatRoutes.dispatch() uses a virtual-thread executor (verified on virtualExecutor).
-            ExecutorService vtExec = (ExecutorService) ReflectionTestUtils.getField(routes, "virtualExecutor");
-            assertThat(vtExec).isNotNull();
-            assertThat(vtExec.submit(() -> Thread.currentThread().isVirtual()).get(2, TimeUnit.SECONDS)).isTrue();
+            // 2. RealtimeRouter.dispatch() executes WsDeliveryPort.deliverBatch on a Java 21 virtual thread (behavioral assertion).
+            router.dispatch(Map.of("gw-1", List.of(fields("eventId", "ev_vt", "targetChannel", "chat",
+                    "actorId", "u_1", "connectionEpoch", "ce_1", "frame", fields("v", 2, "type", "rooms.changed")))));
+            assertThat(dispatchedOnVirtual.get()).isTrue();
         } finally {
-            routes.shutdown();
+            router.shutdown();
             server.stop(0);
             channel.finishAndReleaseAll();
         }
@@ -220,7 +242,7 @@ class HotFanoutAndBotTasksTest {
     @Test
     void botTasksRemovesThreeRoomLocksZeroWriteTxOnSteadyHeartbeatAndBatchesStatus() {
         var db = mock(JdbcTemplate.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var humans = mock(HumanSession.class);
         var hosts = mock(Hosts.class);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
@@ -235,8 +257,8 @@ class HotFanoutAndBotTasksTest {
                 new BotPolicy("ALL"), roomMembers, roomSequence, true);
         ReflectionTestUtils.setField(tasks, "transactions", txManager);
 
-        var conn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_1", null);
-        when(routes.currentHost(conn)).thenReturn(true);
+        var conn = new HostIdentity("h_1", "hs_1", "ce_1");
+        when(routes.isCurrentHost("h_1", "ce_1")).thenReturn(true);
         when(hosts.byId("hs_1")).thenReturn(new Hosts.Session("hs_1", "h_1"));
         when(hosts.route("h_1", false)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
         when(hosts.route("h_1", true)).thenReturn(fields("enabled", 1, "deleted_at", null, "active_connection_epoch", "ce_1"));
@@ -270,8 +292,8 @@ class HotFanoutAndBotTasksTest {
 
         // 1b. Replaced old connection (epoch != active_connection_epoch) is rejected cleanly without touching Redis or txManager.
         clearInvocations(redis, txManager);
-        var staleConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_old", null);
-        when(routes.currentHost(staleConn)).thenReturn(true);
+        var staleConn = new HostIdentity("h_1", "hs_1", "ce_old");
+        when(routes.isCurrentHost("h_1", "ce_old")).thenReturn(true);
         tasks.heartbeat(staleConn, json.valueToTree(fields("runId", "run_1", "botId", "bot_1", "state", "RUNNING", "progressSeq", 10)));
         verifyNoInteractions(txManager, redis);
 
@@ -362,7 +384,7 @@ class HotFanoutAndBotTasksTest {
     @Test
     void botTasksHeartbeatUsesActiveConnectionEpochInsteadOfExpectedAndSupportsHostReconnect() {
         var db = mock(JdbcTemplate.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var humans = mock(HumanSession.class);
         var hosts = mock(Hosts.class);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
@@ -400,21 +422,21 @@ class HotFanoutAndBotTasksTest {
         when(db.queryForList(eq("SELECT * FROM bot_task WHERE run_id=?"), eq("run_rc"))).thenReturn(List.of(runningTask));
 
         // 1. Replaced old connection (epoch == expected_connection_epoch != active_connection_epoch) is REJECTED.
-        var replacedConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_old", null);
-        when(routes.currentHost(replacedConn)).thenReturn(true);
+        var replacedConn = new HostIdentity("h_1", "hs_1", "ce_old");
+        when(routes.isCurrentHost("h_1", "ce_old")).thenReturn(true);
         tasks.heartbeat(replacedConn, json.valueToTree(fields("runId", "run_rc", "botId", "bot_1", "state", "RUNNING", "progressSeq", 2)));
         verifyNoInteractions(txManager, redis);
 
         // 2. Active epoch failing Redis currentHost fence is also REJECTED.
-        var unfencedConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_new", null);
-        when(routes.currentHost(unfencedConn)).thenReturn(false);
+        var unfencedConn = new HostIdentity("h_1", "hs_1", "ce_new");
+        when(routes.isCurrentHost("h_1", "ce_new")).thenReturn(false);
         tasks.heartbeat(unfencedConn, json.valueToTree(fields("runId", "run_rc", "botId", "bot_1", "state", "RUNNING", "progressSeq", 3)));
         verifyNoInteractions(txManager, redis);
 
         // 3. New connection (epoch == active_connection_epoch != expected_connection_epoch) + currentHost=true:
         //    steady RUNNING renews with ZERO write tx and reuses single hosts.route(..., false) lookup!
         clearInvocations(hosts);
-        when(routes.currentHost(unfencedConn)).thenReturn(true);
+        when(routes.isCurrentHost("h_1", "ce_new")).thenReturn(true);
         tasks.heartbeat(unfencedConn, json.valueToTree(fields("runId", "run_rc", "botId", "bot_1", "state", "RUNNING", "progressSeq", 4)));
         verify(hosts, times(1)).route("h_1", false);
         verifyNoInteractions(txManager);
@@ -439,7 +461,7 @@ class HotFanoutAndBotTasksTest {
     @Test
     void botTasksHeartbeatRejectsPermissionAndBroadcastsDoneOnLostPermissionWhileDisabledHostReturnsQuietly() {
         var db = mock(JdbcTemplate.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var hosts = mock(Hosts.class);
         var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
         var redis = mock(StringRedisTemplate.class);
@@ -450,8 +472,8 @@ class HotFanoutAndBotTasksTest {
                 new BotPolicy("ALL"), mock(RoomMembersCache.class), mock(RoomSequence.class), true);
         ReflectionTestUtils.setField(tasks, "transactions", txManager);
 
-        var conn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_1", null);
-        when(routes.currentHost(conn)).thenReturn(true);
+        var conn = new HostIdentity("h_1", "hs_1", "ce_1");
+        when(routes.isCurrentHost("h_1", "ce_1")).thenReturn(true);
 
         Map<String, Object> runningTask = new LinkedHashMap<>();
         runningTask.put("delivery_id", "del_perm");
@@ -509,10 +531,10 @@ class HotFanoutAndBotTasksTest {
 
     @SuppressWarnings("unchecked")
     @Test
-    void chatRoutesRegisterLocalAtomicComputePreventsConcurrentRemoveFromDroppingNewIndex() throws Exception {
+    void wsConnectionHubRegisterLocalAtomicComputePreventsConcurrentRemoveFromDroppingNewIndex() throws Exception {
         var redis = mock(StringRedisTemplate.class);
         when(redis.opsForSet()).thenReturn(mock(SetOperations.class));
-        var routes = new ChatRoutes(redis, json, AichatRole.GATEWAY, null, "gw-1", "secret", "", 2500L);
+        var hub = new WsConnectionHub(redis, json, "gw-1", "secret", true);
         var channels = new ArrayList<EmbeddedChannel>();
         var pool = Executors.newFixedThreadPool(2);
         try {
@@ -522,19 +544,19 @@ class HotFanoutAndBotTasksTest {
                 var chNew = new EmbeddedChannel();
                 channels.add(chOld);
                 channels.add(chNew);
-                var oldConn = new ChatRoutes.Connection("u_race", "s_old", "WINDOWS", "ce_old_" + i, chOld);
-                var newConn = new ChatRoutes.Connection("u_race", "s_new", "H5", "ce_new_" + i, chNew);
-                ReflectionTestUtils.invokeMethod(routes, "registerLocal", oldConn);
+                var oldConn = new WsConnection("u_race", "s_old", "WINDOWS", "ce_old_" + i, chOld);
+                var newConn = new WsConnection("u_race", "s_new", "H5", "ce_new_" + i, chNew);
+                hub.registerLocal(oldConn);
 
                 var start = new CountDownLatch(1);
                 var f1 = pool.submit(() -> {
                     start.await();
-                    routes.remove(oldConn);
+                    hub.remove(oldConn);
                     return null;
                 });
                 var f2 = pool.submit(() -> {
                     start.await();
-                    ReflectionTestUtils.invokeMethod(routes, "registerLocal", newConn);
+                    hub.registerLocal(newConn);
                     return null;
                 });
                 start.countDown();
@@ -542,27 +564,24 @@ class HotFanoutAndBotTasksTest {
                 f2.get(2, TimeUnit.SECONDS);
 
                 // newConn MUST remain indexed in localByActor (never lost to concurrent empty-set deletion!).
-                Map<String, Set<String>> localByActor =
-                        (Map<String, Set<String>>) ReflectionTestUtils.getField(routes, "localByActor");
-                assertThat(localByActor.get("u_race")).contains(newConn.epoch());
-                var probe = routes.deliverLocal(json.valueToTree(fields("items", List.of(
+                assertThat(hub.localEpochs("u_race")).contains(newConn.epoch());
+                var probe = hub.deliverLocal(json.valueToTree(fields("items", List.of(
                         fields("eventId", "ev_r_" + i, "targetChannel", "chat", "actorId", "u_race",
                                 "connectionEpoch", "ce_missing", "frame", fields("v", 2, "type", "rooms.changed"))))), "core-1");
                 assertThat(json.valueToTree(probe).at("/items/0/status").asText()).isEqualTo("EPOCH_MISMATCH");
 
-                routes.remove(newConn);
-                assertThat(localByActor).doesNotContainKey("u_race");
+                hub.remove(newConn);
+                assertThat(hub.localEpochs("u_race")).isEmpty();
             }
         } finally {
             pool.shutdownNow();
             for (var ch : channels) ch.finishAndReleaseAll();
-            routes.shutdown();
         }
     }
 
     @SuppressWarnings("unchecked")
     @Test
-    void chatRoutesOnlineBatchGuardsNullEmptyShortMultiGetAgainstFalseSrem() {
+    void realtimeRouterOnlineBatchGuardsNullEmptyShortMultiGetAgainstFalseSrem() {
         var redis = mock(StringRedisTemplate.class);
         var values = mock(ValueOperations.class);
         when(redis.opsForValue()).thenReturn(values);
@@ -592,7 +611,7 @@ class HotFanoutAndBotTasksTest {
             return results;
         });
 
-        var routes = new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class), "core-1", "secret", "", 2500L);
+        var routes = new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "secret");
         try {
             // 1. multiGet returns null -> returns empty map, ZERO SREM.
             when(values.multiGet(anyCollection())).thenReturn(null);

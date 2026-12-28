@@ -91,7 +91,7 @@ class MixedMessageProtocolAndLimitTest {
     @Test
     void outboxRelayJobConsumesMixedMessagesWithoutSilentlyDroppingAndTriggersBots() throws Exception {
         var db = mock(JdbcTemplate.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         var roomMembers = mock(RoomMembersCache.class);
         var tasks = mock(BotTasks.class);
@@ -215,7 +215,7 @@ class MixedMessageProtocolAndLimitTest {
         assertThat(BotContextAssembler.messageCharLength(mixedQuoted)).isGreaterThan("two files".length() + 64);
 
         // 3. BotTasks.triggers strips legacy sha256 from MIXED trigger payload.
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var botTasks = new BotTasks(db, routes, mock(HumanSession.class), hosts,
                 new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"),
                 mock(StringRedisTemplate.class), window, new BotPolicy("ALL"));

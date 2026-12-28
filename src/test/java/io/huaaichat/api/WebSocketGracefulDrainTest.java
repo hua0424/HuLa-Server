@@ -2,8 +2,13 @@ package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.huaaichat.AichatRole;
+import io.huaaichat.ws.CoreWsCallbackPort;
+import io.huaaichat.ws.InProcessWsDeliveryAdapter;
 import io.huaaichat.ws.PodLeaseHeartbeat;
 import io.huaaichat.ws.WebSocketListener;
+import io.huaaichat.ws.WsConnection;
+import io.huaaichat.ws.WsConnectionHub;
+import io.huaaichat.ws.WsRedisKeys;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
@@ -21,7 +26,6 @@ import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletRequest;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import javax.sql.DataSource;
 import java.io.BufferedReader;
@@ -71,7 +75,10 @@ class WebSocketGracefulDrainTest {
         var humanSession = new HumanSession.Session("s_1", "u_1", "WINDOWS", Instant.MAX, Map.of());
         when(sessions.require(any())).thenReturn(humanSession);
         var outbox = new Outbox(mock(JdbcTemplate.class), json, mock(ApplicationEventPublisher.class), "events");
-        var routes = new ChatRoutes(redis, sessions, outbox, json, "pod-early", "http://replica-a:8080", "shared");
+        var hub = new WsConnectionHub(redis, json, "pod-early", "shared", true);
+        var wsDelivery = new InProcessWsDeliveryAdapter(hub, redis, json, "pod-early", "shared", WsRedisKeys.DEFAULT_DELIVER_TIMEOUT_MS);
+        var router = new RealtimeRouter(redis, json, wsDelivery, "shared");
+        var coreController = new InternalCoreController(router, sessions, mock(BotTasks.class), mock(Hosts.class));
         var heartbeat = new PodLeaseHeartbeat(redis, json, "pod-early", "http://replica-a:8080");
 
         var availability = new ApplicationAvailabilityBean();
@@ -95,8 +102,8 @@ class WebSocketGracefulDrainTest {
             }
         };
 
-        var listener = new WebSocketListener(0, routes, json, heartbeat, publisher, 250L, 2_000L, 20L);
-        var relay = new OutboxRelayJob(mock(JdbcTemplate.class), routes, outbox, "namesrv:9876", "events", "group", "pod-early");
+        var listener = new WebSocketListener(0, hub, mock(CoreWsCallbackPort.class), json, heartbeat, publisher, 250L, 2_000L, 20L);
+        var relay = new OutboxRelayJob(mock(JdbcTemplate.class), router, outbox, "namesrv:9876", "events", "group", "pod-early");
         var beans = new StaticListableBeanFactory(Map.of("ds", dataSource, "ws", listener, "redis", redis));
         var health = new HealthController(availability, AichatRole.ALL,
                 beans.getBeanProvider(DataSource.class),
@@ -116,11 +123,10 @@ class WebSocketGracefulDrainTest {
             verify(values, times(1)).set(eq("aichat:v2:pod:pod-early"),
                     eq("{\"endpoint\":\"http://replica-a:8080\"}"), eq(Duration.ofSeconds(30)));
 
-            var localMap = (Map<String, ChatRoutes.Connection>) ReflectionTestUtils.getField(routes, "local");
-            var chatConn = new ChatRoutes.Connection("u_1", "s_1", "WINDOWS", "ce_chat_1", chatChannel);
-            var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_host_1", hostChannel);
-            localMap.put(chatConn.epoch(), chatConn);
-            localMap.put(hostConn.epoch(), hostConn);
+            var chatConn = new WsConnection("u_1", "s_1", "WINDOWS", "ce_chat_1", chatChannel);
+            var hostConn = new WsConnection("h_1", "hs_1", "HOST", "ce_host_1", hostChannel);
+            hub.registerLocal(chatConn);
+            hub.registerLocal(hostConn);
 
             int wsPort = listener.boundPort();
             assertThat(wsPort).isGreaterThan(0);
@@ -132,13 +138,13 @@ class WebSocketGracefulDrainTest {
             // pod key NOT deleted yet, new tickets and new WS upgrades rejected with 503, and no ws.reconnect sent yet.
             assertThat(readinessEvents).containsExactly(ReadinessState.REFUSING_TRAFFIC);
             assertThat(health.ready().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-            assertThat(routes.isDraining()).isTrue();
+            assertThat(hub.isDraining()).isTrue();
             assertThat(listener.acceptsConnections()).isFalse();
             assertThat(heartbeat.isRenewing()).isFalse();
             verify(redis, never()).delete("aichat:v2:pod:pod-early");
 
             var ticketInput = json.readTree("{\"channel\":\"chat\"}");
-            assertThatThrownBy(() -> routes.ticket(ticketInput, new MockHttpServletRequest()))
+            assertThatThrownBy(() -> coreController.ticket(ticketInput, new MockHttpServletRequest()))
                     .isInstanceOf(ChatApi.Problem.class)
                     .satisfies(error -> {
                         var problem = (ChatApi.Problem) error;
@@ -168,9 +174,9 @@ class WebSocketGracefulDrainTest {
 
             // Clients disconnect -> drain exits early well before drainMaxMs (2000ms), then deletes pod key.
             long disconnectNanos = System.nanoTime();
-            routes.remove(chatConn);
+            hub.remove(chatConn);
             chatChannel.close();
-            routes.remove(hostConn);
+            hub.remove(hostConn);
             hostChannel.close();
 
             stopFuture.get(1_500L, TimeUnit.MILLISECONDS);
@@ -184,6 +190,7 @@ class WebSocketGracefulDrainTest {
             verify(redis, times(1)).delete("aichat:v2:pod:pod-early");
         } finally {
             listener.stop();
+            router.shutdown();
             chatChannel.finishAndReleaseAll();
             hostChannel.finishAndReleaseAll();
             executor.shutdownNow();
@@ -202,14 +209,13 @@ class WebSocketGracefulDrainTest {
             return true;
         });
 
-        var timeoutRoutes = new ChatRoutes(timeoutRedis, sessions, outbox, json, "pod-timeout", "http://replica-b:8080", "shared");
+        var timeoutHub = new WsConnectionHub(timeoutRedis, json, "pod-timeout", "shared", true);
         var timeoutHeartbeat = new PodLeaseHeartbeat(timeoutRedis, json, "pod-timeout", "http://replica-b:8080");
-        var timeoutListener = new WebSocketListener(0, timeoutRoutes, json, timeoutHeartbeat, publisher, 30L, 120L, 20L);
+        var timeoutListener = new WebSocketListener(0, timeoutHub, mock(CoreWsCallbackPort.class), json, timeoutHeartbeat, publisher, 30L, 120L, 20L);
         try {
             timeoutListener.start();
-            var localMap = (Map<String, ChatRoutes.Connection>) ReflectionTestUtils.getField(timeoutRoutes, "local");
-            var lingering = new ChatRoutes.Connection("u_2", "s_2", "WINDOWS", "ce_linger_1", lingeringChannel);
-            localMap.put(lingering.epoch(), lingering);
+            var lingering = new WsConnection("u_2", "s_2", "WINDOWS", "ce_linger_1", lingeringChannel);
+            timeoutHub.registerLocal(lingering);
 
             timeoutListener.stop();
 

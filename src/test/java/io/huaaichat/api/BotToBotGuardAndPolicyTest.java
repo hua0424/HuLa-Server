@@ -49,7 +49,7 @@ class BotToBotGuardAndPolicyTest {
     private final ObjectMapper json = new ObjectMapper();
     private JdbcTemplate db;
     private Hosts hosts;
-    private ChatRoutes routes;
+    private RealtimeRouter routes;
     private Outbox outbox;
     private MessageWindow window;
     private RoomSequence roomSequence;
@@ -65,7 +65,7 @@ class BotToBotGuardAndPolicyTest {
         db = mock(JdbcTemplate.class);
         var sessions = mock(HumanSession.class);
         hosts = mock(Hosts.class);
-        routes = mock(ChatRoutes.class);
+        routes = mock(RealtimeRouter.class);
         outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         window = mock(MessageWindow.class);
         roomSequence = mock(RoomSequence.class);

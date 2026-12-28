@@ -2,6 +2,10 @@ package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.ws.HostIdentity;
+import io.huaaichat.ws.InProcessWsDeliveryAdapter;
+import io.huaaichat.ws.WsConnectionHub;
+import io.huaaichat.ws.WsRedisKeys;
 import io.huaaichat.attachment.ObjectStoragePort;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,10 +56,10 @@ class BotAdmissionDatabaseTest {
     private final String file = id("att_");
     private final MockHttpServletRequest admin = new MockHttpServletRequest(), member = new MockHttpServletRequest();
     private final MockHttpServletRequest host = new MockHttpServletRequest();
-    private final ChatRoutes.Connection conn = new ChatRoutes.Connection(hostId, "session", "HOST", "epoch", null);
+    private final HostIdentity conn = new HostIdentity(hostId, "session", "epoch");
     private final ObjectMapper json = new ObjectMapper();
     private final HumanSession humans = mock(HumanSession.class);
-    private final ChatRoutes routes = mock(ChatRoutes.class);
+    private final RealtimeRouter routes = mock(RealtimeRouter.class);
     private final Outbox outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "fixture");
     private final Hosts instances = spy(new Hosts(db, humans, routes, mock(ApplicationEventPublisher.class), outbox));
     private final OutboxRelayJob broker = mock(OutboxRelayJob.class);
@@ -90,11 +94,11 @@ class BotAdmissionDatabaseTest {
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         when(humans.require(admin)).thenReturn(new HumanSession.Session("o", owner, "H5", Instant.MAX, Map.of()));
         when(humans.require(member)).thenReturn(new HumanSession.Session("m", sender, "H5", Instant.MAX, Map.of()));
-        var session = new Hosts.Session(conn.session(), hostId);
+        var session = new Hosts.Session(conn.sessionId(), hostId);
         doReturn(session).when(instances).require(host);
-        doReturn(session).when(instances).byId(conn.session());
-        when(routes.hostRoute(hostId)).thenReturn(json.valueToTree(fields("connectionEpoch", conn.epoch())));
-        when(routes.currentHost(conn)).thenReturn(true);
+        doReturn(session).when(instances).byId(conn.sessionId());
+        when(routes.hostRoute(hostId)).thenReturn(json.valueToTree(fields("connectionEpoch", conn.connectionEpoch())));
+        when(routes.isCurrentHost(hostId, conn.connectionEpoch())).thenReturn(true);
         when(broker.publish(anyString(), anyMap(), any(), anyBoolean())).thenReturn(true);
         db.update("INSERT INTO room(id,room_type,owner_id,created_at,updated_at) VALUES (?,'GROUP',?,NOW(3),NOW(3))", room, owner);
         for (String user : List.of(owner, sender, target)) {
@@ -109,7 +113,7 @@ class BotAdmissionDatabaseTest {
         db.update("""
                 INSERT INTO bot_host(host_id,owner_id,display_name,secret_hash,active_connection_epoch,created_at,updated_at)
                 VALUES (?,?,'fixture','unused',?,NOW(3),NOW(3))
-                """, hostId, owner, conn.epoch());
+                """, hostId, owner, conn.connectionEpoch());
         db.update("""
                 INSERT INTO bot(bot_id,host_id,owner_id,display_name,framework_id,share_policy,created_at,updated_at)
                 VALUES (?,?,?,'fixture','codex','PUBLIC',NOW(3),NOW(3))
@@ -387,14 +391,14 @@ class BotAdmissionDatabaseTest {
         var sent = sendToAi(false, "TEXT");
         String delivery = sent.at("/deliveries/0/deliveryId").asText();
         tasks.triggers("event", sent.get("message"), new HashMap<>());
-        verify(routes).deliverHost(eq("event"), eq(hostId), eq(conn.epoch()), eq("bot.trigger"), any(), any());
+        verify(routes).deliverHost(eq("event"), eq(hostId), eq(conn.connectionEpoch()), eq("bot.trigger"), any(), any());
         String run = (String) tx.execute(s -> tasks.receipt(conn, ack(delivery))).get("runId");
         assertNotNull(run);
         assertEquals("COMPLETED", finish(run, "COMPLETED").get("state"));
     }
 
     private Map<String, Object> finish(String run, String state) {
-        JsonNode result = json.valueToTree(fields("connectionEpoch", conn.epoch(), "state", state,
+        JsonNode result = json.valueToTree(fields("connectionEpoch", conn.connectionEpoch(), "state", state,
                 "failureCode", "UNAVAILABLE", "failureSummary", "try later",
                 "result", fields("kind", "TEXT", "body", fields("text", "reply"))));
         return tx.execute(s -> tasks.result(run, result, host));
@@ -447,9 +451,10 @@ class BotAdmissionDatabaseTest {
             assertEquals(200, contacts.request(json.valueToTree(fields("targetUserId", target)), member).getStatusCode().value());
             assertEquals(201, rooms.direct(json.valueToTree(fields("peerUserId", target)), member).getStatusCode().value());
             JsonNode page = json.valueToTree(fields("botId", target, "items", List.of()));
-            when(routes.hostRpc(eq(hostId), eq("history.query"), any()))
-                    .thenReturn(new ChatRoutes.HostResponse(conn.epoch(), page));
-            assertEquals(page, new BotHistory(humans, new Bots(db, humans, null, instances), routes).sessions(target, null, 20, admin));
+            when(routes.hostRpc(eq(hostId), eq(conn.connectionEpoch()), eq("history.query"), any()))
+                    .thenReturn(new RealtimeRouter.HostResponse(conn.connectionEpoch(), page));
+            assertEquals(page, new BotHistory(humans, new Bots(db, humans, null, instances), instances, routes)
+                    .sessions(target, null, 20, admin));
             status.setRollbackOnly();
         });
     }
@@ -500,9 +505,12 @@ class BotAdmissionDatabaseTest {
     @Test void zeroBotHostRotatesConnectsAndRefreshesCatalog() {
         tx.executeWithoutResult(status -> {
             status.setRollbackOnly();
-            var online = new ChatRoutes(redis, humans, outbox, json, "fixture", "", "");
+            var hub = new WsConnectionHub(redis, json, "fixture", "", true);
+            var wsDelivery = new InProcessWsDeliveryAdapter(hub, redis, json, "fixture", "", WsRedisKeys.DEFAULT_DELIVER_TIMEOUT_MS);
+            var online = new RealtimeRouter(redis, json, wsDelivery, "");
             var hosts = new Hosts(db, humans, online, mock(ApplicationEventPublisher.class), outbox);
-            online.configureHosts(hosts, db, manager);
+            var callback = new InProcessCoreWsCallbackAdapter(humans, hosts, null, json);
+            var internalCore = new InternalCoreController(online, humans, null, hosts);
             var created = json.valueToTree(hosts.create(json.valueToTree(fields("displayName", "desktop")), admin));
             String id = created.at("/host/hostId").asText();
             assertEquals(0, created.at("/host/botCount").intValue());
@@ -511,37 +519,41 @@ class BotAdmissionDatabaseTest {
                     "hostSecret", created.get("hostSecret"))), host));
             var login = hosts.login(json.valueToTree(rotated), host);
             host.addHeader("Authorization", "Bearer " + login.get("accessToken"));
-            var ticket = online.ticket(json.valueToTree(fields("channel", "host")), host);
+            var ticket = internalCore.ticket(json.valueToTree(fields("channel", "host")), host);
             var channel = new io.netty.channel.embedded.EmbeddedChannel();
-            var connection = online.authenticate((String) ticket.get("ticket"), null, channel, "host");
+            var connection = hub.authenticate((String) ticket.get("ticket"), null, channel, "host", callback);
             try {
-                online.ready(connection);
+                hub.ready(connection);
                 channel.runPendingTasks();
                 assertTrue(hosts.online(hosts.row(id, false)));
                 var frameworks = List.of("logged_in", "logged_out", "unknown").stream().map(auth ->
                         fields("id", auth, "displayName", auth, "authStatus", auth, "installed", true, "supportsEffort", true)).toList();
                 JsonNode report = json.valueToTree(fields("hostId", id, "osPlatform", "linux", "osArch", "x64", "frameworks", frameworks));
-                online.hostFrame(connection, json.valueToTree(fields("type", "host.catalog.report", "payload", report)));
+                hub.hostFrame(connection, json.valueToTree(fields("type", "host.catalog.report", "payload", report)), callback);
                 var catalog = new HostCatalog(hosts, humans, routes, outbox);
-                when(routes.hostRpc(eq(id), eq("host.models.request"), any())).thenReturn(new ChatRoutes.HostResponse(
-                        connection.epoch(), json.valueToTree(fields("frameworkId", "unknown", "models", List.of()))));
+                when(routes.hostRpc(eq(id), eq(connection.epoch()), eq("host.models.request"), any()))
+                        .thenReturn(new RealtimeRouter.HostResponse(
+                                connection.epoch(), json.valueToTree(fields("frameworkId", "unknown", "models", List.of()))));
                 assertEquals(false, catalog.models(id, "unknown", false, admin).get("cached"));
                 assertEquals(true, catalog.models(id, "unknown", false, admin).get("cached"));
                 assertEquals(400, assertThrows(Problem.class, () -> catalog.models(id, "../bad", false, admin)).status);
-                when(routes.hostRpc(eq(id), eq("host.models.request"), any())).thenReturn(new ChatRoutes.HostResponse(
-                        connection.epoch(), json.valueToTree(fields("error", fields("code", "", "message", "broken")))));
+                when(routes.hostRpc(eq(id), eq(connection.epoch()), eq("host.models.request"), any()))
+                        .thenReturn(new RealtimeRouter.HostResponse(
+                                connection.epoch(), json.valueToTree(fields("error", fields("code", "", "message", "broken")))));
                 var modelError = assertThrows(Problem.class, () -> catalog.models(id, "unknown", true, admin));
                 assertEquals(503, modelError.status);
                 assertEquals("FRAMEWORK_UNAVAILABLE", modelError.getMessage());
-                when(routes.hostRpc(eq(id), eq("host.scan.request"), any())).thenReturn(new ChatRoutes.HostResponse(connection.epoch(), report));
+                when(routes.hostRpc(eq(id), eq(connection.epoch()), eq("host.scan.request"), any()))
+                        .thenReturn(new RealtimeRouter.HostResponse(connection.epoch(), report));
                 assertEquals("2", catalog.scan(id, admin).get("catalogVersion"));
                 assertNull(hosts.row(id, false).get("models_cache_json"));
-                assertEquals(45, ChatRoutes.rpcSeconds("host.scan.request"));
-                assertEquals(45, ChatRoutes.rpcSeconds("host.models.request"));
-                assertEquals(8, ChatRoutes.rpcSeconds("history.query"));
-                assertEquals(8, ChatRoutes.rpcSeconds("run.query"));
+                assertEquals(45, WsRedisKeys.rpcSeconds("host.scan.request"));
+                assertEquals(45, WsRedisKeys.rpcSeconds("host.models.request"));
+                assertEquals(8, WsRedisKeys.rpcSeconds("history.query"));
+                assertEquals(8, WsRedisKeys.rpcSeconds("run.query"));
             } finally {
-                online.remove(connection);
+                hub.remove(connection);
+                online.shutdown();
                 channel.finishAndReleaseAll();
             }
         });
@@ -594,7 +606,7 @@ class BotAdmissionDatabaseTest {
         var sent = sendToAi(false, "TEXT");
         tasks.triggers("event", sent.get("message"), new HashMap<>());
         var payload = org.mockito.ArgumentCaptor.forClass(Object.class);
-        verify(routes).deliverHost(eq("event"), eq(hostId), eq(conn.epoch()), eq("bot.trigger"), payload.capture(), any());
+        verify(routes).deliverHost(eq("event"), eq(hostId), eq(conn.connectionEpoch()), eq("bot.trigger"), payload.capture(), any());
         var frame = json.valueToTree(payload.getValue());
         assertEquals(owner, frame.path("ownerAccountId").asText());
         assertEquals("direct", frame.at("/scope/kind").asText());
@@ -603,7 +615,7 @@ class BotAdmissionDatabaseTest {
             assertEquals(updated.path("bot").get(key), frame.get(key));
         }
         String delivery = frame.path("deliveryId").asText();
-        var foreign = new ChatRoutes.Connection(id("h_"), conn.session(), "HOST", conn.epoch(), null);
+        var foreign = new HostIdentity(id("h_"), conn.sessionId(), conn.connectionEpoch());
         assertEquals("NOT_FOUND", tx.execute(s -> tasks.receipt(foreign, ack(delivery))).get("status"));
         JsonNode otherBot = json.valueToTree(fields("deliveryId", delivery, "botId", id("bot_")));
         assertEquals("NOT_FOUND", tx.execute(s -> tasks.receipt(conn, otherBot)).get("status"));

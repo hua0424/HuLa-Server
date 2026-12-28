@@ -1,7 +1,6 @@
 package io.huaaichat.ws;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.huaaichat.api.ChatRoutes;
 import io.netty.channel.Channel;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
@@ -24,15 +23,16 @@ class WebSocketAuthenticationTest {
     @Test
     void wrongFirstFrameEmitsFatalErrorThenClose1008() throws Exception {
         var json = new ObjectMapper();
-        var routes = mock(ChatRoutes.class);
+        var hub = mock(WsConnectionHub.class);
+        var callback = mock(CoreWsCallbackPort.class);
         doAnswer(invocation -> {
             Channel channel = invocation.getArgument(0);
             var frame = json.createObjectNode().put("v", 2).put("type", (String) invocation.getArgument(1));
             frame.set("payload", json.valueToTree(invocation.getArgument(2)));
             channel.writeAndFlush(new TextWebSocketFrame(json.writeValueAsString(frame)));
             return null;
-        }).when(routes).write(any(), anyString(), any());
-        var listener = new WebSocketListener(0, routes, json);
+        }).when(hub).write(any(), anyString(), any());
+        var listener = new WebSocketListener(0, hub, callback, json);
         var channel = new EmbeddedChannel(listener.new Authentication("/ws/chat", null));
         try {
             channel.pipeline().fireUserEventTriggered(new WebSocketServerProtocolHandler.HandshakeComplete(
@@ -46,8 +46,8 @@ class WebSocketAuthenticationTest {
                 assertThat(frame.path("payload").path("code").textValue()).isEqualTo("WS_AUTH_FAILED");
                 assertThat(frame.path("payload").path("fatal").booleanValue()).isTrue();
                 assertThat(close.statusCode()).isEqualTo(1008);
-                verify(routes, never()).authenticate(any(), any(), any());
-                verify(routes, never()).ready(any());
+                verify(hub, never()).authenticate(any(), any(), any(), any(), any());
+                verify(hub, never()).ready(any());
             } finally {
                 if (error != null) error.release();
                 if (close != null) close.release();
@@ -60,15 +60,16 @@ class WebSocketAuthenticationTest {
     @Test
     void wsAuthAndHostFrameExecuteOnVirtualThreadsAndCleanupOnConcurrentClose() throws Exception {
         var json = new ObjectMapper();
-        var routes = mock(ChatRoutes.class);
+        var hub = mock(WsConnectionHub.class);
+        var callback = mock(CoreWsCallbackPort.class);
         doAnswer(invocation -> {
             Channel channel = invocation.getArgument(0);
             var frame = json.createObjectNode().put("v", 2).put("type", (String) invocation.getArgument(1));
             frame.set("payload", json.valueToTree(invocation.getArgument(2)));
             channel.writeAndFlush(new TextWebSocketFrame(json.writeValueAsString(frame)));
             return null;
-        }).when(routes).write(any(), anyString(), any());
-        var listener = new WebSocketListener(0, routes, json);
+        }).when(hub).write(any(), anyString(), any());
+        var listener = new WebSocketListener(0, hub, callback, json);
         var vtWorkers = Executors.newVirtualThreadPerTaskExecutor();
         ReflectionTestUtils.setField(listener, "wsWorkers", vtWorkers);
         try {
@@ -78,16 +79,16 @@ class WebSocketAuthenticationTest {
             var authDone = new CountDownLatch(1);
             var hostFrameDone = new CountDownLatch(1);
             var hostCh = new EmbeddedChannel(listener.new Authentication("/ws/host", null));
-            var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_h1", hostCh);
-            when(routes.authenticate(eq("t_host"), isNull(), eq(hostCh), eq("host"))).thenAnswer(inv -> {
+            var hostConn = new WsConnection("h_1", "hs_1", "HOST", "ce_h1", hostCh);
+            when(hub.authenticate(eq("t_host"), isNull(), eq(hostCh), eq("host"), eq(callback))).thenAnswer(inv -> {
                 authOnVirtual.set(Thread.currentThread().isVirtual());
                 return hostConn;
             });
             doAnswer(inv -> {
                 authDone.countDown();
                 return null;
-            }).when(routes).ready(hostConn);
-            when(routes.hostFrame(eq(hostConn), any())).thenAnswer(inv -> {
+            }).when(hub).ready(hostConn);
+            when(hub.hostFrame(eq(hostConn), any(), eq(callback))).thenAnswer(inv -> {
                 hostFrameOnVirtual.set(Thread.currentThread().isVirtual());
                 hostFrameDone.countDown();
                 return true;
@@ -108,8 +109,8 @@ class WebSocketAuthenticationTest {
             var authEntered = new CountDownLatch(1);
             var releaseAuth = new CountDownLatch(1);
             var closingCh = new EmbeddedChannel(listener.new Authentication("/ws/chat", null));
-            var chatConn = new ChatRoutes.Connection("u_1", "s_1", "WINDOWS", "ce_u1", closingCh);
-            when(routes.authenticate(eq("t_close"), isNull(), eq(closingCh))).thenAnswer(inv -> {
+            var chatConn = new WsConnection("u_1", "s_1", "WINDOWS", "ce_u1", closingCh);
+            when(hub.authenticate(eq("t_close"), isNull(), eq(closingCh), eq("chat"), eq(callback))).thenAnswer(inv -> {
                 authEntered.countDown();
                 releaseAuth.await(2, TimeUnit.SECONDS);
                 return chatConn;
@@ -120,7 +121,7 @@ class WebSocketAuthenticationTest {
             assertThat(authEntered.await(2, TimeUnit.SECONDS)).isTrue();
             closingCh.close().syncUninterruptibly();
             releaseAuth.countDown();
-            verify(routes, timeout(2000)).remove(chatConn);
+            verify(hub, timeout(2000)).remove(chatConn);
         } finally {
             vtWorkers.shutdownNow();
         }

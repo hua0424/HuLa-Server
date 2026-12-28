@@ -3,7 +3,6 @@ package io.huaaichat.ws;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
-import io.huaaichat.api.ChatRoutes;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
@@ -62,7 +61,8 @@ public class WebSocketListener implements SmartLifecycle {
             new WriteBufferWaterMark(WRITE_BUFFER_LOW_WATER_MARK, WRITE_BUFFER_HIGH_WATER_MARK);
 
     private final int port;
-    private final ChatRoutes routes;
+    private final WsConnectionHub hub;
+    private final CoreWsCallbackPort coreCallback;
     private final ObjectMapper json;
     private final PodLeaseHeartbeat podLeaseHeartbeat;
     private final ApplicationEventPublisher events;
@@ -77,20 +77,22 @@ public class WebSocketListener implements SmartLifecycle {
 
     @Autowired
     WebSocketListener(@Value("${aichat.ws.port}") int port,
-                      ChatRoutes routes,
+                      WsConnectionHub hub,
+                      CoreWsCallbackPort coreCallback,
                       ObjectMapper json,
                       PodLeaseHeartbeat podLeaseHeartbeat,
                       ApplicationEventPublisher events,
                       @Value("${aichat.ws.drain.pre-wait-ms:5000}") long preWaitMs,
                       @Value("${aichat.ws.drain.max-ms:15000}") long drainMaxMs) {
-        this(port, routes, json, podLeaseHeartbeat, events, preWaitMs, drainMaxMs, DEFAULT_DRAIN_POLL_INTERVAL_MS);
+        this(port, hub, coreCallback, json, podLeaseHeartbeat, events, preWaitMs, drainMaxMs, DEFAULT_DRAIN_POLL_INTERVAL_MS);
     }
 
-    public WebSocketListener(int port, ChatRoutes routes, ObjectMapper json,
+    public WebSocketListener(int port, WsConnectionHub hub, CoreWsCallbackPort coreCallback, ObjectMapper json,
                              PodLeaseHeartbeat podLeaseHeartbeat, ApplicationEventPublisher events,
                              long preWaitMs, long drainMaxMs, long pollIntervalMs) {
         this.port = port;
-        this.routes = routes;
+        this.hub = hub;
+        this.coreCallback = coreCallback;
         this.json = json;
         this.podLeaseHeartbeat = podLeaseHeartbeat;
         this.events = events;
@@ -99,8 +101,8 @@ public class WebSocketListener implements SmartLifecycle {
         this.pollIntervalMs = Math.max(1L, pollIntervalMs);
     }
 
-    WebSocketListener(int port, ChatRoutes routes, ObjectMapper json) {
-        this(port, routes, json, null, null, 0L, 0L, DEFAULT_DRAIN_POLL_INTERVAL_MS);
+    WebSocketListener(int port, WsConnectionHub hub, CoreWsCallbackPort coreCallback, ObjectMapper json) {
+        this(port, hub, coreCallback, json, null, null, 0L, 0L, DEFAULT_DRAIN_POLL_INTERVAL_MS);
     }
 
     @Override
@@ -111,7 +113,7 @@ public class WebSocketListener implements SmartLifecycle {
     @Override
     public void start() {
         stopped.set(false);
-        routes.start();
+        hub.start();
         wsWorkers = Executors.newVirtualThreadPerTaskExecutor();
         acceptors = new NioEventLoopGroup(1);
         connections = new NioEventLoopGroup(2);
@@ -149,11 +151,11 @@ public class WebSocketListener implements SmartLifecycle {
             if (events != null) {
                 AvailabilityChangeEvent.publish(events, this, ReadinessState.REFUSING_TRAFFIC);
             }
-            routes.beginDrain();
+            hub.beginDrain();
             if (podLeaseHeartbeat != null) {
                 podLeaseHeartbeat.stopRenewal();
             }
-            int initialConnections = routes.activeConnectionCount();
+            int initialConnections = hub.activeConnectionCount();
             LOG.info("WS graceful drain started: readiness=REFUSING_TRAFFIC draining=true activeConnections={} preWaitMs={} drainMaxMs={}",
                     initialConnections, preWaitMs, drainMaxMs);
 
@@ -161,12 +163,12 @@ public class WebSocketListener implements SmartLifecycle {
                 interrupted = true;
             }
 
-            int notified = routes.broadcastDrainingReconnect();
+            int notified = hub.broadcastDrainingReconnect();
             LOG.info("WS graceful drain broadcasted ws.reconnect(SERVER_DRAINING) notifiedConnections={}", notified);
 
             long drainStartNanos = System.nanoTime();
             long deadlineNanos = drainStartNanos + TimeUnit.MILLISECONDS.toNanos(drainMaxMs);
-            int remaining = routes.activeConnectionCount();
+            int remaining = hub.activeConnectionCount();
             while (remaining > 0 && !interrupted) {
                 long remainingNanos = deadlineNanos - System.nanoTime();
                 if (remainingNanos <= 0) {
@@ -177,12 +179,12 @@ public class WebSocketListener implements SmartLifecycle {
                     interrupted = true;
                     break;
                 }
-                remaining = routes.activeConnectionCount();
+                remaining = hub.activeConnectionCount();
             }
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - drainStartNanos);
 
             if (remaining > 0) {
-                int forceClosed = routes.forceCloseRemainingConnections();
+                int forceClosed = hub.forceCloseRemainingConnections();
                 LOG.info("WS graceful drain timeout: force-closed remaining connections with 1001 count={} elapsedMs={}",
                         forceClosed, elapsedMs);
             } else {
@@ -272,7 +274,7 @@ public class WebSocketListener implements SmartLifecycle {
     }
 
     public boolean acceptsConnections() {
-        return isRunning() && !routes.isDraining();
+        return isRunning() && !hub.isDraining();
     }
 
     public int boundPort() {
@@ -284,7 +286,7 @@ public class WebSocketListener implements SmartLifecycle {
     private class UpgradeRoute extends SimpleChannelInboundHandler<FullHttpRequest> {
         @Override
         protected void channelRead0(ChannelHandlerContext context, FullHttpRequest request) {
-            if (routes.isDraining()) {
+            if (hub.isDraining()) {
                 reject(context, HttpResponseStatus.SERVICE_UNAVAILABLE);
                 return;
             }
@@ -325,7 +327,7 @@ public class WebSocketListener implements SmartLifecycle {
         private final String path;
         private final String origin;
         private final AtomicBoolean authenticating = new AtomicBoolean(false);
-        private ChatRoutes.Connection connection;
+        private WsConnection connection;
         private volatile boolean failed;
         private volatile boolean authenticated;
         private volatile boolean inactive;
@@ -352,11 +354,10 @@ public class WebSocketListener implements SmartLifecycle {
                     return;
                 }
                 String ticket = envelope.path("payload").path("ticket").textValue();
+                String targetChannel = path.equals("/ws/chat") ? "chat" : "host";
                 executeAsync(context, () -> {
                     try {
-                        ChatRoutes.Connection conn = path.equals("/ws/chat")
-                                ? routes.authenticate(ticket, origin, context.channel())
-                                : routes.authenticate(ticket, origin, context.channel(), "host");
+                        WsConnection conn = hub.authenticate(ticket, origin, context.channel(), targetChannel, coreCallback);
                         completeAuth(context, conn);
                     } catch (Exception failure) {
                         fail(context);
@@ -384,16 +385,16 @@ public class WebSocketListener implements SmartLifecycle {
                 closeFrame(context, "INVALID_ARGUMENT", 1008);
                 return;
             }
-            ChatRoutes.Connection conn = currentConnection();
+            WsConnection conn = currentConnection();
             if (conn == null) {
                 return;
             }
             String type = envelope.path("type").textValue();
-            if (path.equals("/ws/host") && ChatRoutes.isHostFrameType(type)) {
+            if (path.equals("/ws/host") && WsConnectionHub.isHostFrameType(type)) {
                 executeAsync(context, () -> {
                     if (failed || inactive) return;
                     try {
-                        if (!routes.hostFrame(conn, envelope)) {
+                        if (!hub.hostFrame(conn, envelope, coreCallback)) {
                             closeFrame(context, "INVALID_ARGUMENT", 1008);
                         }
                     } catch (IllegalArgumentException invalid) {
@@ -411,8 +412,8 @@ public class WebSocketListener implements SmartLifecycle {
             executeAsync(context, () -> {
                 if (failed || inactive) return;
                 try {
-                    if (routes.heartbeat(conn)) {
-                        routes.write(context.channel(), "ws.pong", Map.of());
+                    if (hub.heartbeat(conn)) {
+                        hub.write(context.channel(), "ws.pong", Map.of());
                     }
                 } catch (RuntimeException unavailable) {
                     closeFrame(context, "ROUTE_UNCERTAIN", 1011);
@@ -420,11 +421,11 @@ public class WebSocketListener implements SmartLifecycle {
             });
         }
 
-        private synchronized ChatRoutes.Connection currentConnection() {
+        private synchronized WsConnection currentConnection() {
             return connection;
         }
 
-        private void completeAuth(ChannelHandlerContext context, ChatRoutes.Connection conn) {
+        private void completeAuth(ChannelHandlerContext context, WsConnection conn) {
             boolean reject;
             boolean shouldFail;
             synchronized (this) {
@@ -442,7 +443,7 @@ public class WebSocketListener implements SmartLifecycle {
                 }
             }
             if (reject) {
-                routes.remove(conn);
+                hub.remove(conn);
                 if (shouldFail) fail(context);
                 return;
             }
@@ -450,7 +451,7 @@ public class WebSocketListener implements SmartLifecycle {
                 fail(context);
                 return;
             }
-            routes.ready(conn);
+            hub.ready(conn);
         }
 
         @Override
@@ -483,7 +484,7 @@ public class WebSocketListener implements SmartLifecycle {
             runOnEventLoop(channel, () -> {
                 if (!channel.isActive()) return;
                 if (channel.isWritable()) {
-                    routes.write(channel, "ws.error", Map.of("code", code, "message", code, "fatal", true));
+                    hub.write(channel, "ws.error", Map.of("code", code, "message", code, "fatal", true));
                 }
                 channel.writeAndFlush(new CloseWebSocketFrame(closeCode, code)).addListener(ChannelFutureListener.CLOSE);
             });
@@ -491,14 +492,14 @@ public class WebSocketListener implements SmartLifecycle {
 
         @Override
         public void channelInactive(ChannelHandlerContext context) {
-            ChatRoutes.Connection toRemove;
+            WsConnection toRemove;
             synchronized (this) {
                 inactive = true;
                 toRemove = connection;
                 connection = null;
             }
             if (toRemove != null) {
-                routes.remove(toRemove);
+                hub.remove(toRemove);
             }
             context.fireChannelInactive();
         }

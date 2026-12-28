@@ -5,8 +5,14 @@ import com.sun.net.httpserver.HttpServer;
 import io.huaaichat.AichatApplication;
 import io.huaaichat.AichatRole;
 import io.huaaichat.attachment.ObjectStoragePort;
+import io.huaaichat.ws.CoreWsCallbackPort;
+import io.huaaichat.ws.HttpCoreWsCallbackAdapter;
+import io.huaaichat.ws.HttpWsDeliveryAdapter;
+import io.huaaichat.ws.InProcessWsDeliveryAdapter;
 import io.huaaichat.ws.PodLeaseHeartbeat;
 import io.huaaichat.ws.WebSocketListener;
+import io.huaaichat.ws.WsConnectionHub;
+import io.huaaichat.ws.WsDeliveryPort;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
@@ -122,7 +128,13 @@ class GatewayZeroDbStartupAndHealthTest {
             assertThat(ctx.getBeanNamesForType(MessageArchiveConsumer.class)).isEmpty();
             assertThat(ctx.getBeanNamesForType(AccountController.class)).isEmpty();
             assertThat(ctx.getBeanNamesForType(InternalCoreController.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(RealtimeRouter.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(WsDeliveryPort.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(InProcessCoreWsCallbackAdapter.class)).isEmpty();
 
+            assertThat(ctx.getBeanNamesForType(WsConnectionHub.class)).hasSize(1);
+            assertThat(ctx.getBeanNamesForType(CoreWsCallbackPort.class)).hasSize(1);
+            assertThat(ctx.getBean(CoreWsCallbackPort.class)).isInstanceOf(HttpCoreWsCallbackAdapter.class);
             assertThat(ctx.getBeanNamesForType(WebSocketListener.class)).hasSize(1);
             assertThat(ctx.getBeanNamesForType(PodLeaseHeartbeat.class)).hasSize(1);
             assertThat(ctx.getBeanNamesForType(InternalWsController.class)).hasSize(1);
@@ -156,7 +168,13 @@ class GatewayZeroDbStartupAndHealthTest {
             assertThat(ctx.getBeanNamesForType(WebSocketListener.class)).isEmpty();
             assertThat(ctx.getBeanNamesForType(PodLeaseHeartbeat.class)).isEmpty();
             assertThat(ctx.getBeanNamesForType(InternalWsController.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(WsConnectionHub.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(CoreWsCallbackPort.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(InProcessWsDeliveryAdapter.class)).isEmpty();
 
+            assertThat(ctx.getBeanNamesForType(RealtimeRouter.class)).hasSize(1);
+            assertThat(ctx.getBeanNamesForType(WsDeliveryPort.class)).hasSize(1);
+            assertThat(ctx.getBean(WsDeliveryPort.class)).isInstanceOf(HttpWsDeliveryAdapter.class);
             assertThat(ctx.getBeanNamesForType(DataSource.class)).hasSize(1);
             assertThat(ctx.getBeanNamesForType(JdbcTemplate.class)).hasSize(1);
             assertThat(ctx.getBeanNamesForType(ObjectStoragePort.class)).hasSize(1);
@@ -164,9 +182,43 @@ class GatewayZeroDbStartupAndHealthTest {
             assertThat(ctx.getBeanNamesForType(AccountController.class)).hasSize(1);
             assertThat(ctx.getBeanNamesForType(InternalCoreController.class)).hasSize(1);
             assertThat(ctx.getBean(HealthController.class).ready().getStatusCode()).isEqualTo(HttpStatus.OK);
-            var relay = new OutboxRelayJob(ctx.getBean(JdbcTemplate.class), ctx.getBean(ChatRoutes.class),
+            var relay = new OutboxRelayJob(ctx.getBean(JdbcTemplate.class), ctx.getBean(RealtimeRouter.class),
                     ctx.getBean(Outbox.class), ctx.getBean(RoomMembersCache.class), "127.0.0.1:9876", "events", "group", "core-test-1");
             assertThat(relay.getPhase()).isEqualTo(WebServerGracefulShutdownLifecycle.SMART_LIFECYCLE_PHASE - 1);
+        }
+
+        // 2c. ALL role wires BOTH WsConnectionHub and RealtimeRouter with dual InProcess adapters,
+        //     zero Http adapters, zero @Lazy, and zero circular dependency (case-insensitive role value too).
+        try (var ctx = new SpringApplicationBuilder(AichatApplication.class, StubRedisConfig.class, StubCoreDataSourceConfig.class)
+                .web(WebApplicationType.SERVLET)
+                .run(
+                        "--server.port=0",
+                        "--aichat.role=ALL",
+                        "--aichat.ws.port=0",
+                        "--aichat.ws.drain.pre-wait-ms=0",
+                        "--aichat.ws.drain.max-ms=0",
+                        "--aichat.instance.id=all-test-1",
+                        "--aichat.internal.endpoint=http://127.0.0.1:8080",
+                        "--aichat.internal.secret=test-secret",
+                        "--aichat.storage.endpoint=http://127.0.0.1:9000",
+                        "--aichat.storage.access-key=test-ak",
+                        "--aichat.storage.secret-key=test-sk",
+                        "--aichat.storage.bucket=test-bucket",
+                        "--spring.flyway.enabled=false"
+                )) {
+            assertThat(ctx.getBean(AichatRole.class)).isEqualTo(AichatRole.ALL);
+            assertThat(ctx.getBeanNamesForType(WsConnectionHub.class)).hasSize(1);
+            assertThat(ctx.getBeanNamesForType(RealtimeRouter.class)).hasSize(1);
+            assertThat(ctx.getBeanNamesForType(WsDeliveryPort.class)).hasSize(1);
+            assertThat(ctx.getBean(WsDeliveryPort.class)).isInstanceOf(InProcessWsDeliveryAdapter.class);
+            assertThat(ctx.getBeanNamesForType(CoreWsCallbackPort.class)).hasSize(1);
+            assertThat(ctx.getBean(CoreWsCallbackPort.class)).isInstanceOf(InProcessCoreWsCallbackAdapter.class);
+            assertThat(ctx.getBeanNamesForType(HttpWsDeliveryAdapter.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(HttpCoreWsCallbackAdapter.class)).isEmpty();
+            assertThat(ctx.getBeanNamesForType(WebSocketListener.class)).hasSize(1);
+            assertThat(ctx.getBeanNamesForType(InternalCoreController.class)).hasSize(1);
+            assertThat(ctx.getBeanNamesForType(InternalWsController.class)).hasSize(1);
+            assertThat(ctx.getBean(HealthController.class).ready().getStatusCode()).isEqualTo(HttpStatus.OK);
         }
 
         // 3. HealthController role matrix: core (ACCEPTING_TRAFFIC && DB), gateway (ACCEPTING_TRAFFIC && WS && Redis),
@@ -270,26 +322,27 @@ class GatewayZeroDbStartupAndHealthTest {
             when(redis.execute(any(RedisScript.class), anyList(), any(Object[].class))).thenReturn(1L);
 
             String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
-            var routes = new ChatRoutes(redis, json, AichatRole.GATEWAY, null, "gw-1", "s3cr3t", endpoint, 2500L);
+            var hub = new WsConnectionHub(redis, json, "gw-1", "s3cr3t", true);
+            var callback = new HttpCoreWsCallbackAdapter(json, "gw-1", "s3cr3t", endpoint, 2500L);
 
-            var chatConn = routes.authenticate("t_chat", null, chatChannel, "chat");
+            var chatConn = hub.authenticate("t_chat", null, chatChannel, "chat", callback);
             assertThat(chatConn).isNotNull();
-            assertThat(routes.heartbeat(chatConn)).isTrue();
+            assertThat(hub.heartbeat(chatConn)).isTrue();
             verify(values, times(2)).set(eq("aichat:v2:conn:u_1:" + chatConn.epoch()), anyString(), eq(Duration.ofSeconds(90)));
 
-            var hostConn = routes.authenticate("t_host", null, hostChannel, "host");
+            var hostConn = hub.authenticate("t_host", null, hostChannel, "host", callback);
             assertThat(hostConn).isNotNull();
             when(values.get("aichat:v2:hconn:h_1")).thenReturn(
                     "{\"routeVersion\":\"1\",\"connectionEpoch\":\"" + hostConn.epoch() + "\",\"podUid\":\"gw-1\"}");
-            assertThat(routes.currentHost(hostConn)).isTrue();
-            assertThat(routes.heartbeat(hostConn)).isTrue();
+            assertThat(hub.isCurrentHost(hostConn)).isTrue();
+            assertThat(hub.heartbeat(hostConn)).isTrue();
 
-            assertThat(routes.hostFrame(hostConn, json.readTree(
-                    "{\"v\":2,\"type\":\"delivery.ack\",\"requestId\":\"r1\",\"payload\":{\"deliveryId\":\"del_1\",\"botId\":\"bot_1\"}}"))).isTrue();
-            assertThat(routes.hostFrame(hostConn, json.readTree(
-                    "{\"v\":2,\"type\":\"run.heartbeat\",\"payload\":{\"runId\":\"run_1\",\"botId\":\"bot_1\",\"state\":\"RUNNING\",\"progressSeq\":1}}"))).isTrue();
-            assertThat(routes.hostFrame(hostConn, json.readTree(
-                    "{\"v\":2,\"type\":\"host.catalog.report\",\"payload\":{\"hostId\":\"h_1\",\"osPlatform\":\"linux\",\"osArch\":\"x64\",\"frameworks\":[]}}"))).isTrue();
+            assertThat(hub.hostFrame(hostConn, json.readTree(
+                    "{\"v\":2,\"type\":\"delivery.ack\",\"requestId\":\"r1\",\"payload\":{\"deliveryId\":\"del_1\",\"botId\":\"bot_1\"}}"), callback)).isTrue();
+            assertThat(hub.hostFrame(hostConn, json.readTree(
+                    "{\"v\":2,\"type\":\"run.heartbeat\",\"payload\":{\"runId\":\"run_1\",\"botId\":\"bot_1\",\"state\":\"RUNNING\",\"progressSeq\":1}}"), callback)).isTrue();
+            assertThat(hub.hostFrame(hostConn, json.readTree(
+                    "{\"v\":2,\"type\":\"host.catalog.report\",\"payload\":{\"hostId\":\"h_1\",\"osPlatform\":\"linux\",\"osArch\":\"x64\",\"frameworks\":[]}}"), callback)).isTrue();
 
             assertThat(seenPaths).containsExactly(
                     "/internal/v2/core/ws/chat-auth",

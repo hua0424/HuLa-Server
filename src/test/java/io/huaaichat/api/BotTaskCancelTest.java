@@ -2,7 +2,7 @@ package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.huaaichat.AichatRole;
+import io.huaaichat.ws.WsDeliveryPort;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -62,8 +62,7 @@ class BotTaskCancelTest {
         var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
         var humans = mock(HumanSession.class);
         var hosts = mock(Hosts.class);
-        var routes = spy(new ChatRoutes(redis, json, AichatRole.CORE, humans,
-                "core-1", "secret", "", 2500L, true));
+        var routes = spy(new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "secret"));
         doNothing().when(routes).dispatch(anyMap());
         var window = mock(MessageWindow.class);
         var roomMembers = mock(RoomMembersCache.class);
@@ -76,7 +75,7 @@ class BotTaskCancelTest {
     private record Fixture(JdbcTemplate db, StringRedisTemplate redis,
                            ValueOperations<String, String> values, SetOperations<String, String> sets,
                            Outbox outbox, HumanSession humans, Hosts hosts,
-                           ChatRoutes routes, RoomMembersCache roomMembers, BotTasks tasks) {}
+                           RealtimeRouter routes, RoomMembersCache roomMembers, BotTasks tasks) {}
 
     @SuppressWarnings("unchecked")
     @ParameterizedTest

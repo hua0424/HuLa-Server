@@ -2,6 +2,7 @@ package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.ws.HostIdentity;
 import io.huaaichat.attachment.ObjectStoragePort;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,7 +50,7 @@ class BotSharePolicyAndDescriptionDatabaseTest {
     private final HumanSession realSessions = new HumanSession(db, redis, "", false, "");
     private final HumanSession sessions = mock(HumanSession.class);
     private final AvatarController avatars = mock(AvatarController.class);
-    private final ChatRoutes routes = mock(ChatRoutes.class);
+    private final RealtimeRouter routes = mock(RealtimeRouter.class);
     private final Outbox outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "fixture");
     private final OutboxRelayJob broker = mock(OutboxRelayJob.class);
     private final MessageWindow window = new MessageWindow(redis, outbox,
@@ -445,10 +446,10 @@ class BotSharePolicyAndDescriptionDatabaseTest {
 
         String hostId = createOnlineHost(ownerReq, "ep_3");
         var hostReq = new MockHttpServletRequest();
-        var conn = new ChatRoutes.Connection(hostId, "hs_3", "HOST", "ep_3", null);
+        var conn = new HostIdentity(hostId, "hs_3", "ep_3");
         doReturn(new Hosts.Session("hs_3", hostId)).when(hosts).require(hostReq);
         doReturn(new Hosts.Session("hs_3", hostId)).when(hosts).byId("hs_3");
-        when(routes.currentHost(conn)).thenReturn(true);
+        when(routes.isCurrentHost(hostId, "ep_3")).thenReturn(true);
 
         String botId = createBot(ownerReq, hostId, fields(
                 "displayName", "RevokeBot", "description", "可撤权Bot", "persona", "TOP_SECRET", "sharePolicy", "PUBLIC"));

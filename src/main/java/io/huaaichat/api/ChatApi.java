@@ -36,6 +36,12 @@ final class ChatApi {
                 actual.getBytes(StandardCharsets.UTF_8));
     }
 
+    static void authorizeInternal(String secret, HttpServletRequest request) {
+        if (secret == null || secret.isBlank() || !equal(secret, request.getHeader("X-Aichat-Internal"))) {
+            throw problem(403, "INTERNAL_FORBIDDEN");
+        }
+    }
+
     static Map<String, Object> fields(Object... pairs) {
         Map<String, Object> result = new LinkedHashMap<>();
         for (int index = 0; index < pairs.length; index += 2) {

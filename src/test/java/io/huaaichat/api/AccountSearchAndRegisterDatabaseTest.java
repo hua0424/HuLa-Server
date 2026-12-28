@@ -26,7 +26,7 @@ class AccountSearchAndRegisterDatabaseTest {
     private final HumanSession sessions = mock(HumanSession.class);
     private final AvatarController avatars = mock(AvatarController.class);
     private final AccountController accounts = new AccountController(db, sessions, null, avatars, true);
-    private final ChatRoutes routes = mock(ChatRoutes.class);
+    private final RealtimeRouter routes = mock(RealtimeRouter.class);
     private final Hosts hosts = new Hosts(db, sessions, routes, null, new Outbox(db, json, null, "fixture"));
     private final Bots instances = new Bots(db, sessions, avatars, hosts);
 

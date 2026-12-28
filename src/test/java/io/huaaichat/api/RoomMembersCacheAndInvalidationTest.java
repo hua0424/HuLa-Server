@@ -1,7 +1,7 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.huaaichat.AichatRole;
+import io.huaaichat.ws.WsDeliveryPort;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.RedisConnectionFailureException;
@@ -54,7 +54,7 @@ class RoomMembersCacheAndInvalidationTest {
         var humans = mock(HumanSession.class);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         var cache = new RoomMembersCache(db, redis, json);
-        var routes = spy(new ChatRoutes(redis, json, AichatRole.CORE, humans, "core-1", "secret", "", 2500L));
+        var routes = spy(new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "secret"));
         doNothing().when(routes).dispatch(anyMap());
 
         // Online connections in Redis for u_sender, u_ok, u_blocked (no DB sessions.byId calls expected!).

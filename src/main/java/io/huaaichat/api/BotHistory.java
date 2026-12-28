@@ -14,11 +14,13 @@ import static io.huaaichat.api.ChatApi.*;
 class BotHistory {
     private final HumanSession humans;
     private final Bots bots;
-    private final ChatRoutes routes;
+    private final Hosts hosts;
+    private final RealtimeRouter routes;
 
-    BotHistory(HumanSession humans, Bots bots, ChatRoutes routes) {
+    BotHistory(HumanSession humans, Bots bots, Hosts hosts, RealtimeRouter routes) {
         this.humans = humans;
         this.bots = bots;
+        this.hosts = hosts;
         this.routes = routes;
     }
 
@@ -44,7 +46,9 @@ class BotHistory {
         var input = fields("botId", botId, "view", operation, "limit", limit(limit, 100));
         if (roomKey != null) input.put("roomKey", roomKey);
         if (cursor != null) input.put("cursor", cursor);
-        var result = routes.hostRpc((String) bot.get("host_id"), "history.query", input);
+        String hostId = (String) bot.get("host_id");
+        String activeEpoch = hosts.requireActiveEpoch(hostId);
+        var result = routes.hostRpc(hostId, activeEpoch, "history.query", input);
         bots.owned(botId, owner, false);
         if (!botId.equals(result.payload().path("botId").textValue()) || !result.payload().path("items").isArray()) {
             throw problem(503, "HISTORY_CONNECTION_LOST");

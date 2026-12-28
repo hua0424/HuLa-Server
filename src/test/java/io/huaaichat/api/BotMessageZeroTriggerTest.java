@@ -169,7 +169,7 @@ class BotMessageZeroTriggerTest {
         verify(db, never()).update(contains("bot_task"), any(Object[].class));
 
         // 3. Feed committed message through OutboxRelayJob.consume(): broadcasts to humans AND skips tasks.triggers()!
-        var relayRoutes = mock(ChatRoutes.class);
+        var relayRoutes = mock(RealtimeRouter.class);
         var relayMembers = mock(RoomMembersCache.class);
         var relayTasks = mock(BotTasks.class);
         when(relayMembers.activeHumans("r_group")).thenReturn(List.of(
@@ -207,7 +207,7 @@ class BotMessageZeroTriggerTest {
 
     @Test
     void outboxRelayJobEnforcesDualTrackGuardForBotAndPreservesHumanTriggers() throws Exception {
-        var relayRoutes = mock(ChatRoutes.class);
+        var relayRoutes = mock(RealtimeRouter.class);
         var relayMembers = mock(RoomMembersCache.class);
         var relayTasks = mock(BotTasks.class);
         when(relayMembers.activeHumans(anyString())).thenReturn(List.of(

@@ -43,7 +43,7 @@ class GroupAdminAndMuteDatabaseTest {
     private final BotPolicy policy = new BotPolicy("ALL");
     private final HumanSession sessions = mock(HumanSession.class);
     private final AvatarController avatars = mock(AvatarController.class);
-    private final ChatRoutes routes = mock(ChatRoutes.class);
+    private final RealtimeRouter routes = mock(RealtimeRouter.class);
     private final Outbox outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "fixture");
     private final OutboxRelayJob broker = mock(OutboxRelayJob.class);
     private final MessageWindow window = new MessageWindow(redis, outbox,

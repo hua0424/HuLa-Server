@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.huaaichat.AichatRole;
 import io.huaaichat.ConditionalOnRole;
+import io.huaaichat.ws.HostIdentity;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -53,7 +54,7 @@ class BotTasks {
             """, Long.class);
     private final BotPolicy policy;
     private final JdbcTemplate db;
-    private final ChatRoutes routes;
+    private final RealtimeRouter routes;
     private final HumanSession humans;
     private final Hosts hosts;
     private final Outbox outbox;
@@ -64,32 +65,32 @@ class BotTasks {
     private final MessageSender sender;
     private final boolean progressEnabled;
 
-    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+    BotTasks(JdbcTemplate db, RealtimeRouter routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy) {
         this(db, routes, humans, hosts, outbox, redis, window, policy,
                 new RoomMembersCache(db, redis, new ObjectMapper()), null, null, true);
     }
 
-    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+    BotTasks(JdbcTemplate db, RealtimeRouter routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
                 RoomMembersCache roomMembers) {
         this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, null, null, true);
     }
 
-    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+    BotTasks(JdbcTemplate db, RealtimeRouter routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
                 RoomMembersCache roomMembers, RoomSequence roomSequence) {
         this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, roomSequence, null, true);
     }
 
-    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+    BotTasks(JdbcTemplate db, RealtimeRouter routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
                 RoomMembersCache roomMembers, RoomSequence roomSequence, boolean progressEnabled) {
         this(db, routes, humans, hosts, outbox, redis, window, policy, roomMembers, roomSequence, null, progressEnabled);
     }
 
     @Autowired
-    BotTasks(JdbcTemplate db, ChatRoutes routes, HumanSession humans, Hosts hosts,
+    BotTasks(JdbcTemplate db, RealtimeRouter routes, HumanSession humans, Hosts hosts,
                 Outbox outbox, StringRedisTemplate redis, MessageWindow window, BotPolicy policy,
                 RoomMembersCache roomMembers, RoomSequence roomSequence, MessageSender sender,
                 @Value("${aichat.bot.progress.enabled:true}") boolean progressEnabled) {
@@ -326,11 +327,14 @@ class BotTasks {
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public Map<String, Object> receipt(ChatRoutes.Connection conn, JsonNode data) {
+    public Map<String, Object> receipt(HostIdentity host, JsonNode data) {
         String delivery = identifier(data, "deliveryId");
         String target = identifier(data, "botId");
         var base = findDelivery(delivery);
-        if (!lockTarget(base, conn.actor(), target) || !routes.currentHost(conn)) return receipt(delivery, target, null);
+        if (host == null || !lockTarget(base, host.hostId(), target)
+                || !routes.isCurrentHost(host.hostId(), host.connectionEpoch())) {
+            return receipt(delivery, target, null);
+        }
         var task = find("delivery_id", delivery, true);
         if (!admitted(task)) return receipt(delivery, target, null);
         if (!canExecute(task)) {
@@ -340,7 +344,7 @@ class BotTasks {
         if ("REJECTED_PERMISSION".equals(task.get("state"))) return receipt(delivery, target, null);
         String prior = str(task, "run_id");
         if (prior != null) return receipt(delivery, target, prior);
-        if (!conn.epoch().equals(task.get("expected_connection_epoch"))) return receipt(delivery, target, null);
+        if (!host.connectionEpoch().equals(task.get("expected_connection_epoch"))) return receipt(delivery, target, null);
         String run = id("run_");
         int accepted = db.update("""
                 UPDATE bot_task SET run_id=?,state='QUEUED',state_version=state_version+1,
@@ -408,7 +412,8 @@ class BotTasks {
                 task.get("target_member_epoch"), task.get("message_seq")));
     }
 
-    public void heartbeat(ChatRoutes.Connection conn, JsonNode input) {
+    public void heartbeat(HostIdentity host, JsonNode input) {
+        if (host == null) return;
         String run = identifier(input, "runId");
         String botId = identifier(input, "botId");
         String state = text(input, "state", 32, true);
@@ -417,16 +422,16 @@ class BotTasks {
 
         var base = find("run_id", run, false);
         if (base.isEmpty()
-                || !conn.actor().equals(base.get("host_id"))
+                || !host.hostId().equals(base.get("host_id"))
                 || !botId.equals(base.get("target_bot_id"))) {
             return;
         }
         String currentState = str(base, "state");
         if (!RUNNING.contains(currentState)) return;
-        var hostRow = hosts.route(conn.actor(), false);
+        var hostRow = hosts.route(host.hostId(), false);
         if (!Hosts.enabled(hostRow)
-                || !conn.epoch().equals(hostRow.get("active_connection_epoch"))
-                || !routes.currentHost(conn)) {
+                || !host.connectionEpoch().equals(hostRow.get("active_connection_epoch"))
+                || !routes.isCurrentHost(host.hostId(), host.connectionEpoch())) {
             return;
         }
 
@@ -437,8 +442,8 @@ class BotTasks {
         }
 
         boolean transitioned = executeHeartbeatTransitionTx(() -> {
-            if (!lockTarget(base, conn.actor(), botId)) return false;
-            if (!routes.currentHost(conn)) return false;
+            if (!lockTarget(base, host.hostId(), botId)) return false;
+            if (!routes.isCurrentHost(host.hostId(), host.connectionEpoch())) return false;
             var task = find("run_id", run, true);
             if (!RUNNING.contains(str(task, "state"))) return false;
             if (!canExecute(task)) {
@@ -488,8 +493,8 @@ class BotTasks {
 
     // Best-effort zero-write-transaction light path for low-frequency run.progress snapshots.
     // Never acquires row locks, never allocates seq, never touches MessageWindow or chat_message, never triggers bots.
-    public void progress(ChatRoutes.Connection conn, JsonNode input) {
-        if (!progressEnabled || conn == null || input == null || !input.isObject()) return;
+    public void progress(HostIdentity host, JsonNode input) {
+        if (!progressEnabled || host == null || input == null || !input.isObject()) return;
         String runId = input.path("runId").textValue();
         if (runId == null || !runId.matches("[a-zA-Z0-9_-]{1,64}")) return;
         JsonNode chunkNode = input.path("chunkSeq");
@@ -501,7 +506,7 @@ class BotTasks {
         String rawPhase = input.path("phase").textValue();
         String phase = rawPhase != null && PROGRESS_PHASES.contains(rawPhase) ? rawPhase : null;
         if (rawText.isEmpty() && phase == null) return;
-        if (!routes.currentHost(conn)) return;
+        if (!routes.isCurrentHost(host.hostId(), host.connectionEpoch())) return;
 
         var rows = db.queryForList("""
                 SELECT t.room_id, r.room_type, t.message_id, t.message_seq, t.trigger_user_id, t.target_bot_id, t.host_id, t.state
@@ -528,7 +533,7 @@ class BotTasks {
                 """, runId);
         if (rows.isEmpty()) return;
         var task = rows.getFirst();
-        if (!conn.actor().equals(task.get("host_id")) || !RUNNING.contains(str(task, "state"))) return;
+        if (!host.hostId().equals(task.get("host_id")) || !RUNNING.contains(str(task, "state"))) return;
 
         String room = str(task, "room_id");
         String triggerMessageId = str(task, "message_id");
@@ -728,7 +733,9 @@ class BotTasks {
         }
         if (!RUNNING.contains(str(task, "state"))) return outcome(task);
         String actor = str(task, "target_bot_id");
-        var response = routes.hostRpc(str(task, "host_id"), "run.query", fields("runId", run, "botId", actor));
+        String hostId = str(task, "host_id");
+        String activeEpoch = hosts.requireActiveEpoch(hostId);
+        var response = routes.hostRpc(hostId, activeEpoch, "run.query", fields("runId", run, "botId", actor));
         if (!run.equals(response.payload().path("runId").textValue()) || !actor.equals(response.payload().path("botId").textValue())) {
             throw problem(503, "RUN_QUERY_INTERRUPTED");
         }

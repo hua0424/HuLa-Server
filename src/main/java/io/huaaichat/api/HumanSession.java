@@ -70,6 +70,22 @@ public class HumanSession {
         return lookup("s.id=?", id);
     }
 
+    Map<String, Object> authorizeWs(String actorId, String sessionId, String origin) {
+        var session = byId(sessionId);
+        if (session == null || !session.userId().equals(actorId)) {
+            return fields("valid", false);
+        }
+        if ("H5".equals(session.clientType())) {
+            try {
+                checkOrigin(origin);
+            } catch (ChatApi.Problem failure) {
+                return fields("valid", false);
+            }
+        }
+        return fields("valid", true, "userId", session.userId(),
+                "sessionId", session.id(), "clientType", session.clientType());
+    }
+
     private Session lookup(String predicate, String value) {
         return db.query("SELECT s.id AS session_id,s.client_type,s.expires_at," + AccountController.publicColumns("a") + """
                  FROM login_session s JOIN account a ON a.id=s.account_id
