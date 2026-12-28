@@ -2,6 +2,7 @@ package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.ws.HostIdentity;
 import io.huaaichat.attachment.ObjectStoragePort;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,7 +48,7 @@ class GroupWriteAndBotBoundaryDatabaseTest {
     private final BotPolicy policy = new BotPolicy("ALL");
     private final HumanSession sessions = mock(HumanSession.class);
     private final AvatarController avatars = mock(AvatarController.class);
-    private final ChatRoutes routes = mock(ChatRoutes.class);
+    private final RealtimeRouter routes = mock(RealtimeRouter.class);
     private final Outbox outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "fixture");
     private final OutboxRelayJob broker = mock(OutboxRelayJob.class);
     private final MessageWindow window = new MessageWindow(redis, outbox,
@@ -292,8 +293,8 @@ class GroupWriteAndBotBoundaryDatabaseTest {
         assertFalse(deliveryId.isEmpty());
 
         // Host accepts & finishes while allMuted is ON -> succeeds!
-        var conn = new ChatRoutes.Connection(hostId, "hs_1", "HOST", "ce_host_619", null);
-        when(routes.currentHost(conn)).thenReturn(true);
+        var conn = new HostIdentity(hostId, "hs_1", "ce_host_619");
+        when(routes.isCurrentHost(hostId, "ce_host_619")).thenReturn(true);
         var ack = tx.execute(s -> tasks.receipt(conn, json.valueToTree(fields(
                 "deliveryId", deliveryId, "botId", botId))));
         String runId = (String) ack.get("runId");

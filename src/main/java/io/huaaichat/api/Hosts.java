@@ -22,18 +22,18 @@ import static io.huaaichat.api.ChatApi.*;
 class Hosts {
     private final JdbcTemplate db;
     private final HumanSession humans;
-    private final ChatRoutes routes;
+    private final RealtimeRouter routes;
     private final ApplicationEventPublisher events;
     private final Outbox outbox;
     private final SystemConfigStore configStore;
 
-    Hosts(JdbcTemplate db, HumanSession humans, @org.springframework.context.annotation.Lazy ChatRoutes routes,
+    Hosts(JdbcTemplate db, HumanSession humans, RealtimeRouter routes,
           ApplicationEventPublisher events, Outbox outbox) {
         this(db, humans, routes, events, outbox, null);
     }
 
     @Autowired
-    Hosts(JdbcTemplate db, HumanSession humans, @org.springframework.context.annotation.Lazy ChatRoutes routes,
+    Hosts(JdbcTemplate db, HumanSession humans, RealtimeRouter routes,
           ApplicationEventPublisher events, Outbox outbox, SystemConfigStore configStore) {
         this.db = db;
         this.humans = humans;
@@ -156,6 +156,34 @@ class Hosts {
         return db.queryForList("""
                 SELECT enabled,deleted_at,active_connection_epoch,route_version FROM bot_host WHERE host_id=?
                 """ + (lock ? " FOR UPDATE" : ""), hostId).stream().findFirst().orElseGet(Map::of);
+    }
+
+    String requireActiveEpoch(String hostId) {
+        return requireActiveEpoch(route(hostId, false));
+    }
+
+    String requireActiveEpoch(Map<String, Object> hostRow) {
+        String activeEpoch = (String) hostRow.get("active_connection_epoch");
+        if (!enabled(hostRow) || activeEpoch == null || activeEpoch.isBlank()) {
+            throw problem(503, "HOST_OFFLINE");
+        }
+        return activeEpoch;
+    }
+
+    @Transactional
+    Map<String, Object> authorizeConnection(String hostId, String sessionId, String connectionEpoch) {
+        route(hostId, true);
+        var session = byId(sessionId);
+        if (session == null || !hostId.equals(session.actor())) {
+            return fields("valid", false);
+        }
+        JsonNode prior = routes.hostRoute(hostId);
+        db.update("""
+                UPDATE bot_host SET active_connection_epoch=?,last_seen_at=UTC_TIMESTAMP(3),route_version=route_version+1
+                WHERE host_id=?
+                """, connectionEpoch, hostId);
+        String routeVersion = route(hostId, false).get("route_version").toString();
+        return fields("valid", true, "routeVersion", routeVersion, "prior", prior);
     }
 
     Map<String, Object> row(String hostId, boolean lock) {

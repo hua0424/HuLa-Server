@@ -1,6 +1,7 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.ws.WsConnectionHub;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
 import org.apache.rocketmq.client.producer.SendResult;
@@ -37,24 +38,26 @@ class RealtimeDeliveryTest {
         when(redis.opsForValue()).thenReturn(values);
         when(redis.opsForSet()).thenReturn(mock(SetOperations.class));
         var auth = mock(HumanSession.class);
-        when(auth.byId("s_1")).thenReturn(new HumanSession.Session("s_1", "u_1", "WINDOWS", Instant.MAX, Map.of()));
+        when(auth.authorizeWs("u_1", "s_1", null)).thenReturn(
+                ChatApi.fields("valid", true, "userId", "u_1", "sessionId", "s_1", "clientType", "WINDOWS"));
         String ticket = "opaque-test-value";
         when(values.getAndDelete("aichat:v2:wsticket:" + ticket)).thenReturn("""
                 {"actorId":"u_1","actorType":"HUMAN","sessionId":"s_1","channel":"chat"}
                 """, (String) null);
-        var routes = new ChatRoutes(redis, auth, outbox, json, "a", "http://replica-a:8080", "shared");
+        var hub = new WsConnectionHub(redis, json, "a", "shared", true);
+        var callback = new InProcessCoreWsCallbackAdapter(auth, null, null, json);
         var channel = new EmbeddedChannel();
-        var connected = routes.authenticate(ticket, null, channel);
+        var connected = hub.authenticate(ticket, null, channel, "chat", callback);
         assertThat(connected).isNotNull();
-        assertThat(routes.authenticate(ticket, null, channel)).isNull();
+        assertThat(hub.authenticate(ticket, null, channel, "chat", callback)).isNull();
         verify(values).set(eq("aichat:v2:conn:u_1:" + connected.epoch()), anyString(), eq(Duration.ofSeconds(90)));
-        routes.remove(connected);
+        hub.remove(connected);
         channel.finishAndReleaseAll();
     }
 
     @Test
     void expiredLeaseIsClaimedWithoutHoldingTransactionDuringBrokerAck() throws Exception {
-        var relay = new OutboxRelayJob(db, mock(ChatRoutes.class), outbox, "namesrv:9876", "events", "group", "b");
+        var relay = new OutboxRelayJob(db, mock(RealtimeRouter.class), outbox, "namesrv:9876", "events", "group", "b");
         var producer = mock(DefaultMQProducer.class);
         ReflectionTestUtils.setField(relay, "producer", producer);
         when(db.queryForList(contains("status='PENDING' AND next_retry_at<=UTC_TIMESTAMP(3)"), eq(Long.class), anyInt()))

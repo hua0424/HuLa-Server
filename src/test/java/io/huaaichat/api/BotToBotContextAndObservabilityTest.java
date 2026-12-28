@@ -3,7 +3,7 @@ package io.huaaichat.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import io.huaaichat.AichatRole;
+import io.huaaichat.ws.WsDeliveryPort;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.SetOperations;
@@ -130,8 +130,7 @@ class BotToBotContextAndObservabilityTest {
         when(redis.opsForSet()).thenReturn(sets);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         var humans = mock(HumanSession.class);
-        var routes = spy(new ChatRoutes(redis, json, AichatRole.CORE, humans,
-                "core-1", "secret", "", 2500L, true));
+        var routes = spy(new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "secret"));
         doNothing().when(routes).dispatch(anyMap());
         var roomMembers = mock(RoomMembersCache.class);
         var tasks = new BotTasks(db, routes, humans, mock(Hosts.class), outbox, redis, mock(MessageWindow.class),
@@ -205,7 +204,7 @@ class BotToBotContextAndObservabilityTest {
         var redis = mock(StringRedisTemplate.class);
         when(redis.opsForHash()).thenReturn(mock(org.springframework.data.redis.core.HashOperations.class));
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
-        var tasks = new BotTasks(db, mock(ChatRoutes.class), humans, mock(Hosts.class), outbox,
+        var tasks = new BotTasks(db, mock(RealtimeRouter.class), humans, mock(Hosts.class), outbox,
                 redis, mock(MessageWindow.class), new BotPolicy("ALL"));
 
         Instant now = Instant.parse("2026-12-27T06:00:00Z");

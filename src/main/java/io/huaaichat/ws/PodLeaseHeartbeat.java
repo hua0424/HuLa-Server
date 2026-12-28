@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 @ConditionalOnRole(AichatRole.GATEWAY)
 public class PodLeaseHeartbeat {
     private static final Logger LOG = LoggerFactory.getLogger(PodLeaseHeartbeat.class);
-    static final String KEY_PREFIX = "aichat:v2:pod:";
+    static final String KEY_PREFIX = WsRedisKeys.POD_PREFIX;
     static final Duration LEASE_TTL = Duration.ofSeconds(30);
     static final long DEFAULT_RENEW_INTERVAL_MS = 10_000L;
 

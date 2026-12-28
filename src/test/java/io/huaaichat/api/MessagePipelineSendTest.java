@@ -196,7 +196,7 @@ class MessagePipelineSendTest {
                 new StaticListableBeanFactory(Map.of("relay", relay)).getBeanProvider(OutboxRelayJob.class),
                 14400, 150, 100, 50);
         var hosts = mock(Hosts.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var botSeq = mock(RoomSequence.class);
         when(botSeq.nextSeq("r_bot")).thenReturn(BigInteger.valueOf(22));
         var tasks = new BotTasks(db, routes, sessions, hosts, outbox, redis, mqWindow,

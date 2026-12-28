@@ -2,13 +2,15 @@ package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
-import io.huaaichat.AichatRole;
+import io.huaaichat.ws.HttpWsDeliveryAdapter;
+import io.huaaichat.ws.WsConnection;
+import io.huaaichat.ws.WsConnectionHub;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.mock.web.MockHttpServletRequest;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -84,8 +86,9 @@ class DeliverBatchSlicingAndTimeoutTest {
             when(values.get("aichat:v2:pod:gw-slow")).thenReturn(
                     "{\"endpoint\":\"http://127.0.0.1:" + slowGw.getAddress().getPort() + "\"}");
 
-            // Core routes with 250ms short deliver-batch timeout
-            var coreRoutes = new ChatRoutes(redis, json, AichatRole.CORE, null, "core-a", "shared-secret", "", 250L);
+            // Core router + HTTP delivery adapter with 250ms short deliver-batch timeout
+            var delivery = new HttpWsDeliveryAdapter(redis, json, "core-a", "shared-secret", 250L);
+            var coreRouter = new RealtimeRouter(redis, json, delivery, "shared-secret");
 
             // 1. Slicing: 2500 items for gw-fast must split into [1000, 1000, 500] and never trigger 400.
             List<Map<String, Object>> largeBatch = new ArrayList<>(2500);
@@ -93,7 +96,7 @@ class DeliverBatchSlicingAndTimeoutTest {
                 largeBatch.add(fields("eventId", "ev_" + i, "targetChannel", "chat", "actorId", "u_" + i,
                         "connectionEpoch", "ce_" + i, "frame", fields("v", 2, "type", "chat.message", "payload", fields("roomId", "r_1"))));
             }
-            coreRoutes.dispatch(Map.of("gw-fast", largeBatch));
+            coreRouter.dispatch(Map.of("gw-fast", largeBatch));
             assertThat(fastChunkSizes).containsExactly(1000, 1000, 500);
 
             // 2. Parallel fanout + short timeout + no retry: slowGw times out without blocking fastGw or throwing.
@@ -105,7 +108,8 @@ class DeliverBatchSlicingAndTimeoutTest {
             multiGw.put("gw-fast", List.of(fields("eventId", "ev_f", "targetChannel", "chat", "actorId", "u_f",
                     "connectionEpoch", "ce_f", "frame", fields("v", 2, "type", "chat.message", "payload", fields("roomId", "r_1")))));
 
-            coreRoutes.dispatch(multiGw);
+            coreRouter.dispatch(multiGw);
+            coreRouter.shutdown();
             long totalElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
             long fastElapsedMs = TimeUnit.NANOSECONDS.toMillis(fastReceivedNanos.get() - startNanos);
 
@@ -114,19 +118,19 @@ class DeliverBatchSlicingAndTimeoutTest {
             assertThat(totalElapsedMs).isLessThan(1_000L);
             assertThat(slowHits.get()).isEqualTo(1); // No fanout retry on timeout!
 
-            // 3. Gateway deliverLocal: non-blocking batch write of 1000 items, rejects 1001 with 400,
-            //    and validates host epoch purely via Redis hconn (zero DB).
-            var gwRoutes = new ChatRoutes(redis, json, AichatRole.GATEWAY, null, "gw-fast", "shared-secret", "", 2500L);
-            var localMap = (Map<String, ChatRoutes.Connection>) ReflectionTestUtils.getField(gwRoutes, "local");
+            // 3. Gateway deliverLocal: non-blocking batch write of 1000 items, rejects 1001 with IllegalArgumentException
+            //    (mapped to 400 INVALID_ARGUMENT by InternalWsController), and validates host epoch purely via Redis hconn (zero DB).
+            var gwHub = new WsConnectionHub(redis, json, "gw-fast", "shared-secret", true);
+            var wsController = new InternalWsController(gwHub, "shared-secret");
             var chatChannel = new EmbeddedChannel();
             var hostChannel = new EmbeddedChannel();
             try {
-                var chatConn = new ChatRoutes.Connection("u_1", "s_1", "WINDOWS", "ce_chat", chatChannel);
-                var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_host", hostChannel);
-                localMap.put(chatConn.epoch(), chatConn);
-                localMap.put(hostConn.epoch(), hostConn);
-                gwRoutes.ready(chatConn);
-                gwRoutes.ready(hostConn);
+                var chatConn = new WsConnection("u_1", "s_1", "WINDOWS", "ce_chat", chatChannel);
+                var hostConn = new WsConnection("h_1", "hs_1", "HOST", "ce_host", hostChannel);
+                gwHub.registerLocal(chatConn);
+                gwHub.registerLocal(hostConn);
+                gwHub.ready(chatConn);
+                gwHub.ready(hostConn);
                 // Drain ws.ready frames.
                 ((TextWebSocketFrame) chatChannel.readOutbound()).release();
                 ((TextWebSocketFrame) hostChannel.readOutbound()).release();
@@ -142,7 +146,7 @@ class DeliverBatchSlicingAndTimeoutTest {
                 thousandItems.add(fields("eventId", "ev_h_1", "targetChannel", "host", "actorId", "h_1",
                         "connectionEpoch", "ce_host", "frame", fields("v", 2, "type", "bot.trigger", "payload", fields("roomId", "r_1"))));
 
-                var result = gwRoutes.deliverLocal(json.valueToTree(fields("items", thousandItems)), "core-a");
+                var result = gwHub.deliverLocal(json.valueToTree(fields("items", thousandItems)), "core-a");
                 var statuses = (List<Map<String, Object>>) result.get("items");
                 assertThat(statuses).hasSize(1000);
                 assertThat(statuses).allSatisfy(item -> assertThat(item.get("status")).isEqualTo("DELIVERED"));
@@ -158,12 +162,21 @@ class DeliverBatchSlicingAndTimeoutTest {
                 assertThat(hostFrame).isNotNull();
                 hostFrame.release();
 
-                // Over 1000 items is rejected with 400 INVALID_ARGUMENT.
+                // Over 1000 items is rejected with IllegalArgumentException in WsConnectionHub and 400 INVALID_ARGUMENT in InternalWsController.
                 List<Map<String, Object>> tooMany = new ArrayList<>(thousandItems);
                 tooMany.add(thousandItems.getFirst());
-                assertThatThrownBy(() -> gwRoutes.deliverLocal(json.valueToTree(fields("items", tooMany)), "core-a"))
+                var tooManyNode = json.valueToTree(fields("items", tooMany));
+                assertThatThrownBy(() -> gwHub.deliverLocal(tooManyNode, "core-a"))
+                        .isInstanceOf(IllegalArgumentException.class);
+                var req = new MockHttpServletRequest("POST", "/internal/v2/ws/deliver-batch");
+                req.addHeader("X-Aichat-Internal", "shared-secret");
+                req.addHeader("X-Aichat-Caller", "core-a");
+                assertThatThrownBy(() -> wsController.delivery(tooManyNode, req))
                         .isInstanceOf(ChatApi.Problem.class)
-                        .satisfies(error -> assertThat(((ChatApi.Problem) error).status).isEqualTo(400));
+                        .satisfies(error -> {
+                            assertThat(((ChatApi.Problem) error).status).isEqualTo(400);
+                            assertThat(error.getMessage()).isEqualTo("INVALID_ARGUMENT");
+                        });
             } finally {
                 chatChannel.finishAndReleaseAll();
                 hostChannel.finishAndReleaseAll();

@@ -48,7 +48,7 @@ class OutboxRelayJob implements SmartLifecycle {
     static final int RELAY_BATCH_SIZE = 20;
     static final long EXPIRE_INTERVAL_MS = 30_000L;
     private final JdbcTemplate db;
-    private final ChatRoutes routes;
+    private final RealtimeRouter routes;
     private final RoomMembersCache roomMembers;
 
     @Autowired
@@ -65,13 +65,13 @@ class OutboxRelayJob implements SmartLifecycle {
     private LongSupplier clockMillis = System::currentTimeMillis;
     private volatile long lastExpireAtMillis;
 
-    OutboxRelayJob(JdbcTemplate db, ChatRoutes routes, Outbox outbox,
+    OutboxRelayJob(JdbcTemplate db, RealtimeRouter routes, Outbox outbox,
                    String nameserver, String topic, String group, String pod) throws Exception {
         this(db, routes, outbox, new RoomMembersCache(db, null, new ObjectMapper()), nameserver, topic, group, pod);
     }
 
     @Autowired
-    OutboxRelayJob(JdbcTemplate db, ChatRoutes routes, Outbox outbox, RoomMembersCache roomMembers,
+    OutboxRelayJob(JdbcTemplate db, RealtimeRouter routes, Outbox outbox, RoomMembersCache roomMembers,
                    @Value("${aichat.mq.nameserver}") String nameserver,
                    @Value("${aichat.mq.topic:aichat_v2_events}") String topic,
                    @Value("${aichat.mq.group:aichat_v2_ws}") String group,

@@ -2,6 +2,8 @@ package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.ws.HostIdentity;
+import io.huaaichat.ws.WsDeliveryPort;
 import io.huaaichat.attachment.ObjectStoragePort;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -55,10 +57,10 @@ class AcceptedGroupTaskDatabaseTest {
     private final String room = id("r_"), owner = id("u_"), sender = id("u_"), target = id("bot_"), hostId = id("h_");
     private final MockHttpServletRequest admin = new MockHttpServletRequest(), member = new MockHttpServletRequest();
     private final MockHttpServletRequest host = new MockHttpServletRequest();
-    private final ChatRoutes.Connection conn = new ChatRoutes.Connection(hostId, "session", "HOST", "epoch", null);
+    private final HostIdentity conn = new HostIdentity(hostId, "session", "epoch");
     private final ObjectMapper json = new ObjectMapper();
     private final HumanSession humans = mock(HumanSession.class);
-    private final ChatRoutes routes = mock(ChatRoutes.class);
+    private final RealtimeRouter routes = mock(RealtimeRouter.class);
     private final Outbox outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "fixture");
     private final Hosts instances = spy(new Hosts(db, humans, routes, mock(ApplicationEventPublisher.class), outbox));
     private final OutboxRelayJob broker = mock(OutboxRelayJob.class);
@@ -83,11 +85,11 @@ class AcceptedGroupTaskDatabaseTest {
         ReflectionTestUtils.setField(tasks, "transactions", manager);
         when(humans.require(admin)).thenReturn(new HumanSession.Session("o", owner, "H5", Instant.MAX, Map.of()));
         when(humans.require(member)).thenReturn(new HumanSession.Session("m", sender, "H5", Instant.MAX, Map.of()));
-        var session = new Hosts.Session(conn.session(), hostId);
+        var session = new Hosts.Session(conn.sessionId(), hostId);
         doReturn(session).when(instances).require(host);
-        doReturn(session).when(instances).byId(conn.session());
-        when(routes.hostRoute(hostId)).thenReturn(json.valueToTree(fields("connectionEpoch", conn.epoch())));
-        when(routes.currentHost(conn)).thenReturn(true);
+        doReturn(session).when(instances).byId(conn.sessionId());
+        when(routes.hostRoute(hostId)).thenReturn(json.valueToTree(fields("connectionEpoch", conn.connectionEpoch())));
+        when(routes.isCurrentHost(hostId, conn.connectionEpoch())).thenReturn(true);
         when(broker.publish(anyString(), anyMap(), any(), anyBoolean())).thenReturn(true);
         db.update("INSERT INTO room(id,room_type,owner_id,created_at,updated_at) VALUES (?,'GROUP',?,NOW(3),NOW(3))", room, owner);
         for (String user : List.of(owner, sender, target)) {
@@ -102,7 +104,7 @@ class AcceptedGroupTaskDatabaseTest {
         db.update("""
                 INSERT INTO bot_host(host_id,owner_id,display_name,secret_hash,active_connection_epoch,created_at,updated_at)
                 VALUES (?,?,'fixture','unused',?,NOW(3),NOW(3))
-                """, hostId, owner, conn.epoch());
+                """, hostId, owner, conn.connectionEpoch());
         db.update("""
                 INSERT INTO bot(bot_id,host_id,owner_id,display_name,framework_id,share_policy,created_at,updated_at)
                 VALUES (?,?,?,'fixture','codex','PUBLIC',NOW(3),NOW(3))
@@ -156,7 +158,7 @@ class AcceptedGroupTaskDatabaseTest {
     }
 
     private Map<String, Object> finish(String run) {
-        JsonNode body = json.valueToTree(fields("connectionEpoch", conn.epoch(), "state", "COMPLETED",
+        JsonNode body = json.valueToTree(fields("connectionEpoch", conn.connectionEpoch(), "state", "COMPLETED",
                 "result", fields("kind", "TEXT", "body", fields("text", "reply"))));
         return tx.execute(status -> tasks.result(run, body, host));
     }
@@ -166,7 +168,7 @@ class AcceptedGroupTaskDatabaseTest {
     void acceptedTaskSurvivesSenderRemoval(String when) {
         if (when.equals("beforeDelivery")) kick();
         tasks.triggers("event", message, new HashMap<>());
-        verify(routes).deliverHost(eq("event"), eq(hostId), eq(conn.epoch()), eq("bot.trigger"),
+        verify(routes).deliverHost(eq("event"), eq(hostId), eq(conn.connectionEpoch()), eq("bot.trigger"),
                 argThat(payload -> delivery.equals(((Map<?, ?>)payload).get("deliveryId"))
                         && fields("kind", "group", "groupId", room, "topicId", null).equals(((Map<?, ?>)payload).get("scope"))), any());
         if (when.equals("beforeAck")) kick();
@@ -250,9 +252,9 @@ class AcceptedGroupTaskDatabaseTest {
 
     @Test void lostAccessWhileRefreshingDoesNotRejectTheHostResult() {
         String run = acknowledge();
-        when(routes.hostRpc(eq(hostId), eq("run.query"), any())).thenAnswer(call -> {
+        when(routes.hostRpc(eq(hostId), eq(conn.connectionEpoch()), eq("run.query"), any())).thenAnswer(call -> {
             kick();
-            return new ChatRoutes.HostResponse(conn.epoch(), json.valueToTree(fields("runId", run, "botId", target, "state", "RUNNING")));
+            return new RealtimeRouter.HostResponse(conn.connectionEpoch(), json.valueToTree(fields("runId", run, "botId", target, "state", "RUNNING")));
         });
         assertEquals(404, assertThrows(Problem.class, () -> tasks.refresh(room, run, member)).status);
         assertEquals("QUEUED", tasks.findDelivery(delivery).get("state"));
@@ -365,7 +367,7 @@ class AcceptedGroupTaskDatabaseTest {
         redis.delete(slot(3));
         assertEquals(outcome, finish(run));
         assertFalse(redis.hasKey(slot(3)));
-        var conflict = json.valueToTree(fields("connectionEpoch", conn.epoch(), "state", "NO_REPLY"));
+        var conflict = json.valueToTree(fields("connectionEpoch", conn.connectionEpoch(), "state", "NO_REPLY"));
         assertEquals("RUN_RESULT_CONFLICT", assertThrows(Problem.class,
                 () -> tx.execute(status -> tasks.result(run, conflict, host))).getMessage());
     }
@@ -379,8 +381,8 @@ class AcceptedGroupTaskDatabaseTest {
         unavailable(this::history);
         unavailable(() -> rooms.rooms(50, "", admin));
         unavailable(() -> finish(run));
-        when(routes.hostRpc(eq(hostId), eq("run.query"), any())).thenReturn(new ChatRoutes.HostResponse(
-                conn.epoch(), json.valueToTree(fields("runId", run, "botId", target, "state", "COMPLETED",
+        when(routes.hostRpc(eq(hostId), eq(conn.connectionEpoch()), eq("run.query"), any())).thenReturn(new RealtimeRouter.HostResponse(
+                conn.connectionEpoch(), json.valueToTree(fields("runId", run, "botId", target, "state", "COMPLETED",
                 "result", fields("kind", "TEXT", "body", fields("text", "reply"))))));
         assertEquals("QUEUED", tasks.refresh(room, run, member).get("state"));
         var task = tasks.findDelivery(delivery);
@@ -402,7 +404,7 @@ class AcceptedGroupTaskDatabaseTest {
             throw new org.springframework.data.redis.RedisConnectionFailureException("message cache unavailable");
         }));
         clearInvocations(window);
-        JsonNode result = json.valueToTree(fields("connectionEpoch", conn.epoch(), "state", state, "failureCode", "ERR"));
+        JsonNode result = json.valueToTree(fields("connectionEpoch", conn.connectionEpoch(), "state", state, "failureCode", "ERR"));
         var confirmed = tx.execute(status -> tasks.result(run, result, host));
         assertEquals(state, confirmed.get("state"));
         assertEquals(true, confirmed.get("terminal"));
@@ -539,7 +541,7 @@ class AcceptedGroupTaskDatabaseTest {
         ReflectionTestUtils.setField(relay, "tasks", tasks);
         relay.consume("chat.message.committed", json.valueToTree(fields("roomId", room, "message", payload.getValue(),
                 "eventId", "late", "deliverUntil", Long.MAX_VALUE)));
-        verify(routes).deliverHost(eq("late"), eq(hostId), eq(conn.epoch()), eq("bot.trigger"),
+        verify(routes).deliverHost(eq("late"), eq(hostId), eq(conn.connectionEpoch()), eq("bot.trigger"),
                 argThat(view -> trigger.get("body").equals(json.valueToTree(view).get("message").get("body"))), any());
     }
 
@@ -570,8 +572,8 @@ class AcceptedGroupTaskDatabaseTest {
     @Test void refreshAndHostResultUseOneReplyEvenAfterTriggerEviction() throws Exception {
         String run = acknowledge();
         redis.delete(slot(1));
-        when(routes.hostRpc(eq(hostId), eq("run.query"), any())).thenReturn(new ChatRoutes.HostResponse(
-                conn.epoch(), json.valueToTree(fields("runId", run, "botId", target, "state", "COMPLETED",
+        when(routes.hostRpc(eq(hostId), eq(conn.connectionEpoch()), eq("run.query"), any())).thenReturn(new RealtimeRouter.HostResponse(
+                conn.connectionEpoch(), json.valueToTree(fields("runId", run, "botId", target, "state", "COMPLETED",
                 "result", fields("kind", "TEXT", "body", fields("text", "reply"))))));
         var refresh = java.util.concurrent.CompletableFuture.supplyAsync(() -> tasks.refresh(room, run, member));
         var result = finish(run);
@@ -888,13 +890,13 @@ class AcceptedGroupTaskDatabaseTest {
     @Nested
     class TaskStatusAudience {
         private final String observer = id("u_");
-        private final ChatRoutes online = new ChatRoutes(redis, humans, outbox, json, "fixture", "", "");
+        private final RealtimeRouter online = new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "");
         private final BotTasks consumer = new BotTasks(db, online, humans, instances, outbox, redis, window, policy, roomMembers);
         private final Map<String, List<Map<String, Object>>> batches = new HashMap<>();
 
         private void connect(String actor, String epoch) {
             boolean isHost = actor.equals(hostId);
-            String session = isHost ? conn.session() : id("s_");
+            String session = isHost ? conn.sessionId() : id("s_");
             if (!isHost) when(humans.byId(session)).thenReturn(
                     new HumanSession.Session(session, actor, "H5", Instant.MAX, Map.of()));
             redis.opsForSet().add("aichat:v2:uconns:" + actor, epoch);
@@ -906,7 +908,7 @@ class AcceptedGroupTaskDatabaseTest {
 
         @BeforeEach void connections() {
             connect(sender, "phone");
-            connect(hostId, conn.epoch());
+            connect(hostId, conn.connectionEpoch());
         }
 
         @AfterEach void disconnect() {
@@ -988,7 +990,7 @@ class AcceptedGroupTaskDatabaseTest {
             if (terminal.equals("COMPLETED")) {
                 assertEquals(terminal, finish(run).get("state"));
             } else {
-                JsonNode failure = json.valueToTree(fields("connectionEpoch", conn.epoch(), "state", terminal, "failureCode", "ERR"));
+                JsonNode failure = json.valueToTree(fields("connectionEpoch", conn.connectionEpoch(), "state", terminal, "failureCode", "ERR"));
                 assertEquals(terminal, tx.execute(status -> tasks.result(run, failure, host)).get("state"));
             }
             relay(latestChange());
@@ -997,7 +999,7 @@ class AcceptedGroupTaskDatabaseTest {
                         .map(frame -> frame.at("/task/state").asText()).toList());
                 assertEquals(List.of(), frames(epoch, "chat.run.status"), type);
             }
-            noUpdates(conn.epoch());
+            noUpdates(conn.connectionEpoch());
         }
 
         @Test void groupObserversGetOnlyBusyThenDoneOnEachConnection() {
@@ -1008,14 +1010,14 @@ class AcceptedGroupTaskDatabaseTest {
             relay(busy);
             assertObserver("desktop", "BUSY", "2");
             assertObserver("laptop", "BUSY", "2");
-            noUpdates(conn.epoch());
+            noUpdates(conn.connectionEpoch());
             batches.clear();
             finish(run);
             relay(busy); // Delayed BUSY must not revive a completed run.
             relay(latestChange());
             assertObserver("desktop", "DONE", "3");
             assertObserver("laptop", "DONE", "3");
-            noUpdates(conn.epoch());
+            noUpdates(conn.connectionEpoch());
         }
 
         @Test void removalStopsPrivateUpdatesButKeepsOneReplyAndClearsBusy() {
@@ -1024,7 +1026,7 @@ class AcceptedGroupTaskDatabaseTest {
             var busy = latestChange();
             relay(busy);
             assertObserver("desktop", "BUSY", "2");
-            noUpdates(conn.epoch());
+            noUpdates(conn.connectionEpoch());
             batches.clear();
             kick();
             relay(busy);
@@ -1040,7 +1042,7 @@ class AcceptedGroupTaskDatabaseTest {
             relay(latestChange());
             assertObserver("desktop", "DONE", "4");
             noUpdates("phone");
-            noUpdates(conn.epoch());
+            noUpdates(conn.connectionEpoch());
         }
 
         @Test void permissionRejectionSuppressesDelayedBusyButStillClearsObservers() {
@@ -1054,7 +1056,7 @@ class AcceptedGroupTaskDatabaseTest {
             relay(latestChange());
             assertObserver("desktop", "DONE", "3");
             noUpdates("phone");
-            noUpdates(conn.epoch());
+            noUpdates(conn.connectionEpoch());
         }
 
         @ParameterizedTest
@@ -1086,7 +1088,7 @@ class AcceptedGroupTaskDatabaseTest {
             assertEquals("COMPLETED", finish(run).get("state"));
             relay(latestChange());
             noUpdates("desktop");
-            noUpdates(conn.epoch());
+            noUpdates(conn.connectionEpoch());
             assertEquals(2, frames("phone", "chat.task.updated").size());
             assertEquals(List.of(), frames("phone", "chat.run.status"));
         }
@@ -1118,7 +1120,7 @@ class AcceptedGroupTaskDatabaseTest {
             assertEquals("COMPLETED", finish(run).get("state"));
             relay(latestChange());
             assertObserver("desktop", "DONE", "3");
-            noUpdates(conn.epoch());
+            noUpdates(conn.connectionEpoch());
             assertEquals(1, frames("phone", "chat.task.updated").size());
             assertEquals(List.of(), frames("phone", "chat.run.status"));
         }

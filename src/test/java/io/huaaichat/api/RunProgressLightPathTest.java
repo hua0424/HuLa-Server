@@ -3,7 +3,11 @@ package io.huaaichat.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
-import io.huaaichat.AichatRole;
+import io.huaaichat.ws.HostIdentity;
+import io.huaaichat.ws.HttpCoreWsCallbackAdapter;
+import io.huaaichat.ws.WsConnection;
+import io.huaaichat.ws.WsConnectionHub;
+import io.huaaichat.ws.WsDeliveryPort;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -16,7 +20,6 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletRequest;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
@@ -37,7 +40,7 @@ class RunProgressLightPathTest {
     @Test
     void disabledToggleIgnoresRunProgressWithZeroDbRedisOrBroadcast() {
         var db = mock(JdbcTemplate.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var humans = mock(HumanSession.class);
         var hosts = mock(Hosts.class);
         var outbox = mock(Outbox.class);
@@ -48,7 +51,7 @@ class RunProgressLightPathTest {
 
         var tasks = new BotTasks(db, routes, humans, hosts, outbox, redis, window,
                 new BotPolicy("ALL"), roomMembers, roomSequence, false);
-        var conn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_1", null);
+        var conn = new HostIdentity("h_1", "hs_1", "ce_1");
         var payload = json.valueToTree(fields("runId", "run_1", "chunkSeq", 1, "text", "partial output"));
 
         tasks.progress(conn, payload);
@@ -67,8 +70,7 @@ class RunProgressLightPathTest {
         when(redis.opsForSet()).thenReturn(sets);
 
         var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
-        var routes = spy(new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class),
-                "core-1", "secret", "", 2500L, true));
+        var routes = spy(new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "secret"));
         doNothing().when(routes).dispatch(anyMap());
         var window = mock(MessageWindow.class);
         var roomSequence = mock(RoomSequence.class);
@@ -76,7 +78,7 @@ class RunProgressLightPathTest {
         var tasks = new BotTasks(db, routes, mock(HumanSession.class), mock(Hosts.class),
                 outbox, redis, window, new BotPolicy("ALL"), roomMembers, roomSequence, true);
 
-        var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_host", null);
+        var hostConn = new HostIdentity("h_1", "hs_1", "ce_host");
         when(values.get("aichat:v2:hconn:h_1")).thenReturn(
                 "{\"routeVersion\":\"1\",\"connectionEpoch\":\"ce_host\",\"podUid\":\"gw-1\"}");
 
@@ -188,13 +190,13 @@ class RunProgressLightPathTest {
         var channel = new EmbeddedChannel();
         try {
             var endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
-            var routes = new ChatRoutes(mock(StringRedisTemplate.class), json, AichatRole.GATEWAY,
-                    null, "gw-1", "s3cr3t", endpoint, 2500L, true);
-            var conn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_1", channel);
+            var hub = new WsConnectionHub(mock(StringRedisTemplate.class), json, "gw-1", "s3cr3t", true);
+            var callback = new HttpCoreWsCallbackAdapter(json, "gw-1", "s3cr3t", endpoint, 2500L);
+            var conn = new WsConnection("h_1", "hs_1", "HOST", "ce_1", channel);
             var frame = json.readTree("""
                     {"v":2,"type":"run.progress","payload":{"runId":"run_7","chunkSeq":2,"text":"step 2"}}
                     """);
-            assertThat(routes.hostFrame(conn, frame)).isTrue();
+            assertThat(hub.hostFrame(conn, frame, callback)).isTrue();
             assertThat(delivered.await(3, TimeUnit.SECONDS)).isTrue();
             assertThat(seen).containsExactly("/internal/v2/core/host/run-progress");
             assertThat(seenBodies.getFirst().at("/hostId").asText()).isEqualTo("h_1");
@@ -204,9 +206,8 @@ class RunProgressLightPathTest {
 
             // When disabled on gateway, run.progress is accepted and ignored with zero HTTP call.
             seen.clear();
-            var disabledRoutes = new ChatRoutes(mock(StringRedisTemplate.class), json, AichatRole.GATEWAY,
-                    null, "gw-1", "s3cr3t", endpoint, 2500L, false);
-            assertThat(disabledRoutes.hostFrame(conn, frame)).isTrue();
+            var disabledHub = new WsConnectionHub(mock(StringRedisTemplate.class), json, "gw-1", "s3cr3t", false);
+            assertThat(disabledHub.hostFrame(conn, frame, callback)).isTrue();
             Thread.sleep(50);
             assertThat(seen).isEmpty();
         } finally {
@@ -250,14 +251,15 @@ class RunProgressLightPathTest {
                 Map.of("aichat:v2:conn:u_trigger:ce_u", "{\"sessionId\":\"s_u\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
 
         var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
-        var coreRoutes = spy(new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class),
-                "core-1", "s3cr3t", "", 2500L, true));
+        var coreRoutes = spy(new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "s3cr3t"));
         doNothing().when(coreRoutes).dispatch(anyMap());
         var window = mock(MessageWindow.class);
         var roomSequence = mock(RoomSequence.class);
-        var tasks = new BotTasks(db, coreRoutes, mock(HumanSession.class), mock(Hosts.class),
+        var humans = mock(HumanSession.class);
+        var hosts = mock(Hosts.class);
+        var tasks = new BotTasks(db, coreRoutes, humans, hosts,
                 outbox, redis, window, new BotPolicy("ALL"), roomMembers, roomSequence, true);
-        var internalCore = new InternalCoreController(coreRoutes, tasks, mock(Hosts.class));
+        var internalCore = new InternalCoreController(coreRoutes, humans, tasks, hosts);
 
         // 1. Gateway -> HTTP /internal/v2/core/host/run-progress -> InternalCoreController.runProgress -> BotTasks.progress.
         var handled = new CountDownLatch(1);
@@ -277,13 +279,14 @@ class RunProgressLightPathTest {
         server.start();
         var channel = new EmbeddedChannel();
         try {
-            var gwRoutes = new ChatRoutes(mock(StringRedisTemplate.class), json, AichatRole.GATEWAY,
-                    null, "gw-1", "s3cr3t", "http://127.0.0.1:" + server.getAddress().getPort(), 2500L, true);
-            var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_host", channel);
+            var gwHub = new WsConnectionHub(mock(StringRedisTemplate.class), json, "gw-1", "s3cr3t", true);
+            var httpCallback = new HttpCoreWsCallbackAdapter(json, "gw-1", "s3cr3t",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), 2500L);
+            var hostConn = new WsConnection("h_1", "hs_1", "HOST", "ce_host", channel);
             var frame = json.valueToTree(fields("v", 2, "type", "run.progress",
                     "payload", fields("runId", "run_1", "chunkSeq", 1, "text", "", "phase", phase)));
 
-            assertThat(gwRoutes.hostFrame(hostConn, frame)).isTrue();
+            assertThat(gwHub.hostFrame(hostConn, frame, httpCallback)).isTrue();
             assertThat(handled.await(3, TimeUnit.SECONDS)).isTrue();
 
             var batchesCaptor = org.mockito.ArgumentCaptor.forClass(Map.class);
@@ -302,12 +305,11 @@ class RunProgressLightPathTest {
             assertThat(outPayload.has("runId")).isFalse();
             assertThat(outPayload.has("deliveryId")).isFalse();
 
-            // 2. ALL mode direct ChatRoutes.hostFrame -> BotTasks.progress.
+            // 2. ALL mode direct WsConnectionHub.hostFrame -> InProcessCoreWsCallbackAdapter -> BotTasks.progress.
             clearInvocations(coreRoutes);
-            var allRoutes = new ChatRoutes(redis, json, AichatRole.ALL, mock(HumanSession.class),
-                    "all-1", "s3cr3t", "", 2500L, true);
-            ReflectionTestUtils.setField(allRoutes, "tasksOverride", tasks);
-            assertThat(allRoutes.hostFrame(hostConn, frame)).isTrue();
+            var allHub = new WsConnectionHub(redis, json, "all-1", "s3cr3t", true);
+            var inProcessCallback = new InProcessCoreWsCallbackAdapter(humans, hosts, tasks, json);
+            assertThat(allHub.hostFrame(hostConn, frame, inProcessCallback)).isTrue();
             verify(coreRoutes, times(1)).dispatch(anyMap());
 
             // Zero write transaction, no seq allocation, no MessageWindow write, no Outbox append.
@@ -350,12 +352,11 @@ class RunProgressLightPathTest {
                 Map.of("aichat:v2:conn:u_trigger:ce_u", "{\"sessionId\":\"s_u\",\"podUid\":\"gw-1\",\"clientType\":\"WINDOWS\"}"));
 
         var outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
-        var routes = spy(new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class),
-                "core-1", "secret", "", 2500L, true));
+        var routes = spy(new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "secret"));
         doNothing().when(routes).dispatch(anyMap());
         var tasks = new BotTasks(db, routes, mock(HumanSession.class), mock(Hosts.class),
                 outbox, redis, mock(MessageWindow.class), new BotPolicy("ALL"), roomMembers, mock(RoomSequence.class), true);
-        var hostConn = new ChatRoutes.Connection("h_1", "hs_1", "HOST", "ce_host", null);
+        var hostConn = new HostIdentity("h_1", "hs_1", "ce_host");
 
         // Empty text + missing / blank / invalid phase -> dropped before hitting DB or dispatching.
         tasks.progress(hostConn, json.valueToTree(fields("runId", "run_1", "chunkSeq", 1, "text", "")));

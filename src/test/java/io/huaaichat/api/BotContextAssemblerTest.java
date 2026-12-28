@@ -317,7 +317,7 @@ class BotContextAssemblerTest {
     @SuppressWarnings("unchecked")
     @Test
     void botTasksTriggersRetainsSenderTypeAndInReplyToAndEmitsTargetMemberEpoch() {
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var humans = mock(HumanSession.class);
         var outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         var redis = mock(StringRedisTemplate.class);
@@ -387,7 +387,7 @@ class BotContextAssemblerTest {
     void hostSessionAndDeliveryContextEmitLiveReplyInlineMaxBytesWithoutMaxTextBytes() {
         // 1. POST /api/v2/host/session emits capabilities.replyInlineMaxBytes and omits maxTextBytes.
         var humans = mock(HumanSession.class);
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var events = mock(ApplicationEventPublisher.class);
         var outbox = new Outbox(db, json, events, "events");
         var hostController = new Hosts(db, humans, routes, events, outbox, configStore);

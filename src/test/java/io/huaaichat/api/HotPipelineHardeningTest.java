@@ -1,7 +1,9 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.huaaichat.ws.CoreWsCallbackPort;
 import io.huaaichat.ws.WebSocketListener;
+import io.huaaichat.ws.WsConnectionHub;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
@@ -142,8 +144,8 @@ class HotPipelineHardeningTest {
         assertThat(WebSocketListener.WRITE_BUFFER_LOW_WATER_MARK).isEqualTo(256 * 1024);
         assertThat(WebSocketListener.WRITE_BUFFER_HIGH_WATER_MARK).isEqualTo(512 * 1024);
 
-        var routes = mock(ChatRoutes.class);
-        var listener = new WebSocketListener(0, routes, json, null, null, 0L, 0L, 10L);
+        var hub = mock(WsConnectionHub.class);
+        var listener = new WebSocketListener(0, hub, mock(CoreWsCallbackPort.class), json, null, null, 0L, 0L, 10L);
         listener.start();
         var clientGroup = new NioEventLoopGroup(1);
         try {

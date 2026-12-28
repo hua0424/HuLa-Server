@@ -37,7 +37,7 @@ import static org.mockito.Mockito.*;
 class BotTasksFinishMixedAndTxTest {
     private final ObjectMapper json = new ObjectMapper();
     private JdbcTemplate db;
-    private ChatRoutes routes;
+    private RealtimeRouter routes;
     private HumanSession humans;
     private Hosts hosts;
     private Outbox outbox;
@@ -56,7 +56,7 @@ class BotTasksFinishMixedAndTxTest {
     @BeforeEach
     void setUp() {
         db = mock(JdbcTemplate.class);
-        routes = mock(ChatRoutes.class);
+        routes = mock(RealtimeRouter.class);
         humans = mock(HumanSession.class);
         hosts = mock(Hosts.class);
         outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
@@ -585,7 +585,7 @@ class BotTasksFinishMixedAndTxTest {
         }
 
         // 2. Broadcast path (OutboxRelayJob.consume)
-        var broadcastRoutes = mock(ChatRoutes.class);
+        var broadcastRoutes = mock(RealtimeRouter.class);
         var broadcastMembers = mock(RoomMembersCache.class);
         when(broadcastMembers.activeHumans("r_1")).thenReturn(List.of(
                 new RoomMembersCache.Member("u_1", "1", BigInteger.ZERO)));

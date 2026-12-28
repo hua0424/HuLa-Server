@@ -59,7 +59,7 @@ class ChatWindowTest {
     }
 
     @Test void brokerAckAloneDeterminesDeliveryAndFailuresAreNotRetried() throws Exception {
-        var routes = mock(ChatRoutes.class);
+        var routes = mock(RealtimeRouter.class);
         var relay = new OutboxRelayJob(db, routes, outbox, "namesrv:9876", "events", "group", "a");
         var producer = mock(DefaultMQProducer.class);
         ReflectionTestUtils.setField(relay, "producer", producer);

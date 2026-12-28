@@ -1,7 +1,7 @@
 package io.huaaichat.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.huaaichat.AichatRole;
+import io.huaaichat.ws.WsDeliveryPort;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -27,7 +27,7 @@ import static org.mockito.Mockito.*;
  * Real-Redis verification of Issue #632 Lua scripts and pipelines:
  * - RoomSequence.NEXT_SEQ atomic EXISTS+INCR Lua
  * - redis/read-room-summary.lua (first-message unread, self exclusion, limit=10, >2^53 seq precision)
- * - ChatRoutes.onlineBatch 2-RTT pipeline + stale uconns cleanup
+ * - RealtimeRouter.onlineBatch 2-RTT pipeline + stale uconns cleanup
  * - BotTasks.RENEW_RUN_HB Lua script + pipelined batchHeartbeats
  */
 @EnabledIfEnvironmentVariable(named = "V2_DISPOSABLE_REDIS_PORT", matches = "[0-9]+")
@@ -142,21 +142,20 @@ class HotPathRedisScriptsIntegrationTest {
     }
 
     @Test
-    void realRedisChatRoutesOnlineBatchResolvesLiveConnectionsAndPrunesStaleEpochs() {
+    void realRedisRealtimeRouterOnlineBatchResolvesLiveConnectionsAndPrunesStaleEpochs() {
         String u1 = id("u_ob_");
         String u2 = id("u_ob_");
         String u1Set = "aichat:v2:uconns:" + u1;
         String u2Set = "aichat:v2:uconns:" + u2;
         String u1LiveKey = "aichat:v2:conn:" + u1 + ":ce_live1";
         String u2LiveKey = "aichat:v2:conn:" + u2 + ":ce_live2";
+        var routes = new RealtimeRouter(redis, json, mock(WsDeliveryPort.class), "secret");
         try {
             redis.opsForSet().add(u1Set, "ce_live1", "ce_stale1");
             redis.opsForSet().add(u2Set, "ce_live2", "ce_stale2");
             redis.opsForValue().set(u1LiveKey, "{\"sessionId\":\"s1\",\"podUid\":\"gw-1\"}", Duration.ofSeconds(60));
             redis.opsForValue().set(u2LiveKey, "{\"sessionId\":\"s2\",\"podUid\":\"gw-2\"}", Duration.ofSeconds(60));
 
-            var routes = new ChatRoutes(redis, json, AichatRole.CORE, mock(HumanSession.class),
-                    "core-1", "secret", "", 2500L);
             var batch = routes.onlineBatch(List.of(u1, u2, "u_offline"));
 
             assertThat(batch).containsOnlyKeys(u1, u2);
@@ -165,6 +164,7 @@ class HotPathRedisScriptsIntegrationTest {
             assertThat(redis.opsForSet().members(u1Set)).containsExactly("ce_live1");
             assertThat(redis.opsForSet().members(u2Set)).containsExactly("ce_live2");
         } finally {
+            routes.shutdown();
             redis.delete(List.of(u1Set, u2Set, u1LiveKey, u2LiveKey));
         }
     }

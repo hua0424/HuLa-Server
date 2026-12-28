@@ -46,7 +46,7 @@ class BotToBotTriggerAndIsolationTest {
     private JdbcTemplate db;
     private HumanSession sessions;
     private Hosts hosts;
-    private ChatRoutes routes;
+    private RealtimeRouter routes;
     private Outbox outbox;
     private StringRedisTemplate redis;
     private MessageWindow window;
@@ -66,7 +66,7 @@ class BotToBotTriggerAndIsolationTest {
         db = mock(JdbcTemplate.class);
         sessions = mock(HumanSession.class);
         hosts = mock(Hosts.class);
-        routes = mock(ChatRoutes.class);
+        routes = mock(RealtimeRouter.class);
         outbox = spy(new Outbox(db, json, mock(ApplicationEventPublisher.class), "events"));
         redis = mock(StringRedisTemplate.class);
         window = mock(MessageWindow.class);
