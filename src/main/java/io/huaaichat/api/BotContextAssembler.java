@@ -15,6 +15,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigInteger;
+import java.sql.Timestamp;
+import java.time.Clock;
 import java.util.*;
 
 import static io.huaaichat.api.ChatApi.*;
@@ -32,15 +34,23 @@ class BotContextAssembler {
     private final MessageWindow window;
     private final SystemConfigStore configStore;
     private final ObjectMapper json;
+    private final Clock clock;
 
+    @org.springframework.beans.factory.annotation.Autowired
     BotContextAssembler(JdbcTemplate db, Hosts hosts, BotTasks tasks,
                         MessageWindow window, SystemConfigStore configStore, ObjectMapper json) {
+        this(db, hosts, tasks, window, configStore, json, Clock.systemUTC());
+    }
+
+    BotContextAssembler(JdbcTemplate db, Hosts hosts, BotTasks tasks,
+                        MessageWindow window, SystemConfigStore configStore, ObjectMapper json, Clock clock) {
         this.db = db;
         this.hosts = hosts;
         this.tasks = tasks;
         this.window = window;
         this.configStore = configStore;
         this.json = json;
+        this.clock = clock != null ? clock : Clock.systemUTC();
     }
 
     @GetMapping("/api/v2/host/deliveries/{delivery}/context")
@@ -65,49 +75,62 @@ class BotContextAssembler {
         BigInteger targetMemberEpoch = sequence(task.get("target_member_epoch").toString());
 
         var roomRows = db.queryForList("""
-                SELECT r.room_type, r.name AS room_name, bm.join_after_seq
+                SELECT r.room_type, r.name AS room_name, r.parent_room_id, parent.room_type AS parent_room_type
                 FROM room r
+                LEFT JOIN room parent ON r.room_type = 'TOPIC' AND parent.id = r.parent_room_id AND parent.dissolved_at IS NULL
                 JOIN room_member bm
                   ON bm.room_id = r.id
                  AND bm.user_id = ?
                  AND bm.active = 1
                  AND bm.member_epoch = ?
-                WHERE r.id = ?
+                WHERE r.id = ? AND r.dissolved_at IS NULL
+                  AND (r.room_type <> 'TOPIC' OR parent.id IS NOT NULL)
                 """, botId, targetMemberEpoch, roomId);
         if (roomRows.isEmpty()) {
             throw problem(404, "DELIVERY_NOT_FOUND");
         }
         var roomRow = roomRows.getFirst();
         String roomType = (String) roomRow.get("room_type");
-        boolean group = "GROUP".equals(roomType);
-        String roomName = group ? (String) roomRow.get("room_name") : null;
-        BigInteger joinAfterSeq = sequence(roomRow.get("join_after_seq").toString());
-        BigInteger effectiveAfterSeq = joinAfterSeq.max(requestedAfterSeq);
+        boolean isTopic = "TOPIC".equals(roomType);
+        String parentRoomId = isTopic ? (String) roomRow.get("parent_room_id") : null;
+        String parentRoomType = isTopic ? (String) roomRow.get("parent_room_type") : null;
+        boolean effectiveGroup = "GROUP".equals(roomType) || (isTopic && "GROUP".equals(parentRoomType));
+        String governanceRoomId = isTopic && parentRoomId != null ? parentRoomId : roomId;
+        String roomName = (String) roomRow.get("room_name");
 
-        String promptTemplate = configStore.promptTemplate(group);
+        Timestamp cutoff = RoomHistoryReader.cutoffTimestamp(clock);
+        BigInteger effectiveAfterSeq = requestedAfterSeq;
+
+        String promptTemplate = configStore.promptTemplate(effectiveGroup);
         int maxChars = configStore.maxContextChars();
         int replyInlineMaxBytes = configStore.replyInlineMaxBytes();
 
         List<ObjectNode> contextNodes;
         ObjectNode quotedNode = null;
 
-        if (group) {
-            List<ObjectNode> redisAll = window.read(new MessageWindow.Range(roomId, joinAfterSeq, triggerSeq, 0));
+        if (effectiveGroup) {
+            List<ObjectNode> redisAll = window.read(new MessageWindow.Range(roomId, BigInteger.ZERO, triggerSeq, 0));
             String inReplyTo = resolveTriggerInReplyTo(roomId, triggerMessageId, triggerSeq, redisAll);
             boolean includeSelf = requestedAfterSeq.equals(BigInteger.ZERO);
+            BigInteger windowMinSeq = RoomHistoryReader.windowMinSeq(db, roomId, cutoff);
+            BigInteger dbFloorExclusive = windowMinSeq == null ? null
+                    : requestedAfterSeq.max(windowMinSeq.subtract(BigInteger.ONE).max(BigInteger.ZERO));
+            if (dbFloorExclusive != null) {
+                effectiveAfterSeq = dbFloorExclusive;
+            }
 
             List<ObjectNode> redisHistory = new ArrayList<>();
             for (var node : redisAll) {
                 BigInteger seq = seqOf(node);
-                if (seq.compareTo(effectiveAfterSeq) > 0 && seq.compareTo(triggerSeq) < 0) {
+                if (seq.compareTo(requestedAfterSeq) > 0 && seq.compareTo(triggerSeq) < 0) {
                     redisHistory.add(node);
                 }
             }
-            contextNodes = assembleGroupHistory(roomId, botId, effectiveAfterSeq, triggerSeq,
+            contextNodes = assembleGroupHistory(roomId, botId, requestedAfterSeq, dbFloorExclusive, triggerSeq,
                     includeSelf, maxChars, redisHistory);
 
             if (inReplyTo != null && !inReplyTo.isBlank()) {
-                quotedNode = findQuotedMessage(roomId, inReplyTo, joinAfterSeq, triggerSeq, redisAll);
+                quotedNode = findQuotedMessage(roomId, inReplyTo, triggerSeq, cutoff, redisAll);
             }
         } else {
             contextNodes = List.of();
@@ -115,10 +138,10 @@ class BotContextAssembler {
             List<ObjectNode> triggerWindow = window.read(new MessageWindow.Range(roomId, triggerAfter, triggerSeq, 1));
             String inReplyTo = resolveTriggerInReplyTo(roomId, triggerMessageId, triggerSeq, triggerWindow);
             if (inReplyTo != null && !inReplyTo.isBlank()
-                    && triggerSeq.compareTo(joinAfterSeq.add(BigInteger.ONE)) > 0) {
+                    && triggerSeq.compareTo(BigInteger.ONE) > 0) {
                 List<ObjectNode> directWindow = window.read(
-                        new MessageWindow.Range(roomId, joinAfterSeq, triggerSeq.subtract(BigInteger.ONE), 0));
-                quotedNode = findQuotedMessage(roomId, inReplyTo, joinAfterSeq, triggerSeq, directWindow);
+                        new MessageWindow.Range(roomId, BigInteger.ZERO, triggerSeq.subtract(BigInteger.ONE), 0));
+                quotedNode = findQuotedMessage(roomId, inReplyTo, triggerSeq, cutoff, directWindow);
             }
         }
 
@@ -131,7 +154,7 @@ class BotContextAssembler {
         if (quotedNode != null) {
             userIds.add(quotedNode.path("senderId").asText());
         }
-        ResolvedSenders senders = resolveDisplayNames(roomId, group, userIds);
+        ResolvedSenders senders = resolveDisplayNames(governanceRoomId, effectiveGroup, userIds);
         Map<String, String> displayNames = senders.displayNames();
         String triggerSenderType = senders.accountTypes().getOrDefault(triggerSenderId, "HUMAN");
 
@@ -141,7 +164,7 @@ class BotContextAssembler {
         }
         Map<String, Object> projectedQuoted = quotedNode == null ? null : projectMessage(quotedNode, displayNames);
 
-        return fields(
+        var response = fields(
                 "deliveryId", deliveryId,
                 "roomId", roomId,
                 "roomType", roomType,
@@ -159,13 +182,18 @@ class BotContextAssembler {
                 "contextMessages", projectedContext,
                 "quotedMessage", projectedQuoted
         );
+        if (isTopic) {
+            response.put("parentRoomId", parentRoomId);
+            response.put("parentRoomType", parentRoomType);
+        }
+        return response;
     }
 
     private List<ObjectNode> assembleGroupHistory(String roomId, String botId,
-                                                  BigInteger effectiveAfterSeq, BigInteger triggerSeq,
-                                                  boolean includeSelf, int maxChars,
+                                                  BigInteger redisAfterSeq, BigInteger dbFloorExclusive,
+                                                  BigInteger triggerSeq, boolean includeSelf, int maxChars,
                                                   List<ObjectNode> redisHistory) {
-        BigInteger minIncluded = effectiveAfterSeq.add(BigInteger.ONE);
+        BigInteger minIncluded = redisAfterSeq.add(BigInteger.ONE);
         if (triggerSeq.compareTo(minIncluded) <= 0) {
             return List.of();
         }
@@ -173,7 +201,7 @@ class BotContextAssembler {
         var redisBySeq = new TreeMap<BigInteger, ObjectNode>(Comparator.reverseOrder());
         for (var node : redisHistory) {
             BigInteger seq = seqOf(node);
-            if (seq.compareTo(effectiveAfterSeq) > 0 && seq.compareTo(triggerSeq) < 0) {
+            if (seq.compareTo(redisAfterSeq) > 0 && seq.compareTo(triggerSeq) < 0) {
                 redisBySeq.putIfAbsent(seq, node);
             }
         }
@@ -214,17 +242,18 @@ class BotContextAssembler {
             }
         }
 
-        // 2. Only when Redis is exhausted without filling budget and older messages may exist before minRedisSeq,
-        //    query MySQL backwards with upper exclusive bound minRedisSeq (i.e. seq <= minRedisSeq - 1).
-        if (!budgetFull) {
+        // 2. Only when Redis is exhausted without filling budget and 7-day archived messages exist before minRedisSeq,
+        //    query MySQL backwards with upper exclusive bound minRedisSeq and 7-day lower exclusive bound dbFloorExclusive.
+        if (!budgetFull && dbFloorExclusive != null) {
+            BigInteger dbMinIncluded = dbFloorExclusive.add(BigInteger.ONE);
             BigInteger dbUpperExclusive = redisBySeq.isEmpty() ? triggerSeq : redisBySeq.lastKey();
             int dbRowsRead = 0;
             while (!budgetFull
                     && selected.size() < MAX_HISTORY_ROWS
                     && dbRowsRead < MAX_HISTORY_ROWS
-                    && dbUpperExclusive.compareTo(minIncluded) > 0) {
+                    && dbUpperExclusive.compareTo(dbMinIncluded) > 0) {
                 int batchLimit = Math.min(DB_PAGE_SIZE, MAX_HISTORY_ROWS - dbRowsRead);
-                List<ObjectNode> page = loadArchivedPage(roomId, effectiveAfterSeq, dbUpperExclusive, batchLimit);
+                List<ObjectNode> page = loadArchivedPage(roomId, dbFloorExclusive, dbUpperExclusive, batchLimit);
                 dbRowsRead += page.size();
                 if (page.isEmpty()) {
                     break;
@@ -288,12 +317,12 @@ class BotContextAssembler {
     }
 
     private ObjectNode findQuotedMessage(String roomId, String quotedMessageId,
-                                         BigInteger joinAfterSeq, BigInteger triggerSeq,
+                                         BigInteger triggerSeq, Timestamp cutoff,
                                          List<ObjectNode> redisRows) {
         for (var node : redisRows) {
             if (quotedMessageId.equals(node.path("messageId").textValue())) {
                 BigInteger seq = seqOf(node);
-                if (seq.compareTo(joinAfterSeq) > 0 && seq.compareTo(triggerSeq) < 0) {
+                if (seq.compareTo(BigInteger.ZERO) > 0 && seq.compareTo(triggerSeq) < 0) {
                     return node;
                 }
                 return null;
@@ -302,8 +331,8 @@ class BotContextAssembler {
         var rows = db.queryForList("""
                 SELECT id, room_id, seq, sender_id, sender_type, kind, body_json, mentions_json, in_reply_to, committed_at
                 FROM chat_message
-                WHERE room_id = ? AND id = ? AND seq > ? AND seq < ?
-                """, roomId, quotedMessageId, joinAfterSeq, triggerSeq);
+                WHERE room_id = ? AND id = ? AND seq < ? AND committed_at >= ?
+                """, roomId, quotedMessageId, triggerSeq, cutoff);
         if (rows.isEmpty()) {
             return null;
         }

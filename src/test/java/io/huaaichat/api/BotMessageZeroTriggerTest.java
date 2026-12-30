@@ -127,9 +127,9 @@ class BotMessageZeroTriggerTest {
                 });
 
         // Mentions targets: active humans u_2 and u_3 (deduplicated).
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_group"), eq("u_2")))
+        when(db.queryForList(contains("AS speak_muted_until"), eq("r_group"), eq("u_2")))
                 .thenReturn(List.of(mentionRow("HUMAN", null)));
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_group"), eq("u_3")))
+        when(db.queryForList(contains("AS speak_muted_until"), eq("r_group"), eq("u_3")))
                 .thenReturn(List.of(mentionRow("HUMAN", null)));
 
         MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)

@@ -135,7 +135,7 @@ class RoomMembersCacheAndInvalidationTest {
         taskRow.put("target_member_epoch", BigInteger.ONE);
         taskRow.put("state", "RUNNING");
         taskRow.put("state_version", 2);
-        when(db.queryForList(contains("FROM bot_task t JOIN room r ON r.id=t.room_id"), eq("del_1")))
+        when(db.queryForList(contains("WHERE t.delivery_id=?"), eq("del_1")))
                 .thenReturn(List.of(taskRow));
         when(db.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM room_member p"), eq(Boolean.class), any(Object[].class)))
                 .thenReturn(true);

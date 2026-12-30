@@ -53,9 +53,10 @@ class AttachmentDownloadAuthAndXssTest {
         when(db.query(contains("JOIN room_member m"), any(RowMapper.class), eq("u_1"), eq("r_1"))).thenReturn(List.of());
         assertProblem(404, "ATTACHMENT_NOT_FOUND", () -> controller.content("att_bound", req), req);
 
-        // 3. Member joined at seq 10 (message_seq <= join_after_seq) -> 404 ATTACHMENT_NOT_FOUND.
+        // 3. Under unified 7-day history (#645), non-expired BOUND attachment is accessible regardless of legacy join_after_seq.
         stubAccess("u_1", "r_1", 10L, false);
-        assertProblem(404, "ATTACHMENT_NOT_FOUND", () -> controller.content("att_bound", req), req);
+        var headReq = authRequest("HEAD", "u_1");
+        assertThat(controller.content("att_bound", headReq).getStatusCode().value()).isEqualTo(200);
 
         // 4. DIRECT blocked -> 404 ATTACHMENT_NOT_FOUND.
         stubAccess("u_1", "r_1", 0L, true);

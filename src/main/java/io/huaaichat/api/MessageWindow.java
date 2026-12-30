@@ -124,15 +124,25 @@ class MessageWindow {
     }
 
     boolean publish(String room, Map<String, Object> message, String run, boolean hasTasks) {
+        return publish(room, null, message, run, hasTasks);
+    }
+
+    boolean publish(String room, String parentRoomId, Map<String, Object> message, String run, boolean hasTasks) {
         var publisher = relay.getIfAvailable();
         if (publisher == null) {
             LOG.warn("chat.delivery_unconfirmed messageId={} reason=no_nameserver", message.get("messageId"));
             return true;
         }
-        return publisher.publish(room, message, run, hasTasks);
+        return parentRoomId == null
+                ? publisher.publish(room, message, run, hasTasks)
+                : publisher.publish(room, parentRoomId, message, run, hasTasks);
     }
 
     void stage(String room, BigInteger seq, Map<String, Object> message, String run, boolean hasTasks) {
+        stage(room, null, seq, message, run, hasTasks);
+    }
+
+    void stage(String room, String parentRoomId, BigInteger seq, Map<String, Object> message, String run, boolean hasTasks) {
         String id = (String) message.get("messageId");
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -146,13 +156,13 @@ class MessageWindow {
                 }
 
                 @Override public void afterCommit() {
-                    publish(room, message, run, hasTasks);
+                    publish(room, parentRoomId, message, run, hasTasks);
                 }
             });
             write(room, seq, message, run);
         } else {
             write(room, seq, message, run);
-            publish(room, message, run, hasTasks);
+            publish(room, parentRoomId, message, run, hasTasks);
         }
     }
 

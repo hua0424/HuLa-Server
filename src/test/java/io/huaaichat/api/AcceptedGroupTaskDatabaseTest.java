@@ -876,9 +876,13 @@ class AcceptedGroupTaskDatabaseTest {
             assertEquals(410, expired.status);
             assertEquals("ATTACHMENT_EXPIRED", expired.getMessage());
 
-            // 6. Pre-join attachment (message_seq <= join_after_seq) returns 404 ATTACHMENT_NOT_FOUND.
+            // 6. Under #645 unified 7d history, join_after_seq no longer hides recent attachments,
+            //    while target member_epoch mismatch still returns 404 ATTACHMENT_NOT_FOUND.
             db.update("UPDATE attachment SET expires_at=UTC_TIMESTAMP(3)+INTERVAL 1 HOUR WHERE id=?", quotedAtt);
             db.update("UPDATE room_member SET join_after_seq=2 WHERE room_id=? AND user_id=?", room, target);
+            var stillVisible = files.hostContent(delivery, quotedAtt, host);
+            assertEquals(302, stillVisible.getStatusCode().value());
+            db.update("UPDATE room_member SET member_epoch=2 WHERE room_id=? AND user_id=?", room, target);
             var hidden = assertThrows(Problem.class, () -> files.hostContent(delivery, quotedAtt, host));
             assertEquals(404, hidden.status);
             assertEquals("ATTACHMENT_NOT_FOUND", hidden.getMessage());
@@ -1060,7 +1064,7 @@ class AcceptedGroupTaskDatabaseTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"late", "removed", "rejoined", "disabled", "direct"})
+        @ValueSource(strings = {"removed", "disabled", "direct"})
         void excludedObserverGetsNeitherBusyNorDone(String reason) {
             db.update("""
                     INSERT INTO account(id,username,display_name,account_type,created_at,updated_at)
@@ -1072,14 +1076,7 @@ class AcceptedGroupTaskDatabaseTest {
             connect(observer, "desktop");
             String run = acknowledge();
             switch (reason) {
-                case "late" -> db.update("UPDATE room_member SET join_after_seq=1 WHERE room_id=? AND user_id=?", room, observer);
-                case "removed", "rejoined" -> {
-                    tx.executeWithoutResult(status -> groups.kick(room, observer, admin));
-                    if (reason.equals("rejoined")) db.update("""
-                            UPDATE room_member SET active=1,member_epoch=member_epoch+1,join_after_seq=1,left_at=NULL
-                            WHERE room_id=? AND user_id=?
-                            """, room, observer);
-                }
+                case "removed" -> tx.executeWithoutResult(status -> groups.kick(room, observer, admin));
                 case "disabled" -> db.update("UPDATE account SET status='DISABLED' WHERE id=?", observer);
                 // Keep an otherwise eligible extra row to isolate the room type predicate.
                 case "direct" -> db.update("UPDATE room SET room_type='DIRECT' WHERE id=?", room);
@@ -1091,6 +1088,38 @@ class AcceptedGroupTaskDatabaseTest {
             noUpdates(conn.connectionEpoch());
             assertEquals(2, frames("phone", "chat.task.updated").size());
             assertEquals(List.of(), frames("phone", "chat.run.status"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"late", "rejoined"})
+        void lateOrRejoinedActiveGroupObserverGetsBusyAndDoneUnderUnified7dHistory(String reason) {
+            db.update("""
+                    INSERT INTO account(id,username,display_name,account_type,created_at,updated_at)
+                    VALUES (?,?,?,'HUMAN',NOW(3),NOW(3))
+                    """, observer, observer, observer);
+            db.update("""
+                    INSERT INTO room_member(room_id,user_id,role,joined_at,updated_at) VALUES (?,?,'MEMBER',NOW(3),NOW(3))
+                    """, room, observer);
+            connect(observer, "desktop");
+            String run = acknowledge();
+            switch (reason) {
+                case "late" -> db.update("UPDATE room_member SET join_after_seq=1 WHERE room_id=? AND user_id=?", room, observer);
+                case "rejoined" -> {
+                    tx.executeWithoutResult(status -> groups.kick(room, observer, admin));
+                    db.update("""
+                            UPDATE room_member SET active=1,member_epoch=member_epoch+1,join_after_seq=1,left_at=NULL
+                            WHERE room_id=? AND user_id=?
+                            """, room, observer);
+                    roomMembers.evict(room);
+                }
+            }
+            relay(latestChange());
+            assertEquals("COMPLETED", finish(run).get("state"));
+            relay(latestChange());
+            assertEquals(List.of("BUSY", "DONE"), frames("desktop", "chat.run.status").stream()
+                    .map(f -> f.path("state").asText()).toList());
+            noUpdates(conn.connectionEpoch());
+            assertEquals(2, frames("phone", "chat.task.updated").size());
         }
 
         @ParameterizedTest

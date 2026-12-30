@@ -85,7 +85,8 @@ class HostAttachmentAccessTest {
         assertThat(head.getHeaders().getContentLength()).isEqualTo(9L);
         verifyNoInteractions(storage);
 
-        // Verify SQL joins room_member with active=1, member_epoch, state='BOUND', join_after_seq < seq <= task.message_seq
+        // Verify SQL joins room_member with active=1, member_epoch, state='BOUND', seq <= task.message_seq
+        // (unified 7-day history removes join_after_seq truncation while preserving member_epoch)
         // and does NOT touch chat_message or user_block.
         var sqlCaptor = ArgumentCaptor.forClass(String.class);
         var argsCaptor = ArgumentCaptor.forClass(Object[].class);
@@ -96,7 +97,7 @@ class HostAttachmentAccessTest {
                 .contains("bm.member_epoch = ?")
                 .contains("a.state = 'BOUND'")
                 .contains("a.message_seq IS NOT NULL")
-                .contains("a.message_seq > bm.join_after_seq")
+                .doesNotContain("join_after_seq")
                 .contains("a.message_seq <= ?")
                 .doesNotContain("chat_message")
                 .doesNotContain("user_block");

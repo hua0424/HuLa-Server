@@ -37,7 +37,8 @@ class RoomHistoryReaderTest {
         outbox = new Outbox(db, json, mock(ApplicationEventPublisher.class), "events");
         window = mock(MessageWindow.class);
         roomSequence = mock(RoomSequence.class);
-        reader = new RoomHistoryReader(db, outbox, window, roomSequence);
+        reader = new RoomHistoryReader(db, outbox, window, roomSequence, null,
+                java.time.Clock.fixed(Instant.parse("2026-12-27T10:00:00Z"), java.time.ZoneOffset.UTC));
     }
 
     @Test
@@ -65,12 +66,15 @@ class RoomHistoryReaderTest {
         assertThat(msg.has("clientMessageId")).isFalse();
         verify(db, never()).queryForList(contains("FROM chat_message"), any(Object[].class));
 
-        // Second page covers down to joinAfter+1 (11) with hasMore=false -> nextBeforeSeq is null.
-        when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(m11));
-        var lastPage = reader.pageBefore("r_1", "bot_1", "12", 5);
+        // Second page covers down to seq 1 with hasMore=false -> nextBeforeSeq is null.
+        stubAccess("bot_1", "r_1", 0L, 2L, false);
+        ObjectNode m1 = redisNode("m_1", "1", "bot_1", "BOT", "TEXT",
+                "{\"text\":\"hello\"}", List.of("u_alice"), "cid_bot");
+        when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(m1));
+        var lastPage = reader.pageBefore("r_1", "bot_1", "2", 5);
         assertThat(lastPage.hasMore()).isFalse();
         assertThat(lastPage.nextBeforeSeq()).isNull();
-        assertThat(lastPage.historyStartSeq()).isEqualTo("11");
+        assertThat(lastPage.historyStartSeq()).isEqualTo("1");
         assertThat(lastPage.messages()).hasSize(1);
         assertThat(lastPage.messages().getFirst().path("clientMessageId").asText()).isEqualTo("cid_bot");
         verify(db, never()).queryForList(contains("FROM chat_message"), any(Object[].class));
@@ -92,22 +96,18 @@ class RoomHistoryReaderTest {
         assertThat(beyondLast.hasMore()).isFalse();
         assertThat(beyondLast.nextAfterSeq()).isNull();
 
-        // joinAfter == roomLastSeq even when afterSeq=0 -> effectiveAfter = max(0, 15) >= 15 -> short-circuit empty.
-        stubAccess("bot_1", "r_2", 15L, 15L, false);
-        var joinedAtEnd = reader.pageAfter("r_2", "bot_1", "0", 10);
-        assertThat(joinedAtEnd.messages()).isEmpty();
-        assertThat(joinedAtEnd.hasMore()).isFalse();
-        assertThat(joinedAtEnd.nextAfterSeq()).isNull();
-
         verify(db, never()).queryForList(contains("FROM chat_message"), any(Object[].class));
         verifyNoInteractions(window);
     }
 
     @Test
-    void pageAfterMergesOutOfOrderArchivedDbAndRedisAscendingDeduplicatesClampsJoinAfterAndClearsNextAfterOnLastPage() {
+    void pageAfterMergesOutOfOrderArchivedDbAndRedisAscendingDeduplicatesClamps7dWindowMinSeqAndClearsNextAfterOnLastPage() {
         stubAccess("bot_1", "r_1", 10L, 15L, false);
 
-        // Request afterSeq=5 (< joinAfter=10): effectiveAfter MUST clamp to 10!
+        // 7-day covering index windowMinSeq = 11; request afterSeq = 5 (< 11) clamps archived SQL to seq >= 11!
+        when(db.queryForObject(contains("SELECT MIN(seq)"), eq(Object.class), eq("r_1"), any(java.sql.Timestamp.class)))
+                .thenReturn(BigInteger.valueOf(11));
+
         // Out-of-order archival: MySQL has [11, 13, 15], Redis has newest-first [14, 13, 12] (13 duplicated, 12 & 14 not yet archived).
         var db11 = dbRow("m_11", 11L, "u_alice", "HUMAN", "MIXED",
                 "{\"text\":\"hi\",\"attachments\":[{\"kind\":\"FILE\",\"attachmentId\":\"att_11\",\"fileName\":\"a.md\",\"contentType\":\"text/markdown\",\"byteSize\":10,\"sha256\":\"legacy\",\"role\":\"FULL_TEXT\"}]}",
@@ -117,7 +117,7 @@ class RoomHistoryReaderTest {
         var db15 = dbRow("m_15", 15L, "bot_1", "BOT", "TEXT",
                 "{\"text\":\"from db 15\"}", "[]", null, "cid_bot_15");
         when(db.queryForList(contains("ORDER BY seq ASC LIMIT ?"),
-                eq("r_1"), eq(BigInteger.valueOf(10)), eq(BigInteger.valueOf(15)), eq(3)))
+                eq("r_1"), eq(BigInteger.valueOf(11)), eq(BigInteger.valueOf(15)), eq(3)))
                 .thenReturn(List.of(db11, db13, db15));
 
         ObjectNode r14 = redisNode("m_14", "14", "u_alice", "HUMAN", "TEXT",
@@ -127,7 +127,7 @@ class RoomHistoryReaderTest {
         ObjectNode r12 = redisNode("m_12", "12", "bot_1", "BOT", "IMAGE",
                 "{\"attachmentId\":\"att_12\",\"fileName\":\"b.png\",\"contentType\":\"image/png\",\"byteSize\":99,\"sha256\":\"old\"}",
                 List.of(), "cid_bot_12");
-        when(window.read(new MessageWindow.Range("r_1", BigInteger.valueOf(10), BigInteger.valueOf(15), 0)))
+        when(window.read(new MessageWindow.Range("r_1", BigInteger.valueOf(5), BigInteger.valueOf(15), 0)))
                 .thenReturn(List.of(r14, r13, r12));
 
         // Page 1 (limit=2): returns [11, 12] in ascending order, hasMore=true, nextAfterSeq="12".
@@ -144,14 +144,14 @@ class RoomHistoryReaderTest {
         assertThat(page1.messages().get(1).path("body").has("sha256")).isFalse();
         assertThat(page1.messages().get(1).path("clientMessageId").asText()).isEqualTo("cid_bot_12");
 
-        // Verify SQL used clamped effectiveAfter=10, upper=15, limit+1=3.
+        // Verify SQL used 7d windowMinSeq=11, upper=15, limit+1=3.
         var sqlCaptor = ArgumentCaptor.forClass(String.class);
-        verify(db).queryForList(sqlCaptor.capture(), eq("r_1"), eq(BigInteger.valueOf(10)), eq(BigInteger.valueOf(15)), eq(3));
-        assertThat(sqlCaptor.getValue()).contains("WHERE room_id=? AND seq>? AND seq<=?").contains("ORDER BY seq ASC LIMIT ?");
+        verify(db).queryForList(sqlCaptor.capture(), eq("r_1"), eq(BigInteger.valueOf(11)), eq(BigInteger.valueOf(15)), eq(3));
+        assertThat(sqlCaptor.getValue()).contains("WHERE room_id=? AND seq>=? AND seq<=?").contains("ORDER BY seq ASC LIMIT ?");
 
         // Final page afterSeq=13 with limit=5: returns [14, 15], hasMore=false, nextAfterSeq=null!
         when(db.queryForList(contains("ORDER BY seq ASC LIMIT ?"),
-                eq("r_1"), eq(BigInteger.valueOf(13)), eq(BigInteger.valueOf(15)), eq(6)))
+                eq("r_1"), eq(BigInteger.valueOf(14)), eq(BigInteger.valueOf(15)), eq(6)))
                 .thenReturn(List.of(db15));
         when(window.read(new MessageWindow.Range("r_1", BigInteger.valueOf(13), BigInteger.valueOf(15), 0)))
                 .thenReturn(List.of(r14));
@@ -163,10 +163,10 @@ class RoomHistoryReaderTest {
     }
 
     @Test
-    void findByIdChecksMySqlPrimaryKeyFirstThenRedisFallbackRespectsJoinAfterPreservesMentionsAndSanitizesBody() {
+    void findByIdChecksMySqlPrimaryKeyFirstThenRedisFallbackRespects7dWindowPreservesMentionsAndSanitizesBody() {
         stubAccess("bot_1", "r_1", 10L, 20L, false);
 
-        // 1. MySQL primary-key point lookup hit -> skips Redis window completely, preserves mentions & sanitizes body.
+        // 1. MySQL primary-key point lookup hit within 7 days -> skips Redis window completely.
         var dbRow12 = dbRow("m_12", 12L, "bot_1", "BOT", "IMAGE",
                 "{\"attachmentId\":\"att_12\",\"fileName\":\"img.png\",\"contentType\":\"image/png\",\"byteSize\":55,\"sha256\":\"oldhash\"}",
                 "[\"u_alice\"]", "m_11", "cid_bot_12");
@@ -184,11 +184,12 @@ class RoomHistoryReaderTest {
         assertThat(foundDb.path("clientMessageId").asText()).isEqualTo("cid_bot_12");
         verify(window, never()).read(any(MessageWindow.Range.class));
 
-        // 2. Archived message before join_after_seq (MySQL hit with seq <= joinAfter) -> returns null immediately without scanning Redis!
-        var dbRow9 = dbRow("m_9", 9L, "u_alice", "HUMAN", "TEXT",
-                "{\"text\":\"secret pre-join\"}", "[]", null, null);
+        // 2. Archived message older than 7 days -> returns null immediately without scanning Redis!
+        var dbRowOld = dbRow("m_9", 9L, "u_alice", "HUMAN", "TEXT",
+                "{\"text\":\"expired over 7d\"}", "[]", null, null);
+        dbRowOld.put("committed_at", LocalDateTime.of(2026, 12, 19, 9, 59, 59));
         when(db.queryForList(contains("WHERE id=? AND room_id=?"), eq("m_9"), eq("r_1")))
-                .thenReturn(List.of(dbRow9));
+                .thenReturn(List.of(dbRowOld));
         assertThat(reader.findById("r_1", "bot_1", "m_9")).isNull();
         verify(window, never()).read(any(MessageWindow.Range.class));
 
@@ -198,7 +199,7 @@ class RoomHistoryReaderTest {
         ObjectNode redisHit = redisNode("m_18", "18", "u_alice", "HUMAN", "FILE",
                 "{\"attachmentId\":\"att_18\",\"fileName\":\"doc.pdf\",\"contentType\":\"application/pdf\",\"byteSize\":123,\"sha256\":\"abc\"}",
                 List.of("bot_1", "u_bob"), "cid_alice_18");
-        when(window.read(new MessageWindow.Range("r_1", BigInteger.valueOf(10), BigInteger.valueOf(20), 0)))
+        when(window.read(new MessageWindow.Range("r_1", BigInteger.ZERO, BigInteger.valueOf(20), 0)))
                 .thenReturn(List.of(redisHit));
 
         ObjectNode foundRedis = reader.findById("r_1", "bot_1", "m_18");
@@ -208,14 +209,14 @@ class RoomHistoryReaderTest {
         assertThat(foundRedis.path("body").has("sha256")).isFalse();
         assertThat(foundRedis.has("clientMessageId")).isFalse();
 
-        // 4. Redis row with seq <= join_after_seq is rejected even if returned by a loose cache stub.
-        when(db.queryForList(contains("WHERE id=? AND room_id=?"), eq("m_10"), eq("r_1")))
+        // 4. Redis row with seq > roomLastSeq is rejected even if returned by a loose cache stub.
+        when(db.queryForList(contains("WHERE id=? AND room_id=?"), eq("m_25"), eq("r_1")))
                 .thenReturn(List.of());
-        ObjectNode preJoinRedis = redisNode("m_10", "10", "u_alice", "HUMAN", "TEXT",
-                "{\"text\":\"secret pre-join\"}", List.of(), null);
-        when(window.read(new MessageWindow.Range("r_1", BigInteger.valueOf(10), BigInteger.valueOf(20), 0)))
-                .thenReturn(List.of(preJoinRedis));
-        assertThat(reader.findById("r_1", "bot_1", "m_10")).isNull();
+        ObjectNode beyondLast = redisNode("m_25", "25", "u_alice", "HUMAN", "TEXT",
+                "{\"text\":\"beyond last\"}", List.of(), null);
+        when(window.read(new MessageWindow.Range("r_1", BigInteger.ZERO, BigInteger.valueOf(20), 0)))
+                .thenReturn(List.of(beyondLast));
+        assertThat(reader.findById("r_1", "bot_1", "m_25")).isNull();
     }
 
     @Test

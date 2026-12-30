@@ -115,12 +115,12 @@ class BotToBotTriggerAndIsolationTest {
         // bot_3 -> ROUTE_UNCERTAIN (omits failureCode)
         // bot_4 -> FAILED (framework_id=null -> failureCode="FRAMEWORK_NOT_CONFIGURED" present)
         for (String target : List.of("bot_1", "bot_2", "bot_3", "bot_4")) {
-            when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_grp"), eq(target)))
+            when(db.queryForList(contains("AS speak_muted_until"), eq("r_grp"), eq(target)))
                     .thenReturn(List.of(mentionRow("BOT", null)));
             when(db.queryForObject("SELECT member_epoch FROM room_member WHERE room_id=? AND user_id=?",
                     BigInteger.class, "r_grp", target)).thenReturn(BigInteger.ONE);
         }
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_grp"), eq("u_alice")))
+        when(db.queryForList(contains("AS speak_muted_until"), eq("r_grp"), eq("u_alice")))
                 .thenReturn(List.of(mentionRow("HUMAN", null)));
 
         stubTargetHostAndBot("bot_1", "h_1", "u_owner_b", "PUBLIC", "claude");

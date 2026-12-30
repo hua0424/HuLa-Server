@@ -289,10 +289,14 @@ class OutboxRelayJob implements SmartLifecycle {
     }
 
     boolean publish(String room, Map<String, Object> message, boolean hasTasks) {
-        return publish(room, message, null, hasTasks);
+        return publish(room, null, message, null, hasTasks);
     }
 
     boolean publish(String room, Map<String, Object> message, String sourceRunId, boolean hasTasks) {
+        return publish(room, null, message, sourceRunId, hasTasks);
+    }
+
+    boolean publish(String room, String parentRoomId, Map<String, Object> message, String sourceRunId, boolean hasTasks) {
         String eventId = id("ev_");
         String messageId = (String) message.get("messageId");
         try {
@@ -300,6 +304,9 @@ class OutboxRelayJob implements SmartLifecycle {
                     "message", message, "hasTasks", hasTasks,
                     "requestId", org.slf4j.MDC.get("requestId"), "deliverUntil",
                     java.time.Instant.parse((String) message.get("committedAt")).toEpochMilli() + 1_800_000);
+            if (parentRoomId != null && !parentRoomId.isBlank()) {
+                snapshot.put("parentRoomId", parentRoomId);
+            }
             var result = producer.send(new Message(topic, "chat.message.committed", eventId,
                     outbox.encode(snapshot).getBytes(StandardCharsets.UTF_8)), 3000);
             if (result.getSendStatus() == SendStatus.SEND_OK) {
@@ -324,12 +331,11 @@ class OutboxRelayJob implements SmartLifecycle {
                     || !MessageBody.isComplete(data.path("kind").textValue(), data.path("body"))) return;
             String sender = data.path("senderId").asText();
             String room = event.path("roomId").asText();
-            BigInteger messageSeq = sequence(data.path("seq").asText());
+            String parentRoomId = event.path("parentRoomId").textValue();
             var members = roomMembers.activeHumans(room);
             List<RoomMembersCache.Member> eligible = new ArrayList<>(members.size());
             List<String> actors = new ArrayList<>(members.size());
             for (var member : members) {
-                if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
                 eligible.add(member);
                 actors.add(member.userId());
             }
@@ -352,6 +358,9 @@ class OutboxRelayJob implements SmartLifecycle {
                     if (actorRoutes == null || actorRoutes.isEmpty()) continue;
                     ObjectNode payload = outbox.createObjectNode();
                     payload.put("roomId", room);
+                    if (parentRoomId != null && !parentRoomId.isBlank()) {
+                        payload.put("parentRoomId", parentRoomId);
+                    }
                     payload.put("memberEpoch", member.memberEpoch());
                     payload.set("message", actor.equals(sender) && senderView != null ? senderView : sharedView);
                     routes.deliverToRoutes(eventId, actor, actorRoutes, null, "chat.message", payload, batches);

@@ -108,7 +108,7 @@ class BotToBotGuardAndPolicyTest {
         stubLockedBotRow("bot_a", "h_1", "u_owner_1", "PRIVATE");
 
         // 1. Muted target bot -> 403 BOT_MUTED before transaction / window writes.
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_grp"), eq("bot_muted")))
+        when(db.queryForList(contains("AS speak_muted_until"), eq("r_grp"), eq("bot_muted")))
                 .thenReturn(List.of(mentionRow("BOT", Timestamp.from(now.plusSeconds(300)))));
         assertProblem(403, "BOT_MUTED", () -> controller.sendMessage("bot_a", "r_grp",
                 json.valueToTree(fields("text", "@muted", "mentions", List.of("bot_muted"), "sourceRunId", "run_1")), request));
@@ -353,7 +353,7 @@ class BotToBotGuardAndPolicyTest {
     }
 
     private void stubTarget(String botId, String hostId, String ownerId, String sharePolicy, String frameworkId) {
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_grp"), eq(botId)))
+        when(db.queryForList(contains("AS speak_muted_until"), eq("r_grp"), eq(botId)))
                 .thenReturn(List.of(mentionRow("BOT", null)));
         when(db.queryForList("SELECT host_id FROM bot WHERE bot_id=?", String.class, botId))
                 .thenReturn(List.of(hostId));

@@ -50,8 +50,10 @@ class RoomAccessPolicy {
             throw problem(404, "ROOM_FORBIDDEN");
         }
         RoomAccess raw = db.query("""
-                SELECT r.room_type,r.all_muted,r.last_seq,r.membership_version,
+                SELECT r.room_type,r.parent_room_id,r.all_muted,r.last_seq,r.membership_version,
+                  parent.room_type AS parent_room_type,parent.all_muted AS parent_all_muted,
                   m.role,m.speak_muted_until,m.member_epoch,m.join_after_seq,m.read_seq,
+                  pm.role AS parent_role,pm.speak_muted_until AS parent_speak_muted_until,
                   UTC_TIMESTAMP(3) AS db_now,
                   peer.user_id AS direct_peer,peer_account.account_type='BOT' AS bot_peer,
                   (peer_account.status='ACTIVE' AND EXISTS (SELECT 1 FROM bot i
@@ -60,26 +62,51 @@ class RoomAccessPolicy {
                    (b.blocker_id=m.user_id AND b.blocked_id=peer.user_id) OR
                    (b.blocked_id=m.user_id AND b.blocker_id=peer.user_id)) AS blocked
                 FROM room r JOIN room_member m ON m.room_id=r.id AND m.user_id=? AND m.active=1
-                LEFT JOIN room_member peer ON r.room_type='DIRECT' AND peer.room_id=r.id AND peer.user_id<>m.user_id AND peer.active=1
+                LEFT JOIN room parent ON r.room_type='TOPIC' AND parent.id=r.parent_room_id AND parent.dissolved_at IS NULL
+                LEFT JOIN room_member pm ON r.room_type='TOPIC' AND parent.room_type='GROUP'
+                  AND pm.room_id=parent.id AND pm.user_id=m.user_id AND pm.active=1
+                LEFT JOIN room_member peer ON (
+                  (r.room_type='DIRECT' AND peer.room_id=r.id)
+                  OR (r.room_type='TOPIC' AND parent.room_type='DIRECT' AND peer.room_id=parent.id)
+                ) AND peer.user_id<>m.user_id AND peer.active=1
                 LEFT JOIN account peer_account ON peer_account.id=peer.user_id
-                WHERE r.id=? AND r.dissolved_at IS NULL AND (r.room_type='GROUP' OR peer.user_id IS NOT NULL)
+                WHERE r.id=? AND r.dissolved_at IS NULL AND (
+                  r.room_type='GROUP'
+                  OR (r.room_type='DIRECT' AND peer.user_id IS NOT NULL)
+                  OR (r.room_type='TOPIC' AND parent.id IS NOT NULL AND (
+                    (parent.room_type='GROUP' AND pm.user_id IS NOT NULL)
+                    OR (parent.room_type='DIRECT' AND peer.user_id IS NOT NULL)
+                  ))
+                )
                 """, (rs, index) -> {
             if (rs.getBoolean("blocked")) throw sending ? problem(403, "USER_BLOCKED") : problem(404, "ROOM_FORBIDDEN");
             String roomType = rs.getString("room_type");
+            boolean isTopic = "TOPIC".equals(roomType);
+            String parentRoomId = isTopic ? rs.getString("parent_room_id") : null;
+            String parentRoomType = isTopic ? rs.getString("parent_room_type") : null;
+            String governanceRoomId = isTopic && parentRoomId != null ? parentRoomId : room;
+            String effectiveRoomType = isTopic ? parentRoomType : roomType;
             if (sending) {
                 Instant dbNow = toUtcInstant(rs.getObject("db_now"));
+                String speakRole = isTopic && "GROUP".equals(parentRoomType)
+                        ? rs.getString("parent_role") : rs.getString("role");
+                boolean speakAllMuted = isTopic && "GROUP".equals(parentRoomType)
+                        ? rs.getBoolean("parent_all_muted") : rs.getBoolean("all_muted");
+                Instant speakMutedUntil = toUtcInstant(isTopic && "GROUP".equals(parentRoomType)
+                        ? rs.getObject("parent_speak_muted_until") : rs.getObject("speak_muted_until"));
                 GroupPolicy.requireCanSpeak(
-                        roomType,
-                        rs.getString("role"),
-                        rs.getBoolean("all_muted"),
-                        toUtcInstant(rs.getObject("speak_muted_until")),
+                        effectiveRoomType,
+                        speakRole,
+                        speakAllMuted,
+                        speakMutedUntil,
                         dbNow != null ? dbNow : Instant.now());
             }
             return new RoomAccess(
                     room,
-                    room,
+                    governanceRoomId,
                     roomType,
-                    null,
+                    parentRoomType,
+                    isTopic ? room : null,
                     new BigInteger(rs.getString("member_epoch")),
                     new BigInteger(rs.getString("join_after_seq")),
                     new BigInteger(rs.getString("read_seq")),

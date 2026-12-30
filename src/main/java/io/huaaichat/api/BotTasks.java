@@ -306,8 +306,16 @@ class BotTasks {
 
     void triggers(String eventId, JsonNode message, Map<String, List<Map<String, Object>>> batches) {
         for (var task : db.queryForList("""
-                SELECT t.*,r.room_type FROM bot_task t JOIN room r ON r.id=t.room_id WHERE t.message_id=? AND t.state='PENDING_HANDOVER'
+                SELECT t.*, r.room_type, r.parent_room_id, pr.room_type AS parent_room_type,
+                       tw.custom_cwd, tw.workspace_generation
+                FROM bot_task t
+                JOIN room r ON r.id=t.room_id AND r.dissolved_at IS NULL
+                LEFT JOIN room pr ON r.room_type='TOPIC' AND pr.id=r.parent_room_id
+                LEFT JOIN topic_bot_workspace tw ON r.room_type='TOPIC'
+                  AND tw.topic_room_id=r.id AND tw.bot_id=t.target_bot_id
+                WHERE t.message_id=? AND t.state='PENDING_HANDOVER'
                   AND handover_deadline>=UTC_TIMESTAMP(3)
+                  AND (r.room_type<>'TOPIC' OR (pr.id IS NOT NULL AND pr.dissolved_at IS NULL))
                 """, message.path("messageId").asText())) {
             if (!admitted(task)) continue;
             String actor = str(task, "target_bot_id");
@@ -326,18 +334,40 @@ class BotTasks {
                     node.set("body", sanitized);
                 }
             }
-            boolean group = "GROUP".equals(task.get("room_type"));
-            var scope = group ? fields("kind", "group", "groupId", task.get("room_id"), "topicId", null)
-                    : fields("kind", "direct", "peerAccountId", task.get("trigger_user_id"));
-            routes.deliverHost(eventId, host, expected, "bot.trigger",
-                    fields("deliveryId", task.get("delivery_id"), "roomId", task.get("room_id"),
-                            "botId", actor, "connectionEpoch", expected, "scope", scope,
-                            "ownerAccountId", instance.get("owner_id"), "frameworkId", instance.get("framework_id"),
-                            "modelId", instance.get("model_id"), "reasoningEffort", instance.get("reasoning_effort"),
-                            "persona", instance.get("persona"), "contextGeneration", instance.get("context_generation").toString(),
-                            "targetMemberEpoch", task.get("target_member_epoch").toString(),
-                            "handoverDeadline", RoomAccessPolicy.time(task.get("handover_deadline")),
-                            "triggerUserId", task.get("trigger_user_id"), "message", view), batches);
+            String roomType = str(task, "room_type");
+            boolean isTopic = "TOPIC".equals(roomType);
+            String effectiveRoomType = isTopic ? str(task, "parent_room_type") : roomType;
+            boolean group = "GROUP".equals(effectiveRoomType);
+            String topicId = isTopic ? str(task, "room_id") : null;
+            String groupId = isTopic ? str(task, "parent_room_id") : str(task, "room_id");
+            Map<String, Object> scope;
+            if (group) {
+                scope = fields("kind", "group", "groupId", groupId, "topicId", topicId);
+            } else {
+                scope = fields("kind", "direct", "peerAccountId", task.get("trigger_user_id"));
+                if (topicId != null) {
+                    scope.put("topicId", topicId);
+                }
+            }
+            String botGen = instance.get("context_generation").toString();
+            Object rawWsGen = isTopic ? task.get("workspace_generation") : null;
+            long wsGen = rawWsGen instanceof Number n ? n.longValue()
+                    : rawWsGen != null ? Long.parseLong(rawWsGen.toString()) : 1L;
+            String contextGeneration = wsGen > 1L ? botGen + ":w" + wsGen : botGen;
+            String customCwd = isTopic ? str(task, "custom_cwd") : null;
+
+            var payload = fields("deliveryId", task.get("delivery_id"), "roomId", task.get("room_id"),
+                    "botId", actor, "connectionEpoch", expected, "scope", scope,
+                    "ownerAccountId", instance.get("owner_id"), "frameworkId", instance.get("framework_id"),
+                    "modelId", instance.get("model_id"), "reasoningEffort", instance.get("reasoning_effort"),
+                    "persona", instance.get("persona"), "contextGeneration", contextGeneration,
+                    "targetMemberEpoch", task.get("target_member_epoch").toString(),
+                    "handoverDeadline", RoomAccessPolicy.time(task.get("handover_deadline")),
+                    "triggerUserId", task.get("trigger_user_id"), "message", view);
+            if (customCwd != null) {
+                payload.put("customCwd", customCwd);
+            }
+            routes.deliverHost(eventId, host, expected, "bot.trigger", payload, batches);
         }
     }
 
@@ -400,9 +430,12 @@ class BotTasks {
         if (policy.mode() == BotMode.OFF) return false;
         // The task ledger predates kind. Attachment bindings survive message-window eviction.
         return Boolean.TRUE.equals(db.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM room r WHERE r.id=? AND r.room_type='DIRECT'
-                    AND NOT EXISTS(SELECT 1 FROM attachment a
-                        WHERE a.room_id=r.id AND a.message_id=? AND a.message_seq=?))
+                SELECT EXISTS(SELECT 1 FROM room r
+                    LEFT JOIN room pr ON r.room_type='TOPIC' AND pr.id=r.parent_room_id AND pr.dissolved_at IS NULL
+                    WHERE r.id=? AND r.dissolved_at IS NULL
+                      AND (r.room_type='DIRECT' OR (r.room_type='TOPIC' AND pr.room_type='DIRECT'))
+                      AND NOT EXISTS(SELECT 1 FROM attachment a
+                          WHERE a.room_id=r.id AND a.message_id=? AND a.message_seq=?))
                 """, Boolean.class, task.get("room_id"), task.get("message_id"), task.get("message_seq")));
     }
 
@@ -419,20 +452,23 @@ class BotTasks {
         if (task.isEmpty()) return false;
         return Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM room_member p JOIN room r ON r.id=p.room_id
+                  LEFT JOIN room pr ON r.room_type='TOPIC' AND pr.id=r.parent_room_id
                   JOIN account ha ON ha.id=? AND ha.status='ACTIVE'
                   JOIN account pa ON pa.id=p.user_id AND pa.status='ACTIVE'
                   JOIN bot i ON i.bot_id=p.user_id AND i.host_id=? AND i.enabled=1 AND i.deleted_at IS NULL
                   WHERE p.room_id=? AND r.dissolved_at IS NULL
-                    AND ((? AND r.room_type='GROUP') OR EXISTS (
+                    AND (r.room_type<>'TOPIC' OR (pr.id IS NOT NULL AND pr.dissolved_at IS NULL))
+                    AND (r.room_type<>'TOPIC' OR pr.room_type<>'GROUP' OR EXISTS (
+                        SELECT 1 FROM room_member pm WHERE pm.room_id=pr.id AND pm.user_id=p.user_id AND pm.active=1))
+                    AND ((? AND (r.room_type='GROUP' OR (r.room_type='TOPIC' AND pr.room_type='GROUP'))) OR EXISTS (
                         SELECT 1 FROM room_member h WHERE h.room_id=p.room_id AND h.user_id=ha.id
-                          AND h.member_epoch=? AND h.active=1 AND h.join_after_seq<?))
-                    AND p.user_id=? AND p.member_epoch=? AND p.active=1 AND p.join_after_seq<?
-                    AND (r.room_type='GROUP' OR NOT EXISTS(SELECT 1 FROM user_block b WHERE
+                          AND h.member_epoch=? AND h.active=1))
+                    AND p.user_id=? AND p.member_epoch=? AND p.active=1
+                    AND ((r.room_type='GROUP' OR (r.room_type='TOPIC' AND pr.room_type='GROUP')) OR NOT EXISTS(SELECT 1 FROM user_block b WHERE
                         (b.blocker_id=ha.id AND b.blocked_id=p.user_id) OR
                         (b.blocker_id=p.user_id AND b.blocked_id=ha.id))))
                 """, Boolean.class, task.get("trigger_user_id"), task.get("host_id"), task.get("room_id"), executing,
-                task.get("trigger_member_epoch"), task.get("message_seq"), task.get("target_bot_id"),
-                task.get("target_member_epoch"), task.get("message_seq")));
+                task.get("trigger_member_epoch"), task.get("target_bot_id"), task.get("target_member_epoch")));
     }
 
     public void heartbeat(HostIdentity host, JsonNode input) {
@@ -534,23 +570,30 @@ class BotTasks {
         if (!routes.isCurrentHost(host.hostId(), host.connectionEpoch())) return;
 
         var rows = db.queryForList("""
-                SELECT t.room_id, r.room_type, t.message_id, t.message_seq, t.trigger_user_id, t.target_bot_id, t.host_id, t.state
+                SELECT t.room_id, r.room_type, pr.room_type AS parent_room_type, t.message_id, t.message_seq,
+                       t.trigger_user_id, t.target_bot_id, t.host_id, t.state
                 FROM bot_task t
                 JOIN room r ON r.id = t.room_id
+                LEFT JOIN room pr ON r.room_type = 'TOPIC' AND pr.id = r.parent_room_id
                 JOIN bot b ON b.bot_id = t.target_bot_id AND b.host_id = t.host_id AND b.enabled = 1 AND b.deleted_at IS NULL
                 JOIN bot_host h ON h.host_id = t.host_id AND h.enabled = 1 AND h.deleted_at IS NULL
                 JOIN account pa ON pa.id = t.target_bot_id AND pa.status = 'ACTIVE'
                 JOIN account ha ON ha.id = t.trigger_user_id AND ha.status = 'ACTIVE'
                 JOIN room_member pm ON pm.room_id = t.room_id AND pm.user_id = t.target_bot_id
-                  AND pm.active = 1 AND pm.member_epoch = t.target_member_epoch AND pm.join_after_seq < t.message_seq
+                  AND pm.active = 1 AND pm.member_epoch = t.target_member_epoch
                 WHERE t.run_id = ?
                   AND r.dissolved_at IS NULL
-                  AND (r.room_type = 'GROUP' OR EXISTS (
+                  AND (r.room_type <> 'TOPIC' OR (pr.id IS NOT NULL AND pr.dissolved_at IS NULL))
+                  AND (r.room_type <> 'TOPIC' OR pr.room_type <> 'GROUP' OR EXISTS (
+                    SELECT 1 FROM room_member ppm
+                    WHERE ppm.room_id = pr.id AND ppm.user_id = t.target_bot_id AND ppm.active = 1
+                  ))
+                  AND ((r.room_type = 'GROUP' OR (r.room_type = 'TOPIC' AND pr.room_type = 'GROUP')) OR EXISTS (
                     SELECT 1 FROM room_member hm
                     WHERE hm.room_id = t.room_id AND hm.user_id = t.trigger_user_id
-                      AND hm.active = 1 AND hm.member_epoch = t.trigger_member_epoch AND hm.join_after_seq < t.message_seq
+                      AND hm.active = 1 AND hm.member_epoch = t.trigger_member_epoch
                   ))
-                  AND (r.room_type = 'GROUP' OR NOT EXISTS (
+                  AND ((r.room_type = 'GROUP' OR (r.room_type = 'TOPIC' AND pr.room_type = 'GROUP')) OR NOT EXISTS (
                     SELECT 1 FROM user_block ub
                     WHERE (ub.blocker_id = t.trigger_user_id AND ub.blocked_id = t.target_bot_id)
                        OR (ub.blocker_id = t.target_bot_id AND ub.blocked_id = t.trigger_user_id)
@@ -563,7 +606,6 @@ class BotTasks {
         String room = str(task, "room_id");
         String triggerMessageId = str(task, "message_id");
         String botId = str(task, "target_bot_id");
-        BigInteger messageSeq = sequence(task.get("message_seq").toString());
         String text = truncateProgressTail(rawText);
 
         var data = fields(
@@ -579,7 +621,6 @@ class BotTasks {
         var members = roomMembers.activeHumans(room);
         List<String> actors = new ArrayList<>(members.size());
         for (var member : members) {
-            if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
             actors.add(member.userId());
         }
         if (actors.isEmpty()) return;
@@ -696,24 +737,24 @@ class BotTasks {
         }
         List<String> messageIds = List.copyOf(unique);
         String placeholders = String.join(",", Collections.nCopies(messageIds.size(), "?"));
-        List<Object> args = new ArrayList<>(messageIds.size() + 4);
+        List<Object> args = new ArrayList<>(messageIds.size() + 3);
         args.add(roomId);
         args.addAll(messageIds);
-        args.add(access.joinAfter());
         args.add(actor);
         args.add(actor);
         var rows = db.queryForList("""
                 SELECT t.* FROM bot_task t
                 JOIN room r ON r.id=t.room_id AND r.dissolved_at IS NULL
+                LEFT JOIN room pr ON r.room_type='TOPIC' AND pr.id=r.parent_room_id
                 JOIN account ha ON ha.id=t.trigger_user_id AND ha.status='ACTIVE'
                 JOIN account pa ON pa.id=t.target_bot_id AND pa.status='ACTIVE'
                 JOIN bot i ON i.bot_id=t.target_bot_id AND i.host_id=t.host_id AND i.enabled=1 AND i.deleted_at IS NULL
                 JOIN room_member h ON h.room_id=t.room_id AND h.user_id=t.trigger_user_id
-                  AND h.member_epoch=t.trigger_member_epoch AND h.active=1 AND h.join_after_seq<t.message_seq
+                  AND h.member_epoch=t.trigger_member_epoch AND h.active=1
                 JOIN room_member p ON p.room_id=t.room_id AND p.user_id=t.target_bot_id
-                  AND p.member_epoch=t.target_member_epoch AND p.active=1 AND p.join_after_seq<t.message_seq
+                  AND p.member_epoch=t.target_member_epoch AND p.active=1
                 WHERE t.room_id=? AND t.message_id IN (""" + placeholders + """
-                ) AND t.message_seq>?
+                ) AND (r.room_type<>'TOPIC' OR (pr.id IS NOT NULL AND pr.dissolved_at IS NULL))
                   AND (t.trigger_user_id=? OR t.root_trigger_user_id=?)
                 """, args.toArray());
         if (rows.isEmpty()) {
@@ -728,9 +769,6 @@ class BotTasks {
         Map<String, String> heartbeats = batchHeartbeats(ordered);
         var items = new ArrayList<Map<String, Object>>(ordered.size());
         for (var row : ordered) {
-            if (sequence(row.get("message_seq").toString()).compareTo(access.joinAfter()) <= 0) {
-                continue;
-            }
             String runId = str(row, "run_id");
             items.add(view(row, runId == null ? null : heartbeats.get(runId)));
         }
@@ -881,8 +919,9 @@ class BotTasks {
                     throw problem(503, "ATTACHMENT_UNAVAILABLE");
                 }
                 BigInteger fallbackLastSeq = roomSequence == null ? lockRoom(room) : null;
+                String parentRoomId = parentRoomIdIfTopic(room);
                 var sent = sender.commitInTransaction(SendCommand.transactional(
-                        room, targetBotId, "BOT", targetMemberEpoch,
+                        room, parentRoomId, targetBotId, "BOT", targetMemberEpoch,
                         parsedReply.text(), finalStaged, List.of(), str(task, "message_id"),
                         null, run, false, fallbackLastSeq));
                 reply = sent.messageId();
@@ -1014,23 +1053,26 @@ class BotTasks {
 
     void deliverStatus(String eventId, JsonNode event, Map<String, List<Map<String, Object>>> batches) {
         var task = db.queryForList("""
-                SELECT t.*,r.room_type FROM bot_task t JOIN room r ON r.id=t.room_id WHERE t.delivery_id=?
+                SELECT t.*, r.room_type, pr.room_type AS parent_room_type
+                FROM bot_task t
+                JOIN room r ON r.id=t.room_id
+                LEFT JOIN room pr ON r.room_type='TOPIC' AND pr.id=r.parent_room_id
+                WHERE t.delivery_id=?
                 """, event.path("deliveryId").asText()).stream().findFirst().orElseGet(Map::of);
         if (task.isEmpty()) return;
         String room = str(task, "room_id");
         String roomType = str(task, "room_type");
+        String effectiveRoomType = "TOPIC".equals(roomType) ? str(task, "parent_room_type") : roomType;
         String sender = str(task, "trigger_user_id");
         String root = str(task, "root_trigger_user_id");
         String observer = root != null ? root : sender;
         String target = str(task, "target_bot_id");
-        BigInteger messageSeq = sequence(task.get("message_seq").toString());
         boolean allowed = allowed(task);
         String state = event.path("status").textValue();
         var members = roomMembers.activeHumans(room);
         List<RoomMembersCache.Member> eligible = new ArrayList<>(members.size());
         List<String> actors = new ArrayList<>(members.size());
         for (var member : members) {
-            if (member.joinAfterSeq().compareTo(messageSeq) >= 0) continue;
             eligible.add(member);
             actors.add(member.userId());
         }
@@ -1050,7 +1092,7 @@ class BotTasks {
                         outbox.toTree(fields("roomId", room, "memberEpoch", epoch,
                                 "messageId", task.get("message_id"), "task", taskView)), batches);
             }
-            if ("GROUP".equals(roomType) && !actor.equals(observer)
+            if ("GROUP".equals(effectiveRoomType) && !actor.equals(observer)
                     && state != null && (allowed || "DONE".equals(state))
                     && (!"BUSY".equals(state) || RUNNING.contains(str(task, "state")))) {
                 routes.deliverToRoutes(eventId, actor, actorRoutes, null, "chat.run.status",
@@ -1059,6 +1101,11 @@ class BotTasks {
                                 "targetBotId", target, "state", state, "version", event.path("version").asText())), batches);
             }
         }
+    }
+
+    private String parentRoomIdIfTopic(String roomId) {
+        var rows = db.queryForList("SELECT parent_room_id FROM room WHERE id=? AND room_type='TOPIC'", String.class, roomId);
+        return rows.isEmpty() ? null : rows.getFirst();
     }
 
     private void changed(Map<String, Object> task, String status) {

@@ -158,7 +158,7 @@ class BotToBotContextAndObservabilityTest {
         downstream.put("failure_summary", "宿主当前房间排队已满，请稍后重试");
         downstream.put("accepted_at", null);
 
-        when(db.queryForList(contains("FROM bot_task t JOIN room r ON r.id=t.room_id WHERE t.delivery_id=?"),
+        when(db.queryForList(contains("WHERE t.delivery_id=?"),
                 eq("del_down"))).thenReturn(List.of(downstream));
         when(db.queryForObject(contains("SELECT EXISTS"), eq(Boolean.class), any(Object[].class)))
                 .thenReturn(true);
@@ -230,10 +230,10 @@ class BotToBotContextAndObservabilityTest {
         downstream.put("state_version", 2L);
         downstream.put("accepted_at", Timestamp.from(now));
 
-        // 1. Root human with join_after_seq=0 < message_seq=20 reads downstream task status via batched status().
+        // 1. Root human reads downstream task status via batched status() without join_after_seq truncation.
         stubReadAccess(db, "u_root", "r_grp", 0L, 25L, now);
         when(db.queryForList(contains("WHERE t.room_id=? AND t.message_id IN"),
-                eq("r_grp"), eq("m_bot_a"), eq(BigInteger.ZERO), eq("u_root"), eq("u_root")))
+                eq("r_grp"), eq("m_bot_a"), eq("u_root"), eq("u_root")))
                 .thenReturn(List.of(downstream));
 
         var statusResp = tasks.status("r_grp", json.valueToTree(fields("messageIds", List.of("m_bot_a"))), reqRoot);
@@ -242,10 +242,10 @@ class BotToBotContextAndObservabilityTest {
         assertThat(items.getFirst().get("targetBotId")).isEqualTo("bot_b");
         assertThat(items.getFirst().get("state")).isEqualTo("RUNNING");
 
-        // 2. Root human who rejoined with join_after_seq=20 >= message_seq=20 cannot see earlier downstream task.
-        stubReadAccess(db, "u_root", "r_grp", 20L, 25L, now);
+        // 2. When SQL returns empty (e.g. member_epoch changed after rejoin), earlier task is not returned.
+        stubReadAccess(db, "u_root", "r_grp", 0L, 25L, now);
         when(db.queryForList(contains("WHERE t.room_id=? AND t.message_id IN"),
-                eq("r_grp"), eq("m_bot_a"), eq(BigInteger.valueOf(20)), eq("u_root"), eq("u_root")))
+                eq("r_grp"), eq("m_bot_a"), eq("u_root"), eq("u_root")))
                 .thenReturn(List.of());
         var rejoinedResp = tasks.status("r_grp", json.valueToTree(fields("messageIds", List.of("m_bot_a"))), reqRoot);
         assertThat((List<?>) rejoinedResp.get("items")).isEmpty();

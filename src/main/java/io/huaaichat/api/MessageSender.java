@@ -74,7 +74,9 @@ class MessageSender {
         Instant now = Instant.now();
         SentMessage sent = buildMessage(command, seq, List.of(), Timestamp.from(now), HumanSession.time(now));
         window.write(command.roomId(), seq, sent.message(), command.sourceRunId());
-        boolean published = window.publish(command.roomId(), sent.message(), command.sourceRunId(), command.hasTasks());
+        boolean published = command.parentRoomId() == null
+                ? window.publish(command.roomId(), sent.message(), command.sourceRunId(), command.hasTasks())
+                : window.publish(command.roomId(), command.parentRoomId(), sent.message(), command.sourceRunId(), command.hasTasks());
         if (!published) {
             window.deleteSlot(command.roomId(), seq);
             if (onDeliveryFailure != null) {
@@ -108,7 +110,11 @@ class MessageSender {
         if (beforeStage != null) {
             beforeStage.accept(sent);
         }
-        window.stage(command.roomId(), seq, sent.message(), command.sourceRunId(), command.hasTasks());
+        if (command.parentRoomId() == null) {
+            window.stage(command.roomId(), seq, sent.message(), command.sourceRunId(), command.hasTasks());
+        } else {
+            window.stage(command.roomId(), command.parentRoomId(), seq, sent.message(), command.sourceRunId(), command.hasTasks());
+        }
         return sent;
     }
 
