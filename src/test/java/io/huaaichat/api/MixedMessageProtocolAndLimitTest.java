@@ -224,7 +224,7 @@ class MixedMessageProtocolAndLimitTest {
         pendingTask.put("trigger_member_epoch", BigInteger.ONE);
         pendingTask.put("expected_connection_epoch", "ce_1");
         pendingTask.put("handover_deadline", Timestamp.from(Instant.parse("2026-12-25T12:00:00Z")));
-        when(db.queryForList(contains("FROM bot_task t JOIN room r"), eq("m_8"))).thenReturn(List.of(pendingTask));
+        when(db.queryForList(contains("FROM bot_task t"), eq("m_8"))).thenReturn(List.of(pendingTask));
         when(db.queryForList(eq("SELECT * FROM bot WHERE bot_id=?"), eq("bot_1"))).thenReturn(List.of(
                 fields("bot_id", "bot_1", "host_id", "h_1", "owner_id", "u_owner", "framework_id", "oar",
                         "model_id", null, "reasoning_effort", null, "persona", null,

@@ -62,6 +62,8 @@ class BotContextAssemblerTest {
         when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(trigger1052, redis1051, redis1050));
 
         // MySQL returns duplicate 1050 + older archived 50 & 49 (49 sent by deleted/disabled bot_old).
+        when(db.queryForObject(contains("SELECT MIN(seq)"), eq(Object.class), eq("r_grp"), any(Timestamp.class)))
+                .thenReturn(BigInteger.ONE);
         when(db.queryForList(contains("FROM chat_message"), eq("r_grp"), any(), any(), anyInt())).thenReturn(List.of(
                 dbTextRow("m_1050", 1050, "bot_1", "BOT", "my own reply", null),
                 dbTextRow("m_50", 50, "u_bob", "HUMAN", "@alice check this", null),
@@ -155,6 +157,8 @@ class BotContextAssemblerTest {
         when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(
                 textNode("m_551", 551, "u_alice", "HUMAN", "go", null)
         ));
+        when(db.queryForObject(contains("SELECT MIN(seq)"), eq(Object.class), eq("r_grp"), any(Timestamp.class)))
+                .thenReturn(BigInteger.ONE);
         when(db.queryForList(contains("FROM chat_message"), eq("r_grp"), any(), any(), anyInt())).thenAnswer(inv -> {
             BigInteger before = (BigInteger) inv.getArgument(2);
             int limit = inv.getArgument(4);
@@ -177,29 +181,31 @@ class BotContextAssemblerTest {
 
     @SuppressWarnings("unchecked")
     @Test
-    void coldSessionIncludesSelfWarmSessionSkipsSelfAndJoinAfterSeqCannotBeBypassed() {
-        // Bot joined at join_after_seq = 50. Trigger is seq 54 replying to pre-join m_40 (seq 40).
-        setupGroupTask("del_1", "r_grp", "bot_1", "u_alice", "m_54", 54, 2, 50, "隔离群");
+    void coldSessionIncludesSelfWarmSessionSkipsSelfAnd7dWindowCannotBeBypassed() {
+        // 7-day covering index starts at seq 51 (windowMinSeq = 51 -> floor = 50). Trigger is seq 54 replying to >7d m_40 (seq 40).
+        setupGroupTask("del_1", "r_grp", "bot_1", "u_alice", "m_54", 54, 2, 0, "隔离群");
+        when(db.queryForObject(contains("SELECT MIN(seq)"), eq(Object.class), eq("r_grp"), any(Timestamp.class)))
+                .thenReturn(BigInteger.valueOf(51));
         when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(
                 textNode("m_54", 54, "u_alice", "HUMAN", "question", "m_40"),
                 textNode("m_53", 53, "u_bob", "HUMAN", "human msg", null),
                 textNode("m_52", 52, "bot_1", "BOT", "bot previous msg", null),
-                textNode("m_51", 51, "u_bob", "HUMAN", "after join msg", null)
+                textNode("m_51", 51, "u_bob", "HUMAN", "after 7d cutoff msg", null)
         ));
-        // Pre-join quote m_40 is NOT returned when SQL enforces seq > join_after_seq (50).
-        when(db.queryForList(contains("WHERE room_id = ? AND id = ? AND seq > ? AND seq < ?"),
-                eq("r_grp"), eq("m_40"), eq(BigInteger.valueOf(50)), eq(BigInteger.valueOf(54))))
+        // >7d quote m_40 is NOT returned when SQL enforces committed_at >= cutoff.
+        when(db.queryForList(contains("WHERE room_id = ? AND id = ? AND seq < ? AND committed_at >= ?"),
+                eq("r_grp"), eq("m_40"), eq(BigInteger.valueOf(54)), any(Timestamp.class)))
                 .thenReturn(List.of());
         stubSimpleNames("bot_1", "u_alice", "u_bob");
 
-        // 1. Cold session (afterSeq = 0): effectiveAfterSeq = 50, includes bot_1 (seq 52), pre-join quote is null.
+        // 1. Cold session (afterSeq = 0): effectiveAfterSeq = 50, includes bot_1 (seq 52), expired >7d quote is null.
         var cold = assembler.context("del_1", "0", request);
         assertThat(cold.get("effectiveAfterSeq")).isEqualTo("50");
         assertThat(cold.get("quotedMessage")).isNull();
         var coldCtx = (List<Map<String, Object>>) cold.get("contextMessages");
         assertThat(coldCtx).extracting(m -> m.get("seq")).containsExactly("51", "52", "53");
 
-        // 2. Warm session attempting to bypass join_after_seq with afterSeq = 10:
+        // 2. Warm session attempting to bypass 7d floor with afterSeq = 10:
         //    effectiveAfterSeq stays 50, AND afterSeq > 0 skips bot_1 (seq 52).
         var warmBypass = assembler.context("del_1", "10", request);
         assertThat(warmBypass.get("effectiveAfterSeq")).isEqualTo("50");
@@ -278,8 +284,8 @@ class BotContextAssemblerTest {
         when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(trigger10b, msg9b));
         String hugeQuote = "Q".repeat(500);
         when(db.queryForList(contains("ORDER BY seq DESC"), eq("r_grp"), any(), any(), anyInt())).thenReturn(List.of());
-        when(db.queryForList(contains("WHERE room_id = ? AND id = ? AND seq > ? AND seq < ?"),
-                eq("r_grp"), eq("m_5"), eq(BigInteger.ZERO), eq(BigInteger.TEN)))
+        when(db.queryForList(contains("WHERE room_id = ? AND id = ? AND seq < ? AND committed_at >= ?"),
+                eq("r_grp"), eq("m_5"), eq(BigInteger.TEN), any(Timestamp.class)))
                 .thenReturn(List.of(dbTextRow("m_5", 5, "u_bob", "HUMAN", hugeQuote, "m_1")));
         stubSimpleNames("bot_1", "u_alice", "u_bob");
 
@@ -343,7 +349,7 @@ class BotContextAssemblerTest {
         directTask.put("room_type", "DIRECT");
         directTask.put("target_member_epoch", BigInteger.ONE);
 
-        when(db.queryForList(contains("FROM bot_task t JOIN room r"), eq("m_100")))
+        when(db.queryForList(contains("FROM bot_task t"), eq("m_100")))
                 .thenReturn(List.of(groupTask, directTask));
         when(db.queryForList(eq("SELECT * FROM bot WHERE bot_id=?"), eq("bot_1"))).thenReturn(List.of(
                 fields("bot_id", "bot_1", "host_id", "h_1", "owner_id", "u_owner", "framework_id", "claude",

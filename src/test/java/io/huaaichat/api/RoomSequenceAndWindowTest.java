@@ -183,7 +183,7 @@ class RoomSequenceAndWindowTest {
 
         groups.decide("ri_1", json.valueToTree(fields("decision", "accept")), req);
         verify(db).update(contains("INSERT INTO room_member(room_id,user_id,role,join_after_seq,read_seq"),
-                eq("r_1"), eq("u_1"), eq("MEMBER"), eq("25"), eq("25"));
+                eq("r_1"), eq("u_1"), eq("MEMBER"), eq("25"));
 
         // 5. Send inReplyTo & idempotent replay see seq=25 (above stale DB last_seq=10).
         clearInvocations(window);

@@ -170,19 +170,59 @@ class DirectRoomsController {
             pageArgs.addAll(List.of(pinned, pinned, updated, updated, identifier(parts[2])));
         }
         pageArgs.add(limit + 1);
-        var rows = db.queryForList("""
-                SELECT r.id,r.updated_at,r.room_type,r.name,r.avatar_url,r.owner_id,r.all_muted,r.membership_version,r.last_seq,
-                  me.role,me.speak_muted_until,me.member_epoch,me.read_seq,
-                  me.join_after_seq,me.pinned,me.muted,UTC_TIMESTAMP(3) AS db_now,peer.user_id AS peer_id,
-                  IF(f.pair_low_id=me.user_id,f.low_remark,f.high_remark) AS remark
-                FROM room r JOIN room_member me ON me.room_id=r.id AND me.user_id=? AND me.active=1
-                LEFT JOIN room_member peer ON r.room_type='DIRECT' AND peer.room_id=r.id AND peer.user_id<>me.user_id AND peer.active=1
-                LEFT JOIN friendship f ON f.pair_low_id=LEAST(me.user_id,peer.user_id)
-                  AND f.pair_high_id=GREATEST(me.user_id,peer.user_id)
-                WHERE r.dissolved_at IS NULL AND (r.room_type='GROUP' OR (peer.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
-                  (b.blocker_id=me.user_id AND b.blocked_id=peer.user_id) OR
-                  (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id))))
-                """ + filter + " ORDER BY me.pinned DESC,r.updated_at DESC,r.id ASC LIMIT ?",
+        String sql = includeHumanDetails
+                ? """
+                  SELECT r.id,r.updated_at,r.room_type,r.name,r.avatar_url,r.owner_id,r.all_muted,r.membership_version,r.last_seq,
+                    me.role,me.speak_muted_until,me.member_epoch,me.read_seq,
+                    me.join_after_seq,me.pinned,me.muted,UTC_TIMESTAMP(3) AS db_now,peer.user_id AS peer_id,
+                    IF(f.pair_low_id=me.user_id,f.low_remark,f.high_remark) AS remark,
+                    EXISTS (
+                      SELECT 1 FROM room t
+                      JOIN room_member tm ON tm.room_id=t.id
+                      WHERE t.parent_room_id=r.id AND t.room_type='TOPIC' AND t.dissolved_at IS NULL
+                        AND tm.user_id=me.user_id AND tm.active=1 AND tm.last_mention_seq>tm.read_seq
+                    ) AS has_topic_unread_mention
+                  FROM room r JOIN room_member me ON me.room_id=r.id AND me.user_id=? AND me.active=1
+                  LEFT JOIN room_member peer ON r.room_type='DIRECT' AND peer.room_id=r.id AND peer.user_id<>me.user_id AND peer.active=1
+                  LEFT JOIN friendship f ON f.pair_low_id=LEAST(me.user_id,peer.user_id)
+                    AND f.pair_high_id=GREATEST(me.user_id,peer.user_id)
+                  WHERE r.dissolved_at IS NULL AND (r.room_type='GROUP' OR (r.room_type='DIRECT' AND peer.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                    (b.blocker_id=me.user_id AND b.blocked_id=peer.user_id) OR
+                    (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id))))
+                  """
+                : """
+                  SELECT r.id,r.updated_at,r.room_type,r.parent_room_id,r.name,r.avatar_url,
+                    CASE WHEN r.room_type='TOPIC' THEN parent.owner_id ELSE r.owner_id END AS owner_id,
+                    CASE WHEN r.room_type='TOPIC' THEN COALESCE(parent.all_muted,0) ELSE r.all_muted END AS all_muted,
+                    r.membership_version,r.last_seq,
+                    parent.room_type AS parent_room_type,
+                    CASE WHEN r.room_type='TOPIC' AND parent.room_type='GROUP' THEN pm.role ELSE me.role END AS role,
+                    CASE WHEN r.room_type='TOPIC' AND parent.room_type='GROUP' THEN pm.speak_muted_until ELSE me.speak_muted_until END AS speak_muted_until,
+                    me.member_epoch,me.read_seq,me.join_after_seq,me.pinned,me.muted,
+                    UTC_TIMESTAMP(3) AS db_now,peer.user_id AS peer_id,
+                    NULL AS remark
+                  FROM room r JOIN room_member me ON me.room_id=r.id AND me.user_id=? AND me.active=1
+                  LEFT JOIN room parent ON r.room_type='TOPIC' AND parent.id=r.parent_room_id AND parent.dissolved_at IS NULL
+                  LEFT JOIN room_member pm ON r.room_type='TOPIC' AND parent.room_type='GROUP'
+                    AND pm.room_id=parent.id AND pm.user_id=me.user_id AND pm.active=1
+                  LEFT JOIN room_member peer ON (
+                    (r.room_type='DIRECT' AND peer.room_id=r.id)
+                    OR (r.room_type='TOPIC' AND parent.room_type='DIRECT' AND peer.room_id=parent.id)
+                  ) AND peer.user_id<>me.user_id AND peer.active=1
+                  WHERE r.dissolved_at IS NULL AND (
+                    r.room_type='GROUP'
+                    OR (r.room_type='DIRECT' AND peer.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                      (b.blocker_id=me.user_id AND b.blocked_id=peer.user_id) OR
+                      (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id)))
+                    OR (r.room_type='TOPIC' AND parent.id IS NOT NULL AND (
+                      (parent.room_type='GROUP' AND pm.user_id IS NOT NULL)
+                      OR (parent.room_type='DIRECT' AND peer.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_block b WHERE
+                        (b.blocker_id=me.user_id AND b.blocked_id=peer.user_id) OR
+                        (b.blocked_id=me.user_id AND b.blocker_id=peer.user_id)))
+                    ))
+                  )
+                  """;
+        var rows = db.queryForList(sql + filter + " ORDER BY me.pinned DESC,r.updated_at DESC,r.id ASC LIMIT ?",
                 pageArgs.toArray());
         var page = rows.subList(0, Math.min(limit, rows.size()));
         var roomIds = new ArrayList<String>(page.size());
@@ -196,7 +236,7 @@ class DirectRoomsController {
         var summaries = window.readSummaries(actor, page.stream().map(row -> {
             String roomId = (String) row.get("id");
             BigInteger readSeq = includeHumanDetails ? sequence(row.get("read_seq").toString()) : effectiveLastSeqs.get(roomId);
-            return new MessageWindow.SummaryRange(roomId, sequence(row.get("join_after_seq").toString()),
+            return new MessageWindow.SummaryRange(roomId, BigInteger.ZERO,
                     effectiveLastSeqs.get(roomId), readSeq, effectivePreviewLimit);
         }).toList());
         var items = page.stream().map(row -> {
@@ -204,10 +244,18 @@ class DirectRoomsController {
             var roomLast = effectiveLastSeqs.get(room);
             var summary = summaries.getOrDefault(room, MessageWindow.RoomSummary.EMPTY);
             var preview = summary.previewMessage() == null ? null : RoomHistoryReader.projectForActor(summary.previewMessage(), actor);
-            var item = fields("roomId", room, "roomType", row.get("room_type"), "peerUserId", row.get("peer_id"),
+            String roomType = (String) row.get("room_type");
+            boolean isTopic = "TOPIC".equals(roomType);
+            String parentRoomType = isTopic ? (String) row.get("parent_room_type") : null;
+            var item = fields("roomId", room, "roomType", roomType, "peerUserId", row.get("peer_id"),
                     "updatedAt", time(row.get("updated_at")), "memberEpoch", row.get("member_epoch").toString(),
                     "membershipVersion", row.get("membership_version").toString(),
                     "roomLastSeq", roomLast.toString());
+            if (isTopic) {
+                item.put("parentRoomId", row.get("parent_room_id"));
+                item.put("parentRoomType", parentRoomType);
+                item.put("name", row.get("name"));
+            }
             if (includeHumanDetails) {
                 item.put("readSeq", row.get("read_seq").toString());
                 item.put("pinned", bool(row.get("pinned")));
@@ -215,12 +263,18 @@ class DirectRoomsController {
                 item.put("remark", row.get("remark"));
                 item.put("previewMessage", preview);
                 item.put("visibleUnreadCount", summary.visibleUnreadCount());
+                item.put("hasTopicUnreadMention", bool(row.get("has_topic_unread_mention")));
             } else {
                 item.put("previewMessage", preview);
             }
-            if ("GROUP".equals(row.get("room_type"))) {
+            if ("GROUP".equals(roomType)) {
                 item.put("name", row.get("name"));
                 item.put("avatarUrl", row.get("avatar_url"));
+                item.put("ownerId", row.get("owner_id"));
+                item.put("myRole", row.get("role"));
+                item.put("allMuted", bool(row.get("all_muted")));
+                item.put("mySpeakMutedUntil", activeMuteUntil(row.get("speak_muted_until"), row.get("db_now")));
+            } else if (isTopic && "GROUP".equals(parentRoomType)) {
                 item.put("ownerId", row.get("owner_id"));
                 item.put("myRole", row.get("role"));
                 item.put("allMuted", bool(row.get("all_muted")));
@@ -242,6 +296,9 @@ class DirectRoomsController {
         var session = sessions.require(request);
         String actor = session.userId();
         RoomAccess access = access(identifier(room), actor, false);
+        if (access.isTopic()) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
         requireEpoch(input, access);
         Boolean pinned = preference(input, "pinned");
         Boolean muted = preference(input, "muted");
@@ -276,7 +333,7 @@ class DirectRoomsController {
                 "roomLastSeq", access.last().toString(), "readSeq", access.read().toString(),
                 "historyStartSeq", page.historyStartSeq(),
                 "messages", page.messages(),
-                "activeRuns", tasks == null ? List.of() : tasks.activeRuns(page.roomId(), access.joinAfter()),
+                "activeRuns", tasks == null ? List.of() : tasks.activeRuns(page.roomId(), BigInteger.ZERO),
                 "hasMore", page.hasMore());
     }
 
@@ -288,7 +345,7 @@ class DirectRoomsController {
         RoomAccess access = access(identifier(room), actor, false);
         requireEpoch(input, access);
         BigInteger read = sequence(text(input, "throughSeq", 20, true)).min(access.last())
-                .max(access.joinAfter()).max(access.read());
+                .max(access.read());
         if (read.compareTo(access.read()) > 0) {
             db.update("UPDATE room_member SET read_seq=?,updated_at=UTC_TIMESTAMP(3) WHERE room_id=? AND user_id=?",
                     read, room, actor);
@@ -471,13 +528,15 @@ class DirectRoomsController {
             if (access.peer() != null && !pending.mentions().isEmpty()) throw problem(400, "INVALID_ARGUMENT");
             validateReplyTarget(room, access, pending.reply);
             validateMentions(room, pending.mentions);
-            var command = SendCommand.transientText(room, actor, "HUMAN", epoch, pending.text(),
+            String parentRoomId = access.isTopic() ? access.governanceRoomId() : null;
+            var command = SendCommand.transientText(room, parentRoomId, actor, "HUMAN", epoch, pending.text(),
                     pending.mentions(), pending.reply, clientId, access.last());
             var sent = sender.commitTransient(command, () -> {
                 committedOrCleaned.set(true);
                 receipts.deleteKey(claim);
             });
             committedOrCleaned.set(true);
+            recordTopicMentions(db, access, actor, pending.mentions(), sent.seq());
             try {
                 receipts.complete(claim, room, epoch.toString(), sent.messageId(), sent.seq().toString(), sent.committedAtIso());
             } catch (RuntimeException failure) {
@@ -562,11 +621,13 @@ class DirectRoomsController {
             tasks.ensureNoInFlightLegacy(room, actor, epoch, targets);
         }
         // Synchronizations run in registration order: finalize the receipt before staging/publishing.
-        var command = SendCommand.transactional(room, actor, "HUMAN", epoch, pending.text(), staged,
+        String parentRoomId = access.isTopic() ? access.governanceRoomId() : null;
+        var command = SendCommand.transactional(room, parentRoomId, actor, "HUMAN", epoch, pending.text(), staged,
                 pending.mentions(), pending.reply, clientId, null, access.botPeer(), access.last());
         var sent = sender.commitInTransaction(command,
                 committed -> receipts.onCommit(existingClaim, room, epoch.toString(),
                         committed.messageId(), committed.seq().toString(), committed.committedAtIso()));
+        recordTopicMentions(db, access, actor, pending.mentions(), sent.seq());
         if (tasks != null && !targets.isEmpty()) {
             tasks.enqueue(room, actor, epoch, sent.messageId(), sent.seq(), targets, clientId,
                     pending.digest, sent.committedAt());
@@ -575,23 +636,53 @@ class DirectRoomsController {
                 sent.committedAtIso(), sent.message(), actor));
     }
 
+    static void recordTopicMentions(JdbcTemplate db, RoomAccess access, String senderId,
+                                    List<String> mentions, BigInteger seq) {
+        if (access == null || !access.isTopic() || !access.isGroupScoped()
+                || mentions == null || mentions.isEmpty() || seq == null) {
+            return;
+        }
+        List<String> targets = mentions.stream()
+                .filter(id -> id != null && !id.equals(senderId))
+                .distinct()
+                .toList();
+        if (targets.isEmpty()) {
+            return;
+        }
+        String placeholders = String.join(",", Collections.nCopies(targets.size(), "?"));
+        var args = new ArrayList<Object>(targets.size() + 2);
+        args.add(seq);
+        args.add(access.roomId());
+        args.addAll(targets);
+        db.update("""
+                UPDATE room_member
+                SET last_mention_seq = GREATEST(last_mention_seq, ?), updated_at = UTC_TIMESTAMP(3)
+                WHERE room_id = ? AND active = 1 AND user_id IN (""" + placeholders + ")",
+                args.toArray());
+    }
+
     void validateReplyTarget(String room, RoomAccess access, String reply) {
         if (reply == null) return;
+        Instant cutoff = historyReader.historyCutoff();
         var archived = db.queryForList("""
-                SELECT seq FROM chat_message WHERE id=? AND room_id=?
-                """, BigInteger.class, reply, room);
+                SELECT seq, committed_at FROM chat_message WHERE id=? AND room_id=?
+                """, reply, room);
         if (!archived.isEmpty()) {
-            BigInteger seq = archived.getFirst();
-            if (seq != null && seq.compareTo(access.joinAfter()) > 0 && seq.compareTo(access.last()) <= 0) {
+            var row = archived.getFirst();
+            Object rawSeq = row.get("seq");
+            BigInteger seq = rawSeq == null ? null : sequence(rawSeq.toString());
+            Instant committedAt = toUtcInstant(row.get("committed_at"));
+            if (seq != null && seq.compareTo(BigInteger.ZERO) > 0 && seq.compareTo(access.last()) <= 0
+                    && (committedAt == null || !committedAt.isBefore(cutoff))) {
                 return;
             }
             throw problem(400, "INVALID_ARGUMENT");
         }
-        boolean inWindow = window.read(new MessageWindow.Range(room, access.joinAfter(), access.last(), 0)).stream()
+        boolean inWindow = window.read(new MessageWindow.Range(room, BigInteger.ZERO, access.last(), 0)).stream()
                 .anyMatch(m -> {
                     if (!reply.equals(m.path("messageId").asText())) return false;
                     BigInteger seq = sequence(m.path("seq").asText());
-                    return seq.compareTo(access.joinAfter()) > 0 && seq.compareTo(access.last()) <= 0;
+                    return seq.compareTo(BigInteger.ZERO) > 0 && seq.compareTo(access.last()) <= 0;
                 });
         if (!inWindow) {
             throw problem(400, "INVALID_ARGUMENT");
@@ -607,12 +698,18 @@ class DirectRoomsController {
         List<String> botTargets = new ArrayList<>();
         for (String mentioned : mentions) {
             var rows = db.queryForList("""
-                    SELECT a.account_type,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now
+                    SELECT a.account_type,
+                      CASE WHEN r.room_type='TOPIC' THEN pm.speak_muted_until ELSE m.speak_muted_until END AS speak_muted_until,
+                      UTC_TIMESTAMP(3) AS db_now
                     FROM room_member m
-                    JOIN room r ON r.id=m.room_id AND r.room_type='GROUP' AND r.dissolved_at IS NULL
+                    JOIN room r ON r.id=m.room_id AND r.dissolved_at IS NULL
+                    LEFT JOIN room parent ON r.room_type='TOPIC' AND parent.id=r.parent_room_id AND parent.dissolved_at IS NULL
+                    LEFT JOIN room_member pm ON r.room_type='TOPIC' AND parent.room_type='GROUP'
+                      AND pm.room_id=parent.id AND pm.user_id=m.user_id AND pm.active=1
                     JOIN account a ON a.id=m.user_id AND a.status='ACTIVE'
                     LEFT JOIN bot i ON i.bot_id=a.id AND i.enabled=1 AND i.deleted_at IS NULL
                     WHERE m.room_id=? AND m.user_id=? AND m.active=1
+                    AND (r.room_type='GROUP' OR (r.room_type='TOPIC' AND parent.room_type='GROUP' AND pm.user_id IS NOT NULL))
                     AND (a.account_type='HUMAN' OR i.bot_id IS NOT NULL)
                     """, room, mentioned);
             if (rows.isEmpty()) {
@@ -645,7 +742,7 @@ class DirectRoomsController {
     private ResponseEntity<?> replay(String room, String actor, RoomAccess access, String clientId,
                                      String messageId, String seq, String committedAt) {
         var number = sequence(seq);
-        var range = new MessageWindow.Range(room, number.subtract(BigInteger.ONE).max(access.joinAfter()),
+        var range = new MessageWindow.Range(room, number.subtract(BigInteger.ONE).max(BigInteger.ZERO),
                 number.min(access.last()), 1);
         var original = window.read(range).stream().filter(m -> messageId.equals(m.path("messageId").asText())
                 && actor.equals(m.path("senderId").asText())).findFirst().orElse(null);

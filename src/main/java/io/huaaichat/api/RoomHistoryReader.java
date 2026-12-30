@@ -9,6 +9,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import java.math.BigInteger;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -21,29 +25,67 @@ import static io.huaaichat.api.ChatApi.*;
 
 /**
  * Unified room message history reader serving both human (DirectRoomsController) and Bot
- * (HostBotCapabilityController) queries with authoritative message projection.
+ * (HostBotCapabilityController) queries with authoritative message projection and a unified 7-day online window.
  */
 @Component
 @ConditionalOnRole(AichatRole.CORE)
 class RoomHistoryReader {
+    static final Duration HISTORY_WINDOW = Duration.ofDays(7);
+
     private final JdbcTemplate db;
     private final Outbox outbox;
     private final MessageWindow window;
     private final RoomSequence roomSequence;
     private final RoomAccessPolicy accessPolicy;
+    private final Clock clock;
 
     RoomHistoryReader(JdbcTemplate db, Outbox outbox, MessageWindow window, RoomSequence roomSequence) {
-        this(db, outbox, window, roomSequence, null);
+        this(db, outbox, window, roomSequence, null, Clock.systemUTC());
     }
 
     @Autowired
     RoomHistoryReader(JdbcTemplate db, Outbox outbox, MessageWindow window, RoomSequence roomSequence,
                       RoomAccessPolicy accessPolicy) {
+        this(db, outbox, window, roomSequence, accessPolicy, Clock.systemUTC());
+    }
+
+    RoomHistoryReader(JdbcTemplate db, Outbox outbox, MessageWindow window, RoomSequence roomSequence,
+                      RoomAccessPolicy accessPolicy, Clock clock) {
         this.db = db;
         this.outbox = outbox;
         this.window = window;
         this.roomSequence = roomSequence;
         this.accessPolicy = accessPolicy;
+        this.clock = clock != null ? clock : Clock.systemUTC();
+    }
+
+    Instant historyCutoff() {
+        return cutoffInstant(clock);
+    }
+
+    Timestamp historyCutoffTimestamp() {
+        return Timestamp.from(historyCutoff());
+    }
+
+    static Instant cutoffInstant(Clock clock) {
+        return (clock != null ? clock : Clock.systemUTC()).instant().minus(HISTORY_WINDOW);
+    }
+
+    static Timestamp cutoffTimestamp(Clock clock) {
+        return Timestamp.from(cutoffInstant(clock));
+    }
+
+    BigInteger windowMinSeq(String roomId) {
+        return windowMinSeq(db, roomId, historyCutoffTimestamp());
+    }
+
+    static BigInteger windowMinSeq(JdbcTemplate db, String roomId, Timestamp cutoff) {
+        Object raw = db.queryForObject("""
+                SELECT MIN(seq)
+                FROM chat_message
+                WHERE room_id = ? AND committed_at >= ?
+                """, Object.class, roomId, cutoff);
+        return raw == null ? null : sequence(raw.toString());
     }
 
     private RoomAccess access(String roomId, String actor) {
@@ -65,18 +107,21 @@ class RoomHistoryReader {
         BigInteger upper = beforeSeq == null || beforeSeq.isEmpty()
                 ? access.last()
                 : access.last().min(sequence(beforeSeq).subtract(BigInteger.ONE));
-        var redisRows = window.read(new MessageWindow.Range(roomId, access.joinAfter(), upper, limit + 1));
-        boolean coveredToJoinAfter = upper.compareTo(access.joinAfter()) <= 0
-                || isContiguousDownTo(redisRows, upper, access.joinAfter().add(BigInteger.ONE));
+        var redisRows = window.read(new MessageWindow.Range(roomId, BigInteger.ZERO, upper, limit + 1));
+        boolean coveredToStart = upper.compareTo(BigInteger.ZERO) <= 0
+                || isContiguousDownTo(redisRows, upper, BigInteger.ONE);
         boolean fellBackToDb = false;
         List<ObjectNode> combined = redisRows;
-        if (redisRows.size() < limit + 1 && !coveredToJoinAfter) {
+        if (redisRows.size() < limit + 1 && !coveredToStart) {
             BigInteger dbBeforeSeq = upper.add(BigInteger.ONE);
-            if (dbBeforeSeq.compareTo(access.joinAfter().add(BigInteger.ONE)) > 0) {
+            if (dbBeforeSeq.compareTo(BigInteger.ONE) > 0) {
                 fellBackToDb = true;
-                var dbRows = loadArchivedBefore(roomId, access.joinAfter(), dbBeforeSeq, limit + 1);
-                if (!dbRows.isEmpty()) {
-                    combined = mergeNewestFirst(redisRows, dbRows);
+                BigInteger minSeq = windowMinSeq(roomId);
+                if (minSeq != null && dbBeforeSeq.compareTo(minSeq) > 0) {
+                    var dbRows = loadArchivedBefore(roomId, minSeq, dbBeforeSeq, limit + 1);
+                    if (!dbRows.isEmpty()) {
+                        combined = mergeNewestFirst(redisRows, dbRows);
+                    }
                 }
             }
         }
@@ -92,13 +137,19 @@ class RoomHistoryReader {
         String roomId = identifier(room);
         BigInteger requestedAfter = sequence(afterSeq);
         RoomAccess access = access(roomId, actor);
-        BigInteger effectiveAfter = requestedAfter.max(access.joinAfter());
-        if (effectiveAfter.compareTo(access.last()) >= 0) {
+        if (requestedAfter.compareTo(access.last()) >= 0) {
             return new AfterPage(roomId, access, List.of(), false, null);
         }
-        var dbRows = loadArchivedAfter(roomId, effectiveAfter, access.last(), limit + 1);
-        var redisRows = window.read(new MessageWindow.Range(roomId, effectiveAfter, access.last(), 0));
-        var merged = mergeOldestFirst(redisRows, dbRows, effectiveAfter, access.last());
+        BigInteger minSeq = windowMinSeq(roomId);
+        List<ObjectNode> dbRows = List.of();
+        if (minSeq != null) {
+            BigInteger effectiveMinInclusive = requestedAfter.add(BigInteger.ONE).max(minSeq);
+            if (effectiveMinInclusive.compareTo(access.last()) <= 0) {
+                dbRows = loadArchivedAfter(roomId, effectiveMinInclusive, access.last(), limit + 1);
+            }
+        }
+        var redisRows = window.read(new MessageWindow.Range(roomId, requestedAfter, access.last(), 0));
+        var merged = mergeOldestFirst(redisRows, dbRows, requestedAfter, access.last());
         boolean more = merged.size() > limit;
         int count = Math.min(limit, merged.size());
         var messages = new ArrayList<ObjectNode>(count);
@@ -115,9 +166,10 @@ class RoomHistoryReader {
         String roomId = identifier(room);
         String msgId = identifier(messageId);
         RoomAccess access = access(roomId, actor);
-        if (access.last().compareTo(access.joinAfter()) <= 0) {
+        if (access.last().compareTo(BigInteger.ZERO) <= 0) {
             return null;
         }
+        Instant cutoff = historyCutoff();
         var dbRows = db.queryForList("""
                 SELECT id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
                   in_reply_to,source_run_id,client_message_id,committed_at
@@ -127,16 +179,19 @@ class RoomHistoryReader {
         if (!dbRows.isEmpty()) {
             var row = dbRows.getFirst();
             BigInteger seq = sequence(row.get("seq").toString());
-            if (seq.compareTo(access.joinAfter()) > 0 && seq.compareTo(access.last()) <= 0) {
+            Instant committedAt = RoomAccessPolicy.toUtcInstant(row.get("committed_at"));
+            if (seq.compareTo(BigInteger.ZERO) > 0
+                    && seq.compareTo(access.last()) <= 0
+                    && (committedAt == null || !committedAt.isBefore(cutoff))) {
                 return projectForActor(toMessageNode(row), actor);
             }
             return null;
         }
-        var redisRows = window.read(new MessageWindow.Range(roomId, access.joinAfter(), access.last(), 0));
+        var redisRows = window.read(new MessageWindow.Range(roomId, BigInteger.ZERO, access.last(), 0));
         for (var row : redisRows) {
             if (msgId.equals(row.path("messageId").asText())) {
                 BigInteger seq = sequence(row.path("seq").asText());
-                if (seq.compareTo(access.joinAfter()) > 0 && seq.compareTo(access.last()) <= 0) {
+                if (seq.compareTo(BigInteger.ZERO) > 0 && seq.compareTo(access.last()) <= 0) {
                     return projectForActor(row, actor);
                 }
             }
@@ -144,15 +199,15 @@ class RoomHistoryReader {
         return null;
     }
 
-    private List<ObjectNode> loadArchivedBefore(String room, BigInteger joinAfter,
-                                                BigInteger beforeSeq, int needed) {
+    private List<ObjectNode> loadArchivedBefore(String room, BigInteger minSeqInclusive,
+                                                BigInteger beforeSeqExclusive, int needed) {
         var rows = db.queryForList("""
                 SELECT id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
                   in_reply_to,source_run_id,client_message_id,committed_at
                 FROM chat_message
-                WHERE room_id=? AND seq<? AND seq>?
+                WHERE room_id=? AND seq<? AND seq>=?
                 ORDER BY seq DESC LIMIT ?
-                """, room, beforeSeq, joinAfter, needed);
+                """, room, beforeSeqExclusive, minSeqInclusive, needed);
         var out = new ArrayList<ObjectNode>(rows.size());
         for (var row : rows) {
             out.add(toMessageNode(row));
@@ -160,15 +215,15 @@ class RoomHistoryReader {
         return out;
     }
 
-    private List<ObjectNode> loadArchivedAfter(String room, BigInteger effectiveAfter,
+    private List<ObjectNode> loadArchivedAfter(String room, BigInteger minSeqInclusive,
                                                BigInteger upperInclusive, int needed) {
         var rows = db.queryForList("""
                 SELECT id,room_id,seq,sender_id,sender_type,kind,body_json,mentions_json,
                   in_reply_to,source_run_id,client_message_id,committed_at
                 FROM chat_message
-                WHERE room_id=? AND seq>? AND seq<=?
+                WHERE room_id=? AND seq>=? AND seq<=?
                 ORDER BY seq ASC LIMIT ?
-                """, room, effectiveAfter, upperInclusive, needed);
+                """, room, minSeqInclusive, upperInclusive, needed);
         var out = new ArrayList<ObjectNode>(rows.size());
         for (var row : rows) {
             out.add(toMessageNode(row));

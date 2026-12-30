@@ -313,7 +313,7 @@ class HostBotCapabilityControllerTest {
         roomMeta.put("avatar_url", null);
         roomMeta.put("owner_id", "u_owner");
         roomMeta.put("all_muted", 1);
-        when(db.queryForMap("SELECT room_type,name,avatar_url,owner_id,all_muted FROM room WHERE id=?", "r_group"))
+        when(db.queryForMap(contains("FROM room r"), eq("r_group")))
                 .thenReturn(roomMeta);
 
         Map<String, Object> humanMember = accountRow("u_owner", "owner", "Owner", null, "owner bio", "HUMAN");
@@ -351,7 +351,7 @@ class HostBotCapabilityControllerTest {
 
         // Human GET /api/v2/rooms/{room}/members regression: no room meta, no enabled.
         stubAccess("u_owner", "r_group", 0L, 10L, false);
-        when(db.queryForList(contains("FROM room_member m JOIN account a ON a.id=m.user_id\nWHERE"), eq("r_group"), eq(""), eq(101)))
+        when(db.queryForList(contains("WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?"), eq("r_group"), eq(""), eq(101)))
                 .thenReturn(List.of(humanMember, disabledBotMember));
         var humanReq = new MockHttpServletRequest("GET", "/api/v2/rooms/r_group/members");
         when(sessions.require(humanReq)).thenReturn(new HumanSession.Session("s_h", "u_owner", "H5", Instant.MAX, Map.of()));
@@ -375,10 +375,9 @@ class HostBotCapabilityControllerTest {
 
         // Single message lookup: authorized room, missing message -> 404 MESSAGE_NOT_FOUND.
         stubAccess("bot_1", "r_1", 5L, 10L, false);
-        when(window.read(new MessageWindow.Range("r_1", BigInteger.valueOf(5), BigInteger.valueOf(10), 0)))
+        when(window.read(new MessageWindow.Range("r_1", BigInteger.ZERO, BigInteger.valueOf(10), 0)))
                 .thenReturn(List.of());
-        when(db.queryForList(contains("WHERE room_id=? AND id=? AND seq>? AND seq<=?"),
-                eq("r_1"), eq("m_missing"), eq(BigInteger.valueOf(5)), eq(BigInteger.valueOf(10))))
+        when(db.queryForList(contains("WHERE id=? AND room_id=?"), eq("m_missing"), eq("r_1")))
                 .thenReturn(List.of());
         assertProblem(404, "MESSAGE_NOT_FOUND",
                 () -> controller.roomMessageById("bot_1", "r_1", "m_missing", request));
@@ -389,7 +388,7 @@ class HostBotCapabilityControllerTest {
                 .put("committedAt", "2026-12-26T11:00:00.000Z");
         msg.putObject("body").put("text", "found");
         msg.putArray("mentions");
-        when(window.read(new MessageWindow.Range("r_1", BigInteger.valueOf(5), BigInteger.valueOf(10), 0)))
+        when(window.read(new MessageWindow.Range("r_1", BigInteger.ZERO, BigInteger.valueOf(10), 0)))
                 .thenReturn(List.of(msg));
         var found = controller.roomMessageById("bot_1", "r_1", "m_8", request);
         assertThat(found).containsOnlyKeys("message");
@@ -417,12 +416,14 @@ class HostBotCapabilityControllerTest {
         assertProblemWithNoStore(404, "ATTACHMENT_NOT_FOUND",
                 () -> controller.roomAttachmentContent("bot_1", "r_direct", "att_blocked", null, attReq), attReq);
 
-        // 3. seq <= join_after_seq -> 404 ATTACHMENT_NOT_FOUND.
+        // 3. Under unified 7-day history (#645), non-expired BOUND attachment with seq <= legacy join_after_seq is accessible (HEAD 200).
         stubAccess("bot_1", "r_1", 10L, 20L, false);
         when(db.queryForList("SELECT * FROM attachment WHERE id=?", "att_pre_join"))
                 .thenReturn(List.of(attachmentRow("att_pre_join", "r_1", "BOUND", BigInteger.TEN, "a.png", "image/png", 10L, now.plusSeconds(600))));
-        assertProblemWithNoStore(404, "ATTACHMENT_NOT_FOUND",
-                () -> controller.roomAttachmentContent("bot_1", "r_1", "att_pre_join", null, attReq), attReq);
+        attReq.setMethod("HEAD");
+        assertThat(controller.roomAttachmentContent("bot_1", "r_1", "att_pre_join", null, attReq).getStatusCode().value())
+                .isEqualTo(200);
+        attReq.setMethod("GET");
 
         // 4. Cleaned-up DELETED + expired attachment -> MUST still return 410 ATTACHMENT_EXPIRED!
         when(db.queryForList("SELECT * FROM attachment WHERE id=?", "att_deleted_exp"))
@@ -514,7 +515,7 @@ class HostBotCapabilityControllerTest {
         meta.put("avatar_url", null);
         meta.put("owner_id", "u_owner");
         meta.put("all_muted", 0);
-        when(db.queryForMap("SELECT room_type,name,avatar_url,owner_id,all_muted FROM room WHERE id=?", "r_1"))
+        when(db.queryForMap(contains("FROM room r"), eq("r_1")))
                 .thenReturn(meta);
         when(db.queryForList(contains("LEFT JOIN bot b ON b.bot_id=m.user_id"), eq("r_1"), eq(""), eq(101)))
                 .thenReturn(List.of());

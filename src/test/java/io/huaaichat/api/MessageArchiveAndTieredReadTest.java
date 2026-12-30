@@ -265,6 +265,8 @@ class MessageArchiveAndTieredReadTest {
         dbRowBob.put("client_message_id", "cid_bob_secret");
         dbRowBob.put("committed_at", LocalDateTime.of(2026, 12, 24, 10, 0, 0));
 
+        when(db.queryForObject(contains("SELECT MIN(seq)"), eq(Object.class), eq("r_1"), any(java.sql.Timestamp.class)))
+                .thenReturn(BigInteger.ONE);
         when(db.queryForList(contains("FROM chat_message"), any(Object[].class)))
                 .thenReturn(List.of(dbRowHole1004, dbRowBob));
 
@@ -279,7 +281,7 @@ class MessageArchiveAndTieredReadTest {
         assertThat(messages.get(1).path("clientMessageId").asText()).isEqualTo("cid_alice_1004");
         assertThat(messages.get(2).path("messageId").asText()).isEqualTo("m_1005");
 
-        // Verify fallback SQL uses upper+1 (1006), limit+1 (4), and has NO user_block or NOT IN clause.
+        // Verify fallback SQL uses upper+1 (1006), windowMinSeq (1), limit+1 (4), and has NO user_block or NOT IN clause.
         var sqlCaptor = ArgumentCaptor.forClass(String.class);
         var argsCaptor = ArgumentCaptor.forClass(Object[].class);
         verify(db).queryForList(sqlCaptor.capture(), argsCaptor.capture());
@@ -287,7 +289,7 @@ class MessageArchiveAndTieredReadTest {
                 .doesNotContain("user_block")
                 .doesNotContain("NOT IN");
         assertThat(argsCaptor.getValue()).containsExactly(
-                "r_1", BigInteger.valueOf(1006), BigInteger.ZERO, 4);
+                "r_1", BigInteger.valueOf(1006), BigInteger.ONE, 4);
 
         // Now ask with limit=4: m_4 (from Bob) MUST strip Bob's clientMessageId!
         var pageWithBob = direct.messages("r_1", null, 4, req);

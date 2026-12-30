@@ -384,23 +384,32 @@ class HostBotCapabilityController {
                                                                 List<AttachmentService.StagedAttachment> staged,
                                                                 List<String> mentions, String inReplyTo) {
         if (staged.isEmpty()) {
-            return messageSender.commitTransient(SendCommand.transientText(
-                    room, botId, "BOT", stagedAccess.epoch(),
+            String parentRoomId = stagedAccess.isTopic() ? stagedAccess.governanceRoomId() : null;
+            MessageSender.SentMessage sent = messageSender.commitTransient(SendCommand.transientText(
+                    room, parentRoomId, botId, "BOT", stagedAccess.epoch(),
                     text, mentions, inReplyTo, null, stagedAccess.last()));
+            DirectRoomsController.recordTopicMentions(db, stagedAccess, botId, mentions, sent.seq());
+            return sent;
         }
         if (transactions == null) {
             var latest = revalidateStagedSendAccess(hostId, botId, room, stagedAccess).access();
-            return messageSender.commitInTransaction(SendCommand.transactional(
-                    room, botId, "BOT", latest.epoch(),
+            String parentRoomId = latest.isTopic() ? latest.governanceRoomId() : null;
+            MessageSender.SentMessage sent = messageSender.commitInTransaction(SendCommand.transactional(
+                    room, parentRoomId, botId, "BOT", latest.epoch(),
                     text, staged, mentions, inReplyTo, null, null, false, latest.last()));
+            DirectRoomsController.recordTopicMentions(db, latest, botId, mentions, sent.seq());
+            return sent;
         }
         var tx = new TransactionTemplate(transactions);
         tx.setIsolationLevel(Isolation.READ_COMMITTED.value());
         return tx.execute(status -> {
             var latest = revalidateStagedSendAccess(hostId, botId, room, stagedAccess).access();
-            return messageSender.commitInTransaction(SendCommand.transactional(
-                    room, botId, "BOT", latest.epoch(),
+            String parentRoomId = latest.isTopic() ? latest.governanceRoomId() : null;
+            MessageSender.SentMessage sent = messageSender.commitInTransaction(SendCommand.transactional(
+                    room, parentRoomId, botId, "BOT", latest.epoch(),
                     text, staged, mentions, inReplyTo, null, null, false, latest.last()));
+            DirectRoomsController.recordTopicMentions(db, latest, botId, mentions, sent.seq());
+            return sent;
         });
     }
 
@@ -462,8 +471,9 @@ class HostBotCapabilityController {
             // Per Option A ruling on aichatoverview#629: proactive messages pass archive sourceRunId = null
             // so chat_message.uk_msg_source_run remains exclusive to BotTasks.finish(), while bot_task records
             // the real sourceRunId via chainContext for per-turn dedup, legacy guard, and sliding-window checks.
+            String parentRoomId = latest.access().isTopic() ? latest.access().governanceRoomId() : null;
             var command = SendCommand.transactional(
-                    room, botId, "BOT", latest.access().epoch(),
+                    room, parentRoomId, botId, "BOT", latest.access().epoch(),
                     text, staged, mentions, inReplyTo, null, null,
                     true, latest.access().last());
             MessageSender.SentMessage sent = messageSender.commitInTransaction(command,
@@ -471,6 +481,7 @@ class HostBotCapabilityController {
                             room, botId, latest.access().epoch(),
                             committed.messageId(), committed.seq(),
                             lockedTargetBotIds, null, null, committed.committedAt(), chainContext));
+            DirectRoomsController.recordTopicMentions(db, latest.access(), botId, mentions, sent.seq());
             return new TriggeredSendResult(sent, enqueuedHolder[0] != null ? enqueuedHolder[0] : List.of());
         };
         if (transactions == null) {

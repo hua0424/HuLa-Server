@@ -340,15 +340,15 @@ class HostSharedLockAndFencingTest {
                 .thenReturn(List.of(botARow));
         when(db.queryForList(contains("SELECT bot_id,owner_id,enabled,deleted_at,share_policy FROM bot WHERE bot_id=?"), eq("bot_z")))
                 .thenReturn(List.of(botZRow));
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_grp"), eq("bot_a")))
+        when(db.queryForList(contains("AS speak_muted_until"), eq("r_grp"), eq("bot_a")))
                 .thenReturn(List.of(fields("account_type", "BOT", "speak_muted_until", null,
                         "db_now", Timestamp.from(Instant.parse("2026-12-28T10:00:00Z")))));
-        when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_grp"), eq("bot_z")))
+        when(db.queryForList(contains("AS speak_muted_until"), eq("r_grp"), eq("bot_z")))
                 .thenReturn(List.of(fields("account_type", "BOT", "speak_muted_until", null,
                         "db_now", Timestamp.from(Instant.parse("2026-12-28T10:00:00Z")))));
 
         // Unarchived inReplyTo message m_reply exists in Redis window -> validateReplyTarget hits window.read() ONCE outside tx, ZERO inside tx!
-        when(db.queryForList(contains("SELECT seq FROM chat_message WHERE id=? AND room_id=?"), eq(BigInteger.class), eq("m_reply"), eq("r_grp")))
+        when(db.queryForList(contains("SELECT seq, committed_at FROM chat_message WHERE id=? AND room_id=?"), eq("m_reply"), eq("r_grp")))
                 .thenReturn(List.of());
         when(window.read(any(MessageWindow.Range.class))).thenReturn(List.of(
                 json.valueToTree(fields("messageId", "m_reply", "seq", "5"))));
@@ -471,7 +471,7 @@ class HostSharedLockAndFencingTest {
         });
         for (String target : List.of("bot_z", "bot_a")) {
             String host = target.equals("bot_z") ? "h_3" : "h_1";
-            when(db.queryForList(contains("SELECT a.account_type,m.speak_muted_until"), eq("r_grp"), eq(target)))
+            when(db.queryForList(contains("AS speak_muted_until"), eq("r_grp"), eq(target)))
                     .thenReturn(List.of(fields("account_type", "BOT", "speak_muted_until", null, "db_now", Timestamp.from(now))));
             when(db.queryForList("SELECT host_id FROM bot WHERE bot_id=?", String.class, target)).thenReturn(List.of(host));
             when(db.queryForList(contains("FROM bot WHERE bot_id=? FOR UPDATE"), eq(target)))

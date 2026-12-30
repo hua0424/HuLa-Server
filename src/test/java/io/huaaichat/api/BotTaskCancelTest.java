@@ -166,10 +166,10 @@ class BotTaskCancelTest {
     void deliverStatusPushesTaskUpdatedOnlyToTriggerAndDoneOnlyToOtherGroupMembersIncludingBotOwner() {
         var f = newFixture();
         var cancelled = taskRow("CANCELLED", 3L, "run_1");
-        when(f.db.queryForList(contains("FROM bot_task t JOIN room r ON r.id=t.room_id WHERE t.delivery_id=?"),
+        when(f.db.queryForList(contains("WHERE t.delivery_id=?"),
                 eq("del_1"))).thenReturn(List.of(cancelled));
         when(f.db.queryForObject(contains("SELECT EXISTS"), eq(Boolean.class),
-                any(), any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(true);
+                any(Object[].class))).thenReturn(true);
         when(f.roomMembers.activeHumans("r_grp")).thenReturn(List.of(
                 new RoomMembersCache.Member("u_trigger", "1", BigInteger.ZERO),
                 new RoomMembersCache.Member("u_bot_owner", "1", BigInteger.ZERO),
@@ -270,7 +270,7 @@ class BotTaskCancelTest {
         when(f.hosts.require(hostReq)).thenReturn(hostSession);
         when(f.hosts.byId("hs_1")).thenReturn(hostSession);
         when(f.db.queryForObject(contains("SELECT EXISTS"), eq(Boolean.class),
-                any(), any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(true);
+                any(Object[].class))).thenReturn(true);
 
         // Late COMPLETED result conflicts with SHA256("CANCELLED\n") -> 409 RUN_RESULT_CONFLICT.
         var lateCompleted = json.valueToTree(fields("state", "COMPLETED",

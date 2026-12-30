@@ -113,19 +113,41 @@ class GroupRoomsController {
         String safeCursor = cursor == null || cursor.isEmpty() ? "" : identifier(cursor);
         var access = RoomAccessPolicy.access(db, roomId, actor, false, false);
         Map<String, Object> meta = includeRoomMetaAndBotEnabled
-                ? db.queryForMap("SELECT room_type,name,avatar_url,owner_id,all_muted FROM room WHERE id=?", roomId)
+                ? db.queryForMap("""
+                        SELECT r.room_type,r.parent_room_id,r.name,r.avatar_url,
+                               CASE WHEN r.room_type='TOPIC' THEN p.owner_id ELSE r.owner_id END AS owner_id,
+                               CASE WHEN r.room_type='TOPIC' THEN COALESCE(p.all_muted,0) ELSE r.all_muted END AS all_muted,
+                               p.room_type AS parent_room_type
+                        FROM room r
+                        LEFT JOIN room p ON r.room_type='TOPIC' AND p.id=r.parent_room_id
+                        WHERE r.id=?
+                        """, roomId)
                 : Map.of();
         String sql = includeRoomMetaAndBotEnabled
                 ? "SELECT " + AccountController.publicColumns("a") + """
-                  ,m.role,m.member_epoch,m.nickname_in_room,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now,
+                  ,m.role,m.member_epoch,m.nickname_in_room,
+                  CASE WHEN r.room_type='TOPIC' AND p.room_type='GROUP' THEN pm.speak_muted_until ELSE m.speak_muted_until END AS speak_muted_until,
+                  UTC_TIMESTAMP(3) AS db_now,
                   b.enabled AS bot_enabled,b.deleted_at AS bot_deleted_at
-                  FROM room_member m JOIN account a ON a.id=m.user_id
+                  FROM room_member m
+                  JOIN room r ON r.id=m.room_id
+                  LEFT JOIN room p ON r.room_type='TOPIC' AND p.id=r.parent_room_id
+                  LEFT JOIN room_member pm ON r.room_type='TOPIC' AND p.room_type='GROUP'
+                    AND pm.room_id=p.id AND pm.user_id=m.user_id AND pm.active=1
+                  JOIN account a ON a.id=m.user_id
                   LEFT JOIN bot b ON b.bot_id=m.user_id
                   WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
                   """
                 : "SELECT " + AccountController.publicColumns("a") + """
-                  ,m.role,m.member_epoch,m.nickname_in_room,m.speak_muted_until,UTC_TIMESTAMP(3) AS db_now
-                  FROM room_member m JOIN account a ON a.id=m.user_id
+                  ,m.role,m.member_epoch,m.nickname_in_room,
+                  CASE WHEN r.room_type='TOPIC' AND p.room_type='GROUP' THEN pm.speak_muted_until ELSE m.speak_muted_until END AS speak_muted_until,
+                  UTC_TIMESTAMP(3) AS db_now
+                  FROM room_member m
+                  JOIN room r ON r.id=m.room_id
+                  LEFT JOIN room p ON r.room_type='TOPIC' AND p.id=r.parent_room_id
+                  LEFT JOIN room_member pm ON r.room_type='TOPIC' AND p.room_type='GROUP'
+                    AND pm.room_id=p.id AND pm.user_id=m.user_id AND pm.active=1
+                  JOIN account a ON a.id=m.user_id
                   WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
                   """;
         var rows = db.queryForList(sql, roomId, safeCursor, limit + 1);
@@ -144,7 +166,7 @@ class GroupRoomsController {
         }).toList();
         Object nextCursor = rows.size() > limit ? page.getLast().get("id") : null;
         if (includeRoomMetaAndBotEnabled) {
-            return fields("roomId", roomId,
+            var view = fields("roomId", roomId,
                     "roomType", meta.get("room_type"),
                     "name", meta.get("name"),
                     "avatarUrl", meta.get("avatar_url"),
@@ -153,6 +175,11 @@ class GroupRoomsController {
                     "membershipVersion", access.version(),
                     "items", items,
                     "nextCursor", nextCursor);
+            if ("TOPIC".equals(meta.get("room_type"))) {
+                view.put("parentRoomId", meta.get("parent_room_id"));
+                view.put("parentRoomType", meta.get("parent_room_type"));
+            }
+            return view;
         }
         return fields("roomId", roomId, "membershipVersion", access.version(),
                 "items", items, "nextCursor", nextCursor);
@@ -482,6 +509,25 @@ class GroupRoomsController {
                 UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
                 WHERE room_id=? AND active=1
                 """, room);
+        var childTopics = db.queryForList("""
+                SELECT id FROM room
+                WHERE parent_room_id=? AND room_type='TOPIC' AND dissolved_at IS NULL
+                ORDER BY id FOR UPDATE
+                """, String.class, room);
+        if (!childTopics.isEmpty()) {
+            db.update("""
+                    UPDATE room SET dissolved_at=UTC_TIMESTAMP(3),membership_version=membership_version+1,
+                      updated_at=UTC_TIMESTAMP(3)
+                    WHERE parent_room_id=? AND room_type='TOPIC' AND dissolved_at IS NULL
+                    """, room);
+            String placeholders = String.join(",", java.util.Collections.nCopies(childTopics.size(), "?"));
+            db.update("""
+                    UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                    WHERE active=1 AND room_id IN (""" + placeholders + ")", childTopics.toArray());
+            for (String topicId : childTopics) {
+                if (roomMembers != null) roomMembers.evictAfterCommit(topicId);
+            }
+        }
         changes.expireInvites("room_id=?", room);
         if (roomMembers != null) roomMembers.evictAfterCommit(room);
         changes.roomEvent(room, "ROOM_DISSOLVED", version, activeHumans);
@@ -539,15 +585,15 @@ class GroupRoomsController {
         return roomSequence.effectiveLastSeq(room, sequence(dbLastSeq)).toString();
     }
 
-    private String join(String room, String actor, String role, String seq) {
+    private String join(String room, String actor, String role, String readSeq) {
         db.update("""
                 INSERT INTO room_member(room_id,user_id,role,join_after_seq,read_seq,joined_at,updated_at)
-                VALUES (?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                VALUES (?,?,?,0,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                 ON DUPLICATE KEY UPDATE active=1,role=VALUES(role),member_epoch=member_epoch+1,
-                  join_after_seq=VALUES(join_after_seq),read_seq=VALUES(read_seq),pinned=0,muted=0,
+                  join_after_seq=0,read_seq=VALUES(read_seq),pinned=0,muted=0,
                   speak_muted_until=NULL,nickname_in_room=NULL,joined_at=VALUES(joined_at),left_at=NULL,
                   updated_at=VALUES(updated_at)
-                """, room, actor, role, seq, seq);
+                """, room, actor, role, readSeq);
         if (roomMembers != null) roomMembers.evictAfterCommit(room);
         return db.queryForObject("SELECT member_epoch FROM room_member WHERE room_id=? AND user_id=?",
                 String.class, room, actor);
@@ -558,6 +604,24 @@ class GroupRoomsController {
                 UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
                 WHERE room_id=? AND user_id=?
                 """, room, actor);
+        var childTopics = db.queryForList("""
+                SELECT t.id FROM room t
+                JOIN room_member tm ON tm.room_id=t.id AND tm.user_id=? AND tm.active=1
+                WHERE t.parent_room_id=? AND t.room_type='TOPIC' AND t.dissolved_at IS NULL
+                ORDER BY t.id
+                """, String.class, actor, room);
+        if (!childTopics.isEmpty()) {
+            String placeholders = String.join(",", java.util.Collections.nCopies(childTopics.size(), "?"));
+            var args = new java.util.ArrayList<Object>(childTopics.size() + 1);
+            args.add(actor);
+            args.addAll(childTopics);
+            db.update("""
+                    UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
+                    WHERE user_id=? AND active=1 AND room_id IN (""" + placeholders + ")", args.toArray());
+            for (String topicId : childTopics) {
+                if (roomMembers != null) roomMembers.evictAfterCommit(topicId);
+            }
+        }
         if (roomMembers != null) roomMembers.evictAfterCommit(room);
         changes.expireInvites("room_id=? AND inviter_id=?", room, actor);
         return changed(room, reason, actor);
@@ -652,6 +716,13 @@ class GroupChanges {
         var event = fields("roomId", room, "recipients",
                 targets == null ? java.util.List.of() : java.util.List.copyOf(targets), "frame", frame);
         outbox.append("rooms.changed", room, event);
+    }
+
+    void topicEvent(String parentRoomId, String topicId, String reason, String version) {
+        var frame = fields("roomId", topicId, "parentRoomId", parentRoomId, "topicId", topicId, "reason", reason);
+        if (version != null) frame.put("membershipVersion", version);
+        var event = fields("roomId", parentRoomId, "frame", frame);
+        outbox.append("rooms.changed", parentRoomId, event);
     }
 
     void expireInvites(String filter, Object... args) {

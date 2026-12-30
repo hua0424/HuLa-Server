@@ -152,8 +152,7 @@ class RunProgressLightPathTest {
                 .contains("JOIN room_member pm")
                 .contains("pm.active = 1")
                 .contains("pm.member_epoch = t.target_member_epoch")
-                .contains("pm.join_after_seq < t.message_seq")
-                .contains("r.room_type = 'GROUP' OR NOT EXISTS")
+                .doesNotContain("join_after_seq")
                 .contains("FROM user_block")
                 .doesNotContainIgnoringCase("FOR UPDATE");
 

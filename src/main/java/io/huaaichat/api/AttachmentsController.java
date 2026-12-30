@@ -83,11 +83,15 @@ class AttachmentsController {
                 FROM bot b
                 JOIN account a ON a.id = b.bot_id AND a.status = 'ACTIVE'
                 JOIN room r ON r.id = ? AND r.dissolved_at IS NULL
+                LEFT JOIN room parent ON r.room_type = 'TOPIC' AND parent.id = r.parent_room_id AND parent.dissolved_at IS NULL
+                LEFT JOIN room_member pm ON r.room_type = 'TOPIC' AND parent.room_type = 'GROUP'
+                  AND pm.room_id = parent.id AND pm.user_id = b.bot_id AND pm.active = 1
                 JOIN room_member bm ON bm.room_id = r.id AND bm.user_id = b.bot_id AND bm.active = 1
                 WHERE b.bot_id = ?
                   AND b.host_id = ?
                   AND b.enabled = 1
                   AND b.deleted_at IS NULL
+                  AND (r.room_type <> 'TOPIC' OR (parent.id IS NOT NULL AND (parent.room_type <> 'GROUP' OR pm.user_id IS NOT NULL)))
                 """, room, bot, hostId);
         if (rows.isEmpty()) {
             throw problem(404, "ROOM_FORBIDDEN");
@@ -154,15 +158,11 @@ class AttachmentsController {
         if (expectedRoomId != null && !expectedRoomId.equals(room)) {
             throw problem(404, "ATTACHMENT_NOT_FOUND");
         }
-        RoomAccess access;
         try {
-            access = RoomAccessPolicy.access(db, room, actorId, false, false);
+            RoomAccessPolicy.access(db, room, actorId, false, false);
         } catch (Problem failure) {
             if (failure.status == 404) throw problem(404, "ATTACHMENT_NOT_FOUND");
             throw failure;
-        }
-        if (sequence(messageSeq.toString()).compareTo(access.joinAfter()) <= 0) {
-            throw problem(404, "ATTACHMENT_NOT_FOUND");
         }
         if (expired(db, row)) throw problem(410, "ATTACHMENT_EXPIRED");
         if (!"BOUND".equals(state)) {
@@ -201,7 +201,6 @@ class AttachmentsController {
                   AND a.room_id = ?
                   AND a.state = 'BOUND'
                   AND a.message_seq IS NOT NULL
-                  AND a.message_seq > bm.join_after_seq
                   AND a.message_seq <= ?
                 """, task.get("target_bot_id"), task.get("target_member_epoch"),
                 attachmentId, task.get("room_id"), task.get("message_seq"))
