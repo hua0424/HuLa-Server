@@ -125,7 +125,9 @@ class GroupRoomsController {
                 : Map.of();
         String sql = includeRoomMetaAndBotEnabled
                 ? "SELECT " + AccountController.publicColumns("a") + """
-                  ,m.role,m.member_epoch,m.nickname_in_room,
+                  ,CASE WHEN r.room_type='TOPIC' AND p.room_type='GROUP' THEN pm.role ELSE m.role END AS role,
+                  m.member_epoch,
+                  CASE WHEN r.room_type='TOPIC' AND p.room_type='GROUP' THEN pm.nickname_in_room ELSE m.nickname_in_room END AS nickname_in_room,
                   CASE WHEN r.room_type='TOPIC' AND p.room_type='GROUP' THEN pm.speak_muted_until ELSE m.speak_muted_until END AS speak_muted_until,
                   UTC_TIMESTAMP(3) AS db_now,
                   b.enabled AS bot_enabled,b.deleted_at AS bot_deleted_at
@@ -136,10 +138,14 @@ class GroupRoomsController {
                     AND pm.room_id=p.id AND pm.user_id=m.user_id AND pm.active=1
                   JOIN account a ON a.id=m.user_id
                   LEFT JOIN bot b ON b.bot_id=m.user_id
-                  WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
+                  WHERE m.room_id=? AND m.active=1
+                    AND (r.room_type<>'TOPIC' OR p.room_type<>'GROUP' OR pm.user_id IS NOT NULL)
+                    AND m.user_id>? ORDER BY m.user_id LIMIT ?
                   """
                 : "SELECT " + AccountController.publicColumns("a") + """
-                  ,m.role,m.member_epoch,m.nickname_in_room,
+                  ,CASE WHEN r.room_type='TOPIC' AND p.room_type='GROUP' THEN pm.role ELSE m.role END AS role,
+                  m.member_epoch,
+                  CASE WHEN r.room_type='TOPIC' AND p.room_type='GROUP' THEN pm.nickname_in_room ELSE m.nickname_in_room END AS nickname_in_room,
                   CASE WHEN r.room_type='TOPIC' AND p.room_type='GROUP' THEN pm.speak_muted_until ELSE m.speak_muted_until END AS speak_muted_until,
                   UTC_TIMESTAMP(3) AS db_now
                   FROM room_member m
@@ -148,7 +154,9 @@ class GroupRoomsController {
                   LEFT JOIN room_member pm ON r.room_type='TOPIC' AND p.room_type='GROUP'
                     AND pm.room_id=p.id AND pm.user_id=m.user_id AND pm.active=1
                   JOIN account a ON a.id=m.user_id
-                  WHERE m.room_id=? AND m.active=1 AND m.user_id>? ORDER BY m.user_id LIMIT ?
+                  WHERE m.room_id=? AND m.active=1
+                    AND (r.room_type<>'TOPIC' OR p.room_type<>'GROUP' OR pm.user_id IS NOT NULL)
+                    AND m.user_id>? ORDER BY m.user_id LIMIT ?
                   """;
         var rows = db.queryForList(sql, roomId, safeCursor, limit + 1);
         var page = rows.subList(0, Math.min(limit, rows.size()));

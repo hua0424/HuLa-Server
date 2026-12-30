@@ -388,6 +388,7 @@ class DirectRoomsController {
         boolean hasAttachments = !pending.attachmentIds().isEmpty();
         boolean needsTx = hasAttachments
                 || probe.botPeer()
+                || (probe.isTopic() && probe.isGroupScoped() && !pending.mentions().isEmpty())
                 || (probe.peer() == null && containsBotTarget(pending.mentions()));
         if (!needsTx) {
             return commitPlainTextSend(room, actor, clientId, epoch, pending, probe);
@@ -536,7 +537,6 @@ class DirectRoomsController {
                 receipts.deleteKey(claim);
             });
             committedOrCleaned.set(true);
-            recordTopicMentions(db, access, actor, pending.mentions(), sent.seq());
             try {
                 receipts.complete(claim, room, epoch.toString(), sent.messageId(), sent.seq().toString(), sent.committedAtIso());
             } catch (RuntimeException failure) {

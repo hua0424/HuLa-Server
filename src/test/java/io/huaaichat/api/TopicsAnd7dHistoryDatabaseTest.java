@@ -114,7 +114,7 @@ class TopicsAnd7dHistoryDatabaseTest {
         when(storage.presignPut(any(), anyString(), anyLong(), anyString(), any())).thenReturn("https://oss.local/put");
         when(storage.presignGet(any(), anyString(), any(), anyMap())).thenReturn("https://oss.local/get");
         attachmentService = new AttachmentService(db, storage, 3600);
-        messageSender = new MessageSender(db, attachmentService, window, roomSequence);
+        messageSender = spy(new MessageSender(db, attachmentService, window, roomSequence));
 
         humans = mock(HumanSession.class);
         hosts = mock(Hosts.class);
@@ -622,6 +622,278 @@ class TopicsAnd7dHistoryDatabaseTest {
         assertProblem(404, "ROOM_FORBIDDEN", () -> attachments.hostPresign("bot_1", t1,
                 json.valueToTree(fields("fileName", "a.txt", "contentType", "text/plain", "byteSize", 10)),
                 hostReq("h_1")));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void mf3NonMembersReceive404BeforeRoomTypeChecksAcrossAllFiveEndpoints() {
+        seedHuman("u_owner", "Owner");
+        seedHuman("u_peer", "Peer");
+        seedHuman("u_outsider", "Outsider");
+        seedHuman("u_grp_non_topic", "GroupOnly");
+        seedFriendship("u_owner", "u_peer");
+
+        String groupId = seedGroup("r_grp_mf3", "MF3 Group", "u_owner");
+        addRoomMember(groupId, "u_grp_non_topic", "MEMBER", 0, 0);
+        String grpTopicId = (String) ((Map<String, Object>) topics.create(groupId,
+                json.valueToTree(fields("name", "群话题")), humanReq("u_owner")).getBody().get("topic")).get("topicId");
+
+        var dmResp = directRooms.openDirectRoom("u_owner", "u_peer");
+        String dmId = (String) dmResp.getBody().get("roomId");
+        String dmTopicId = (String) ((Map<String, Object>) topics.create(dmId,
+                json.valueToTree(fields("name", "私聊话题")), humanReq("u_owner")).getBody().get("topic")).get("topicId");
+
+        // 1. create: outsider on a TOPIC room gets 404 ROOM_FORBIDDEN (never leaks 400 INVALID_ARGUMENT)
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.create(grpTopicId,
+                json.valueToTree(fields("name", "探测二级话题")), humanReq("u_outsider")));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.create(dmTopicId,
+                json.valueToTree(fields("name", "探测私聊二级话题")), humanReq("u_outsider")));
+        // Whereas active member of the topic still gets 400 INVALID_ARGUMENT (1-level flat rule)
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.create(grpTopicId,
+                json.valueToTree(fields("name", "合法成员建二级")), humanReq("u_owner")));
+
+        // 2. join: outsider on a DIRECT topic gets 404 ROOM_FORBIDDEN; DIRECT member gets 400 INVALID_ARGUMENT
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.join(dmTopicId, humanReq("u_outsider")));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.join(dmTopicId, humanReq("u_owner")));
+
+        // 3. addMembers: outsider on DIRECT topic gets 404; non-topic member on GROUP topic gets 404; DIRECT member gets 400
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.addMembers(dmTopicId,
+                json.valueToTree(fields("userIds", List.of("u_outsider"))), humanReq("u_outsider")));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.addMembers(grpTopicId,
+                json.valueToTree(fields("userIds", List.of("u_owner"))), humanReq("u_grp_non_topic")));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.addMembers(dmTopicId,
+                json.valueToTree(fields("userIds", List.of("u_outsider"))), humanReq("u_owner")));
+
+        // 4. leave: outsider on DIRECT topic gets 404; non-topic member on GROUP topic gets 404; DIRECT member gets 400
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.leave(dmTopicId, humanReq("u_outsider")));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.leave(grpTopicId, humanReq("u_grp_non_topic")));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.leave(dmTopicId, humanReq("u_owner")));
+
+        // 5. removeMember: outsider on DIRECT topic gets 404; DIRECT member gets 400
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.removeMember(dmTopicId, "u_peer", humanReq("u_outsider")));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.removeMember(dmTopicId, "u_peer", humanReq("u_owner")));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void mf4ConcurrentFirstPutBotWorkspaceSerializesWithoutDuplicateKeyAndIncrementsDeterministically() throws Exception {
+        seedHuman("u_owner", "Owner");
+        seedHostAndBot("h_1", "u_owner", "bot_1", "OwnerBot", "OWNER_ONLY", "claude");
+        String groupId = seedGroup("r_grp_mf4", "MF4 Group", "u_owner");
+        addRoomMember(groupId, "bot_1", "BOT", 0, 0);
+
+        String topicSame = (String) ((Map<String, Object>) topics.create(groupId,
+                json.valueToTree(fields("name", "并发同路径", "memberIds", List.of("bot_1"))),
+                humanReq("u_owner")).getBody().get("topic")).get("topicId");
+        String topicDistinct = (String) ((Map<String, Object>) topics.create(groupId,
+                json.valueToTree(fields("name", "并发异路径", "memberIds", List.of("bot_1"))),
+                humanReq("u_owner")).getBody().get("topic")).get("topicId");
+
+        int threads = 6;
+        // Pre-build MockHttpServletRequest & Mockito stubs on the main thread (Mockito stubbing is not thread-safe).
+        List<MockHttpServletRequest> sameReqs = new ArrayList<>(threads);
+        List<MockHttpServletRequest> diffReqs = new ArrayList<>(threads);
+        for (int i = 0; i < threads; i++) {
+            sameReqs.add(humanReq("u_owner"));
+            diffReqs.add(humanReq("u_owner"));
+        }
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            // Case A: 6 concurrent threads racing to do the first PUT with the same customCwd -> zero DuplicateKeyException, wsGen stays 2.
+            var startSame = new java.util.concurrent.CountDownLatch(1);
+            var readySame = new java.util.concurrent.CountDownLatch(threads);
+            List<java.util.concurrent.Future<Map<String, Object>>> sameFutures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final var req = sameReqs.get(i);
+                sameFutures.add(pool.submit(() -> {
+                    var tx = new org.springframework.transaction.support.TransactionTemplate(txManager);
+                    tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+                    readySame.countDown();
+                    startSame.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    return tx.execute(s -> topics.updateBotWorkspace(topicSame, "bot_1",
+                            json.valueToTree(fields("customCwd", "  \u3000/ws/same-first\u00A0 ")), req));
+                }));
+            }
+            assertThat(readySame.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            startSame.countDown();
+            for (var f : sameFutures) {
+                var resp = f.get(15, java.util.concurrent.TimeUnit.SECONDS);
+                assertThat(resp.get("customCwd")).isEqualTo("/ws/same-first");
+                assertThat(resp.get("workspaceGeneration")).isEqualTo("2");
+            }
+            assertThat(db.queryForObject(
+                    "SELECT workspace_generation FROM topic_bot_workspace WHERE topic_room_id=? AND bot_id=?",
+                    Long.class, topicSame, "bot_1")).isEqualTo(2L);
+
+            // Case B: 6 concurrent threads racing to do the first PUT with distinct paths -> zero DuplicateKeyException, deterministic 2..7.
+            var startDiff = new java.util.concurrent.CountDownLatch(1);
+            var readyDiff = new java.util.concurrent.CountDownLatch(threads);
+            List<java.util.concurrent.Future<Map<String, Object>>> diffFutures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final String path = "/ws/concurrent-" + i;
+                final var req = diffReqs.get(i);
+                diffFutures.add(pool.submit(() -> {
+                    var tx = new org.springframework.transaction.support.TransactionTemplate(txManager);
+                    tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+                    readyDiff.countDown();
+                    startDiff.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    return tx.execute(s -> topics.updateBotWorkspace(topicDistinct, "bot_1",
+                            json.valueToTree(fields("customCwd", path)), req));
+                }));
+            }
+            assertThat(readyDiff.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            startDiff.countDown();
+            Set<String> seenGens = new HashSet<>();
+            for (var f : diffFutures) {
+                var resp = f.get(15, java.util.concurrent.TimeUnit.SECONDS);
+                seenGens.add((String) resp.get("workspaceGeneration"));
+            }
+            assertThat(seenGens).containsExactlyInAnyOrder("2", "3", "4", "5", "6", "7");
+            assertThat(db.queryForObject(
+                    "SELECT workspace_generation FROM topic_bot_workspace WHERE topic_room_id=? AND bot_id=?",
+                    Long.class, topicDistinct, "bot_1")).isEqualTo(7L);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void mf5GroupTopicHumanMentionUsesAtomicTransactionalPathWhileUnmentionedStaysOnHotPath() {
+        seedHuman("u_owner", "Owner");
+        seedHuman("u_member", "Member");
+        seedHostAndBot("h_1", "u_owner", "bot_1", "OwnerBot", "OWNER_ONLY", "claude");
+        String groupId = seedGroup("r_grp_mf5", "MF5 Group", "u_owner");
+        addRoomMember(groupId, "u_member", "MEMBER", 0, 0);
+        addRoomMember(groupId, "bot_1", "BOT", 0, 0);
+
+        String topicId = (String) ((Map<String, Object>) topics.create(groupId,
+                json.valueToTree(fields("name", "MF5 提及一致性", "memberIds", List.of("u_member", "bot_1"))),
+                humanReq("u_owner")).getBody().get("topic")).get("topicId");
+
+        // 1. Plain text WITHOUT mentions in group topic stays on hot path (commitTransient, NOT commitInTransaction).
+        clearInvocations(messageSender);
+        var plainResp = (Map<String, Object>) sendHumanText(topicId, "u_owner", "普通无提及消息", null, null).getBody();
+        assertThat(plainResp).containsKey("receipt");
+        verify(messageSender, times(1)).commitTransient(any(), any());
+        verify(messageSender, never()).commitInTransaction(any(), any());
+        verify(messageSender, never()).commitInTransaction(any());
+        assertThat(hasTopicUnreadMentionInRoomsList("u_member", groupId)).isFalse();
+
+        // 2. Human plain text WITH human-only mention enters commitTransactionalSend:
+        //    commitInTransaction + room_member.last_mention_seq run atomically in the same DB transaction!
+        clearInvocations(messageSender);
+        var mentionResp = (Map<String, Object>) sendHumanText(topicId, "u_owner", "@u_member 请确认",
+                List.of("u_member", "u_owner"), null).getBody();
+        var receipt = (Map<String, Object>) mentionResp.get("receipt");
+        long mentionSeq = Long.parseLong((String) receipt.get("seq"));
+
+        verify(messageSender, times(1)).commitInTransaction(any(), any());
+        verify(messageSender, never()).commitTransient(any(), any());
+        verify(messageSender, never()).commitTransient(any());
+        assertThat(db.queryForObject(
+                "SELECT last_mention_seq FROM room_member WHERE room_id=? AND user_id=?",
+                Long.class, topicId, "u_member")).isEqualTo(mentionSeq);
+        // Sender excluded even if self-mentioned.
+        assertThat(db.queryForObject(
+                "SELECT last_mention_seq FROM room_member WHERE room_id=? AND user_id=?",
+                Long.class, topicId, "u_owner")).isEqualTo(0L);
+
+        // Consistency across GET /rooms and GET /topics.
+        assertThat(hasTopicUnreadMentionInRoomsList("u_member", groupId)).isTrue();
+        assertThat(hasTopicUnreadMentionInRoomsList("u_owner", groupId)).isFalse();
+        var topicItems = (List<Map<String, Object>>) topics.list(groupId, humanReq("u_member")).get("items");
+        assertThat(topicItems.getFirst().get("hasUnreadMention")).isEqualTo(true);
+
+        // PUT /read-position clears both GET /rooms and GET /topics unread mention flags.
+        directRooms.read(topicId, json.valueToTree(fields("memberEpoch", currentEpoch(topicId, "u_member"),
+                "throughSeq", String.valueOf(mentionSeq))), humanReq("u_member"));
+        assertThat(hasTopicUnreadMentionInRoomsList("u_member", groupId)).isFalse();
+        var afterReadItems = (List<Map<String, Object>>) topics.list(groupId, humanReq("u_member")).get("items");
+        assertThat(afterReadItems.getFirst().get("hasUnreadMention")).isEqualTo(false);
+
+        // 3. HostBotCapabilityController proactive send mentioning human in group topic also uses commitInTransaction
+        //    so message + last_mention_seq commit atomically; unmentioned proactive bot text stays on commitTransient.
+        clearInvocations(messageSender);
+        var botPlainResp = hostBot.sendMessage("bot_1", topicId,
+                json.valueToTree(fields("text", "bot 普通通知")), hostReq("h_1"));
+        assertThat(botPlainResp.getStatusCode().value()).isEqualTo(201);
+        verify(messageSender, times(1)).commitTransient(any());
+        verify(messageSender, never()).commitInTransaction(any());
+
+        clearInvocations(messageSender);
+        var botSendResp = hostBot.sendMessage("bot_1", topicId,
+                json.valueToTree(fields("text", "@u_member bot 提醒", "mentions", List.of("u_member"))),
+                hostReq("h_1"));
+        assertThat(botSendResp.getStatusCode().value()).isEqualTo(201);
+        long botSeq = Long.parseLong((String) botSendResp.getBody().get("seq"));
+        verify(messageSender, times(1)).commitInTransaction(any());
+        verify(messageSender, never()).commitTransient(any());
+        assertThat(db.queryForObject(
+                "SELECT last_mention_seq FROM room_member WHERE room_id=? AND user_id=?",
+                Long.class, topicId, "u_member")).isEqualTo(botSeq);
+        assertThat(hasTopicUnreadMentionInRoomsList("u_member", groupId)).isTrue();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void mf6GroupTopicListRoomMembersProjectsParentRoleNicknameAndFiltersParentInactiveMembers() {
+        seedHuman("u_owner", "Owner");
+        seedHuman("u_admin", "Admin");
+        seedHuman("u_member", "Member");
+        seedHuman("u_inactive_parent", "InactiveInParent");
+        seedHostAndBot("h_1", "u_owner", "bot_1", "OwnerBot", "OWNER_ONLY", "claude");
+        seedFriendship("u_owner", "u_member");
+
+        String groupId = seedGroup("r_grp_mf6", "MF6 Group", "u_owner");
+        addRoomMember(groupId, "u_admin", "ADMIN", 0, 0);
+        addRoomMember(groupId, "u_member", "MEMBER", 0, 0);
+        addRoomMember(groupId, "u_inactive_parent", "MEMBER", 0, 0);
+        addRoomMember(groupId, "bot_1", "BOT", 0, 0);
+
+        db.update("UPDATE room_member SET nickname_in_room=? WHERE room_id=? AND user_id=?", "大群主", groupId, "u_owner");
+        db.update("UPDATE room_member SET nickname_in_room=? WHERE room_id=? AND user_id=?", "大管理", groupId, "u_admin");
+        db.update("UPDATE room_member SET nickname_in_room=? WHERE room_id=? AND user_id=?", "群员昵称", groupId, "u_member");
+        db.update("UPDATE room_member SET nickname_in_room=? WHERE room_id=? AND user_id=?", "小助手群名", groupId, "bot_1");
+
+        String topicId = (String) ((Map<String, Object>) topics.create(groupId,
+                json.valueToTree(fields("name", "MF6 成员投影",
+                        "memberIds", List.of("u_admin", "u_member", "u_inactive_parent", "bot_1"))),
+                humanReq("u_owner")).getBody().get("topic")).get("topicId");
+
+        // Simulate a stale topic member whose parent-group membership is already inactive (active=0).
+        db.update("UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3) WHERE room_id=? AND user_id=?",
+                groupId, "u_inactive_parent");
+
+        // Check BOTH SQL branches: human endpoint (includeRoomMetaAndBotEnabled=false) and host endpoint (=true).
+        for (Map<String, Object> resp : List.of(
+                groups.members(topicId, "", 100, humanReq("u_owner")),
+                hostBot.roomMembers("bot_1", topicId, "", 100, hostReq("h_1")))) {
+            var items = (List<Map<String, Object>>) resp.get("items");
+            Map<String, Map<String, Object>> byUser = new HashMap<>();
+            for (var item : items) {
+                byUser.put((String) item.get("userId"), item);
+            }
+            assertThat(byUser.keySet()).containsExactlyInAnyOrder("u_owner", "u_admin", "u_member", "bot_1");
+            assertThat(byUser).doesNotContainKey("u_inactive_parent");
+            assertThat(byUser.get("u_owner").get("role")).isEqualTo("OWNER");
+            assertThat(byUser.get("u_owner").get("nicknameInRoom")).isEqualTo("大群主");
+            assertThat(byUser.get("u_admin").get("role")).isEqualTo("ADMIN");
+            assertThat(byUser.get("u_admin").get("nicknameInRoom")).isEqualTo("大管理");
+            assertThat(byUser.get("u_member").get("role")).isEqualTo("MEMBER");
+            assertThat(byUser.get("u_member").get("nicknameInRoom")).isEqualTo("群员昵称");
+            assertThat(byUser.get("bot_1").get("role")).isEqualTo("BOT");
+            assertThat(byUser.get("bot_1").get("nicknameInRoom")).isEqualTo("小助手群名");
+        }
+
+        // Direct topic & normal group remain zero-regression.
+        var dmResp = directRooms.openDirectRoom("u_owner", "u_member");
+        String dmId = (String) dmResp.getBody().get("roomId");
+        String dmTopicId = (String) ((Map<String, Object>) topics.create(dmId,
+                json.valueToTree(fields("name", "私聊无回归")), humanReq("u_owner")).getBody().get("topic")).get("topicId");
+        var dmMembers = (List<Map<String, Object>>) groups.members(dmTopicId, "", 100, humanReq("u_owner")).get("items");
+        assertThat(dmMembers).extracting(m -> (String) m.get("userId"))
+                .containsExactlyInAnyOrder("u_owner", "u_member");
     }
 
     // ---- helpers ----

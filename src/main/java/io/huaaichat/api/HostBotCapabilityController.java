@@ -383,13 +383,12 @@ class HostBotCapabilityController {
                                                                 String text,
                                                                 List<AttachmentService.StagedAttachment> staged,
                                                                 List<String> mentions, String inReplyTo) {
-        if (staged.isEmpty()) {
+        boolean needsTopicMentionTx = stagedAccess.isTopic() && stagedAccess.isGroupScoped() && !mentions.isEmpty();
+        if (staged.isEmpty() && !needsTopicMentionTx) {
             String parentRoomId = stagedAccess.isTopic() ? stagedAccess.governanceRoomId() : null;
-            MessageSender.SentMessage sent = messageSender.commitTransient(SendCommand.transientText(
+            return messageSender.commitTransient(SendCommand.transientText(
                     room, parentRoomId, botId, "BOT", stagedAccess.epoch(),
                     text, mentions, inReplyTo, null, stagedAccess.last()));
-            DirectRoomsController.recordTopicMentions(db, stagedAccess, botId, mentions, sent.seq());
-            return sent;
         }
         if (transactions == null) {
             var latest = revalidateStagedSendAccess(hostId, botId, room, stagedAccess).access();

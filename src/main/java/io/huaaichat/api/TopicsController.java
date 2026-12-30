@@ -127,11 +127,11 @@ class TopicsController {
         if (parentRows.isEmpty() || parentRows.getFirst().get("dissolved_at") != null) {
             throw problem(404, "ROOM_FORBIDDEN");
         }
+        RoomAccess parentAccess = accessPolicy.access(parentId, actor, false, false);
         String parentType = (String) parentRows.getFirst().get("room_type");
         if (!"GROUP".equals(parentType) && !"DIRECT".equals(parentType)) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        RoomAccess parentAccess = accessPolicy.access(parentId, actor, false, false);
 
         LinkedHashMap<String, String> initialMemberRoles = resolveInitialMembers(
                 parentId, parentType, actor, parentAccess, input);
@@ -241,10 +241,10 @@ class TopicsController {
         var topic = requireTopic(tid, true);
         String parentId = (String) topic.get("parent_room_id");
         String parentType = (String) topic.get("parent_room_type");
+        accessPolicy.access(parentId, actor, false, false);
         if (!"GROUP".equals(parentType)) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        accessPolicy.access(parentId, actor, false, false);
 
         var existing = db.queryForList(
                 "SELECT active, member_epoch, read_seq FROM room_member WHERE room_id=? AND user_id=?",
@@ -297,11 +297,11 @@ class TopicsController {
         var topic = requireTopic(tid, true);
         String parentId = (String) topic.get("parent_room_id");
         String parentType = (String) topic.get("parent_room_type");
+        // Caller must be an active member of both parent room and this topic before checking room type.
+        accessPolicy.access(tid, actor, false, false);
         if (!"GROUP".equals(parentType)) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        // Caller must be an active member of both parent group and this topic.
-        accessPolicy.access(tid, actor, false, false);
 
         Map<String, String> validatedRoles = validateParentGroupMembers(parentId, targetIds);
         String readSeq = effectiveLastSeq(tid, topic.get("last_seq").toString());
@@ -339,10 +339,10 @@ class TopicsController {
         var topic = requireTopic(tid, true);
         String parentId = (String) topic.get("parent_room_id");
         String parentType = (String) topic.get("parent_room_type");
+        accessPolicy.access(tid, actor, false, false);
         if (!"GROUP".equals(parentType)) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        accessPolicy.access(tid, actor, false, false);
 
         db.update("""
                 UPDATE room_member SET active=0,left_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3)
@@ -366,10 +366,10 @@ class TopicsController {
         var topic = requireTopic(tid, true);
         String parentId = (String) topic.get("parent_room_id");
         String parentType = (String) topic.get("parent_room_type");
+        requireParentMemberAndManagePermission(parentId, parentType, (String) topic.get("creator_id"), actor);
         if (!"GROUP".equals(parentType)) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        requireParentMemberAndManagePermission(parentId, parentType, (String) topic.get("creator_id"), actor);
 
         var member = db.queryForList(
                 "SELECT active FROM room_member WHERE room_id=? AND user_id=?", tid, target);
@@ -439,7 +439,7 @@ class TopicsController {
         }
         String newCwd = normalizeCustomCwd(input.get("customCwd"));
 
-        var topic = requireTopic(tid, false);
+        var topic = requireTopic(tid, true);
         accessPolicy.access(tid, actor, false, false);
 
         var botRows = db.queryForList("""
@@ -624,23 +624,63 @@ class TopicsController {
     }
 
     private Map<String, Object> requireTopic(String topicId, boolean lock) {
-        var rows = db.queryForList("""
-                SELECT t.id, t.parent_room_id, t.name, t.creator_id, t.last_seq, t.membership_version,
-                       t.dissolved_at, p.room_type AS parent_room_type, p.dissolved_at AS parent_dissolved_at
-                FROM room t
-                LEFT JOIN room p ON p.id = t.parent_room_id
-                WHERE t.id = ? AND t.room_type = 'TOPIC'
-                """ + (lock ? " FOR UPDATE" : ""), topicId);
-        if (rows.isEmpty()) {
+        if (!lock) {
+            var rows = db.queryForList("""
+                    SELECT t.id, t.parent_room_id, t.name, t.creator_id, t.last_seq, t.membership_version,
+                           t.dissolved_at, p.room_type AS parent_room_type, p.dissolved_at AS parent_dissolved_at
+                    FROM room t
+                    LEFT JOIN room p ON p.id = t.parent_room_id
+                    WHERE t.id = ? AND t.room_type = 'TOPIC'
+                    """, topicId);
+            if (rows.isEmpty()) {
+                throw problem(404, "TOPIC_NOT_FOUND");
+            }
+            var row = rows.getFirst();
+            if (row.get("dissolved_at") != null
+                    || row.get("parent_room_id") == null
+                    || row.get("parent_room_type") == null
+                    || row.get("parent_dissolved_at") != null) {
+                throw problem(404, "TOPIC_NOT_FOUND");
+            }
+            return row;
+        }
+        // Positive lock order matching GroupRoomsController.dissolve(): parent (S) -> topic (X).
+        // Uses MySQL 5.7.41 native LOCK IN SHARE MODE (not MySQL 8 FOR SHARE).
+        var lookup = db.queryForList("""
+                SELECT parent_room_id FROM room
+                WHERE id = ? AND room_type = 'TOPIC' AND dissolved_at IS NULL
+                """, topicId);
+        if (lookup.isEmpty()) {
             throw problem(404, "TOPIC_NOT_FOUND");
         }
-        var row = rows.getFirst();
-        if (row.get("dissolved_at") != null
-                || row.get("parent_room_id") == null
-                || row.get("parent_room_type") == null
-                || row.get("parent_dissolved_at") != null) {
+        String parentId = (String) lookup.getFirst().get("parent_room_id");
+        if (parentId == null) {
             throw problem(404, "TOPIC_NOT_FOUND");
         }
+        var parentRows = db.queryForList("""
+                SELECT id, room_type FROM room
+                WHERE id = ? AND dissolved_at IS NULL
+                LOCK IN SHARE MODE
+                """, parentId);
+        if (parentRows.isEmpty() || parentRows.getFirst().get("room_type") == null) {
+            throw problem(404, "TOPIC_NOT_FOUND");
+        }
+        String parentRoomType = (String) parentRows.getFirst().get("room_type");
+
+        var topicRows = db.queryForList("""
+                SELECT id, parent_room_id, name, creator_id, last_seq, membership_version, dissolved_at
+                FROM room
+                WHERE id = ? AND room_type = 'TOPIC' AND dissolved_at IS NULL
+                FOR UPDATE
+                """, topicId);
+        if (topicRows.isEmpty()) {
+            throw problem(404, "TOPIC_NOT_FOUND");
+        }
+        var row = new HashMap<String, Object>(topicRows.getFirst());
+        if (row.get("dissolved_at") != null || !parentId.equals(row.get("parent_room_id"))) {
+            throw problem(404, "TOPIC_NOT_FOUND");
+        }
+        row.put("parent_room_type", parentRoomType);
         return row;
     }
 
@@ -696,6 +736,33 @@ class TopicsController {
         return trimmed;
     }
 
+    private static boolean isEcmaTrimWhitespace(int cp) {
+        return cp == 0xFEFF
+                || cp == 0x2028
+                || cp == 0x2029
+                || Character.getType(cp) == Character.SPACE_SEPARATOR;
+    }
+
+    private static String trimEcmaWhitespace(String raw) {
+        int start = 0;
+        int end = raw.length();
+        while (start < end) {
+            int cp = raw.codePointAt(start);
+            if (!isEcmaTrimWhitespace(cp)) {
+                break;
+            }
+            start += Character.charCount(cp);
+        }
+        while (end > start) {
+            int cp = raw.codePointBefore(end);
+            if (!isEcmaTrimWhitespace(cp)) {
+                break;
+            }
+            end -= Character.charCount(cp);
+        }
+        return raw.substring(start, end);
+    }
+
     static String normalizeCustomCwd(JsonNode node) {
         if (node == null || node.isNull()) {
             return null;
@@ -704,14 +771,12 @@ class TopicsController {
             throw problem(400, "INVALID_ARGUMENT");
         }
         String raw = node.textValue();
-        // Check for NUL or ASCII control chars BEFORE trimming so "\t" or "\0" payloads don't slip through silently.
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            if (c == '\0' || (c <= 0x1F && c != ' ') || c == 0x7F) {
-                throw problem(400, "WORKSPACE_PATH_INVALID");
-            }
+        // Reject all Unicode CONTROL code points (C0 U+0000..U+001F, DEL U+007F, C1 U+0080..U+009F incl. U+0085 NEL)
+        // before trimming so control characters never slip through.
+        if (raw.codePoints().anyMatch(cp -> Character.getType(cp) == Character.CONTROL)) {
+            throw problem(400, "WORKSPACE_PATH_INVALID");
         }
-        String trimmed = raw.trim();
+        String trimmed = trimEcmaWhitespace(raw);
         if (trimmed.isEmpty()) {
             return null;
         }

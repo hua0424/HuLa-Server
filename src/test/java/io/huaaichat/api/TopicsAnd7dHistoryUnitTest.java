@@ -47,16 +47,93 @@ class TopicsAnd7dHistoryUnitTest {
         assertThat(TopicsController.normalizeCustomCwd(json.valueToTree("/" + "a".repeat(1023))))
                 .hasSize(1024);
 
-        assertProblem(400, "INVALID_ARGUMENT",
-                () -> TopicsController.normalizeCustomCwd(json.valueToTree(123)));
+        // MF-2: ECMAScript trim() Unicode whitespace (U+3000, U+00A0, U+FEFF, U+2028, U+2029)
+        assertThat(TopicsController.normalizeCustomCwd(json.valueToTree("\u3000"))).isNull();
+        assertThat(TopicsController.normalizeCustomCwd(json.valueToTree("\u00A0"))).isNull();
+        assertThat(TopicsController.normalizeCustomCwd(json.valueToTree("\uFEFF"))).isNull();
+        assertThat(TopicsController.normalizeCustomCwd(json.valueToTree("\u3000\u00A0\uFEFF \u2028\u2029"))).isNull();
+        assertThat(TopicsController.normalizeCustomCwd(json.valueToTree("\uFEFF\u3000\u00A0/workspace/repo-b\u00A0\u3000\uFEFF")))
+                .isEqualTo("/workspace/repo-b");
+
+        // MF-2: U+0085 (NEL) is Unicode CONTROL (Cc) and must NEVER be trimmed away (leading, middle, trailing, standalone)
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("\u0085")));
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("\u0085/workspace/a")));
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("/workspace/\u0085/a")));
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("/workspace/a\u0085")));
+        // Other C1 / C0 / DEL control code points
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("/bad\u0080path")));
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("/bad\u009Fpath")));
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("/bad\u007Fpath")));
         assertProblem(400, "WORKSPACE_PATH_INVALID",
                 () -> TopicsController.normalizeCustomCwd(json.valueToTree("/bad\0path")));
         assertProblem(400, "WORKSPACE_PATH_INVALID",
                 () -> TopicsController.normalizeCustomCwd(json.valueToTree("/bad\npath")));
         assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("/bad\rpath")));
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
                 () -> TopicsController.normalizeCustomCwd(json.valueToTree("\t")));
+
+        // MF-2: code-point length boundary including surrogate pairs (1024 ok, 1025 rejected)
+        String exact1024Supplementary = "\uD83D\uDE00".repeat(1024);
+        assertThat(TopicsController.normalizeCustomCwd(json.valueToTree(exact1024Supplementary)))
+                .isEqualTo(exact1024Supplementary);
+        assertProblem(400, "WORKSPACE_PATH_INVALID",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree("\uD83D\uDE00".repeat(1025))));
         assertProblem(400, "WORKSPACE_PATH_INVALID",
                 () -> TopicsController.normalizeCustomCwd(json.valueToTree("/" + "a".repeat(1024))));
+        assertProblem(400, "INVALID_ARGUMENT",
+                () -> TopicsController.normalizeCustomCwd(json.valueToTree(123)));
+    }
+
+    @Test
+    void mf1RequireTopicWritePathLocksParentWithLockInShareModeThenTopicWithForUpdate() {
+        var db = mock(JdbcTemplate.class);
+        var sessions = mock(HumanSession.class);
+        var changes = mock(GroupChanges.class);
+        var roomMembers = mock(RoomMembersCache.class);
+        var roomSequence = mock(RoomSequence.class);
+        var accessPolicy = mock(RoomAccessPolicy.class);
+        var controller = new TopicsController(db, sessions, changes, roomMembers, roomSequence, accessPolicy);
+
+        var req = new MockHttpServletRequest("PATCH", "/api/v2/topics/r_topic_1");
+        when(sessions.require(req)).thenReturn(new HumanSession.Session("s_1", "u_creator", "WINDOWS", Instant.MAX, Map.of()));
+        when(db.queryForList(contains("SELECT parent_room_id FROM room"), eq("r_topic_1")))
+                .thenReturn(List.of(fields("parent_room_id", "r_parent_1")));
+        when(db.queryForList(contains("LOCK IN SHARE MODE"), eq("r_parent_1")))
+                .thenReturn(List.of(fields("id", "r_parent_1", "room_type", "GROUP")));
+        when(db.queryForList(contains("FOR UPDATE"), eq("r_topic_1")))
+                .thenReturn(List.of(fields("id", "r_topic_1", "parent_room_id", "r_parent_1",
+                        "name", "Old", "creator_id", "u_creator", "last_seq", BigInteger.ZERO,
+                        "membership_version", 1, "dissolved_at", null)));
+        when(db.queryForObject("SELECT membership_version FROM room WHERE id=?", String.class, "r_topic_1"))
+                .thenReturn("2");
+        when(db.queryForObject("SELECT updated_at FROM room WHERE id=?", Object.class, "r_topic_1"))
+                .thenReturn(Timestamp.from(Instant.parse("2026-12-30T12:00:00Z")));
+
+        var resp = controller.rename("r_topic_1", json.valueToTree(fields("name", "NewName")), req);
+        assertThat(resp.get("name")).isEqualTo("NewName");
+
+        var inOrder = inOrder(db);
+        inOrder.verify(db).queryForList(argThat((String sql) ->
+                sql.contains("SELECT parent_room_id FROM room")
+                        && !sql.contains("FOR UPDATE")
+                        && !sql.contains("LOCK IN SHARE MODE")
+                        && !sql.contains("FOR SHARE")), eq("r_topic_1"));
+        inOrder.verify(db).queryForList(argThat((String sql) ->
+                sql.contains("LOCK IN SHARE MODE")
+                        && !sql.contains("FOR SHARE")
+                        && sql.contains("dissolved_at IS NULL")), eq("r_parent_1"));
+        inOrder.verify(db).queryForList(argThat((String sql) ->
+                sql.contains("FOR UPDATE")
+                        && sql.contains("room_type = 'TOPIC'")
+                        && sql.contains("dissolved_at IS NULL")), eq("r_topic_1"));
     }
 
     @Test
