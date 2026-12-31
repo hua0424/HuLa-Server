@@ -49,7 +49,7 @@ public class AccountController {
     @PostMapping("/auth/register")
     ResponseEntity<?> register(@RequestBody JsonNode body, HttpServletRequest request) {
         String clientType = text(body, "clientType", 16, false);
-        if (clientType != null && !List.of("H5", "ANDROID", "WINDOWS").contains(clientType)) {
+        if (clientType != null && !List.of("H5", "ANDROID", "IOS", "WINDOWS").contains(clientType)) {
             throw problem(400, "INVALID_ARGUMENT");
         }
         String origin = request.getHeader("Origin");
@@ -80,7 +80,7 @@ public class AccountController {
     @PostMapping("/auth/login")
     ResponseEntity<?> login(@RequestBody JsonNode body, HttpServletRequest request) {
         String clientType = text(body, "clientType", 16, true);
-        if (!List.of("H5", "ANDROID", "WINDOWS").contains(clientType)) throw problem(400, "INVALID_ARGUMENT");
+        if (!List.of("H5", "ANDROID", "IOS", "WINDOWS").contains(clientType)) throw problem(400, "INVALID_ARGUMENT");
         boolean h5 = clientType.equals("H5");
         if (h5) sessions.checkOrigin(request.getHeader("Origin"));
         String username = username(body);
