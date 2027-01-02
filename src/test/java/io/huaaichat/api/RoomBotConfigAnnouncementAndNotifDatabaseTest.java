@@ -691,6 +691,158 @@ class RoomBotConfigAnnouncementAndNotifDatabaseTest {
         assertThat(String.valueOf(explain.getFirst().get("key"))).isEqualTo("idx_notif_recipient_filter");
     }
 
+    // =========================================================================
+    // PR #167 Must-Fix 1: Real MySQL 5.7.41 single-table room_member lock verification
+    // =========================================================================
+
+    @Test
+    void mf1BotNicknameOnlyLocksRoomMemberAndIsNotBlockedByAccountOrBotExclusiveLocks() throws Exception {
+        seedHuman("u_owner", "Owner");
+        seedHuman("u_admin", "Admin");
+        seedHuman("u_member", "Member");
+        seedHuman("u_bot_owner", "BotOwner");
+        seedHuman("u_outsider", "Outsider");
+        seedHostAndBot("h_mf1", "u_bot_owner", "bot_mf1", "LockTestBot", "PUBLIC", "claude", "claude-sonnet-4-5", "medium");
+
+        String groupId = seedGroup("r_grp_mf1", "单表锁验证群", "u_owner");
+        addRoomMember(groupId, "u_admin", "ADMIN", 0, 0);
+        addRoomMember(groupId, "u_member", "MEMBER", 0, 0);
+        addRoomMember(groupId, "u_bot_owner", "MEMBER", 0, 0);
+        addRoomMember(groupId, "bot_mf1", "BOT", 0, 0);
+
+        // Hold uncommitted FOR UPDATE exclusive locks on BOTH account(id='bot_mf1') AND bot(bot_id='bot_mf1')
+        // in an independent MySQL connection. If botNickname joined account/bot under FOR UPDATE, it would block/timeout!
+        try (var lockConn = ds.getConnection()) {
+            lockConn.setAutoCommit(false);
+            try (var psAcc = lockConn.prepareStatement("SELECT id FROM account WHERE id = ? FOR UPDATE");
+                 var psBot = lockConn.prepareStatement("SELECT bot_id FROM bot WHERE bot_id = ? FOR UPDATE")) {
+                psAcc.setString(1, "bot_mf1");
+                try (var rs = psAcc.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                }
+                psBot.setString(1, "bot_mf1");
+                try (var rs = psBot.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                }
+
+                // Run botNickname inside a real READ_COMMITTED transaction with short lock wait timeout.
+                var tx = new TransactionTemplate(txManager);
+                tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+                tx.setTimeout(5);
+
+                // Bot owner update succeeds without blocking on held account/bot X locks!
+                var updated = tx.execute(s -> {
+                    db.execute("SET SESSION innodb_lock_wait_timeout = 2");
+                    return groups.botNickname(groupId, "bot_mf1",
+                            json.valueToTree(fields("nicknameInRoom", "无锁读验昵称")), humanReq("u_bot_owner"));
+                });
+                assertThat(updated).isEqualTo(fields("roomId", groupId, "userId", "bot_mf1", "nicknameInRoom", "无锁读验昵称"));
+
+                // Admin clear succeeds without blocking on held account/bot X locks!
+                var cleared = tx.execute(s -> {
+                    db.execute("SET SESSION innodb_lock_wait_timeout = 2");
+                    return groups.botNickname(groupId, "bot_mf1",
+                            json.valueToTree(fields("nicknameInRoom", "")), humanReq("u_admin"));
+                });
+                assertThat(cleared).isEqualTo(fields("roomId", groupId, "userId", "bot_mf1", "nicknameInRoom", null));
+
+                // Error-code matrix preserved while account/bot X locks are held.
+                assertProblem(404, "ROOM_FORBIDDEN", () -> tx.execute(s -> groups.botNickname(groupId, "bot_mf1",
+                        json.valueToTree(fields("nicknameInRoom", "x")), humanReq("u_outsider"))));
+                assertProblem(404, "MEMBER_NOT_FOUND", () -> tx.execute(s -> groups.botNickname(groupId, "u_outsider",
+                        json.valueToTree(fields("nicknameInRoom", "x")), humanReq("u_owner"))));
+                assertProblem(400, "INVALID_ARGUMENT", () -> tx.execute(s -> groups.botNickname(groupId, "u_member",
+                        json.valueToTree(fields("nicknameInRoom", "x")), humanReq("u_owner"))));
+                assertProblem(403, "GROUP_PERMISSION_DENIED", () -> tx.execute(s -> groups.botNickname(groupId, "bot_mf1",
+                        json.valueToTree(fields("nicknameInRoom", "x")), humanReq("u_member"))));
+            } finally {
+                lockConn.rollback();
+            }
+        }
+    }
+
+    // =========================================================================
+    // PR #167 Must-Fix 2: Real MySQL 5.7.41 legacy updateBotWorkspace validation, unified 404 & resolved patch
+    // =========================================================================
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void mf2LegacyUpdateBotWorkspaceUnifies404RoomForbiddenAndPreservesFrameworkOverrideOnResolvedPatch() {
+        seedHuman("u_owner", "Owner");
+        seedHuman("u_other", "Other");
+        seedHuman("u_unjoined", "Unjoined");
+        seedHuman("u_outsider", "Outsider");
+        seedHostAndBot("h_mf2", "u_owner", "bot_mf2", "WsBot", "PUBLIC", "claude", "claude-sonnet-4-5", "high");
+        seedFriendship("u_owner", "bot_mf2");
+
+        String groupId = seedGroup("r_grp_mf2", "话题目录重构群", "u_owner");
+        addRoomMember(groupId, "u_other", "MEMBER", 0, 0);
+        addRoomMember(groupId, "u_unjoined", "MEMBER", 0, 0);
+        addRoomMember(groupId, "bot_mf2", "BOT", 0, 0);
+        String dmId = (String) directRooms.openDirectRoom("u_owner", "bot_mf2").getBody().get("roomId");
+
+        String topicId = (String) ((Map<String, Object>) topics.create(groupId,
+                json.valueToTree(fields("name", "活跃话题", "memberIds", List.of("u_other", "bot_mf2"))),
+                humanReq("u_owner")).getBody().get("topic")).get("topicId");
+        String dissolvedTopicId = (String) ((Map<String, Object>) topics.create(groupId,
+                json.valueToTree(fields("name", "已删话题", "memberIds", List.of("bot_mf2"))),
+                humanReq("u_owner")).getBody().get("topic")).get("topicId");
+        topics.delete(dissolvedTopicId, humanReq("u_owner"));
+
+        // 1. Malformed input -> 400 INVALID_ARGUMENT; invalid path -> 400 WORKSPACE_PATH_INVALID.
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", 123)), humanReq("u_owner")));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.createObjectNode(), humanReq("u_owner")));
+        assertProblem(400, "WORKSPACE_PATH_INVALID", () -> topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "/bad\u0085path")), humanReq("u_owner")));
+
+        // 2. Unified 404 ROOM_FORBIDDEN across nonexistent topic, dissolved topic, non-topic rooms, and non-members.
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.updateBotWorkspace("r_nonexistent_topic", "bot_mf2",
+                json.valueToTree(fields("customCwd", "/ws/ok")), humanReq("u_owner")));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.updateBotWorkspace(dissolvedTopicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "/ws/ok")), humanReq("u_owner")));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.updateBotWorkspace(groupId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "/ws/ok")), humanReq("u_owner")));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.updateBotWorkspace(dmId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "/ws/ok")), humanReq("u_owner")));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "/ws/ok")), humanReq("u_outsider")));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "/ws/ok")), humanReq("u_unjoined")));
+
+        // 3. Active topic member who is NOT bot owner still returns 403 TOPIC_PERMISSION_DENIED.
+        assertProblem(403, "TOPIC_PERMISSION_DENIED", () -> topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "/ws/evil")), humanReq("u_other")));
+
+        // 4. Resolved workspace-only patch preserves existing frameworkId/modelId/config_generation untouched.
+        var cfgPut = roomBotConfigs.put(topicId, "bot_mf2",
+                json.valueToTree(fields("frameworkId", "codex", "modelId", "gpt-5")), humanReq("u_owner"));
+        assertThat(cfgPut.get("configGeneration")).isEqualTo("2");
+        assertThat(cfgPut.get("workspaceGeneration")).isEqualTo("1");
+
+        var wsPut1 = topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "  /ws/resolved-a  ")), humanReq("u_owner"));
+        assertThat(wsPut1.get("customCwd")).isEqualTo("/ws/resolved-a");
+        assertThat(wsPut1.get("workspaceGeneration")).isEqualTo("2");
+
+        var wsClear = topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "")), humanReq("u_owner"));
+        assertThat(wsClear.get("customCwd")).isNull();
+        assertThat(wsClear.get("workspaceGeneration")).isEqualTo("3");
+
+        var row = db.queryForMap("SELECT * FROM room_bot_config WHERE room_id=? AND bot_id='bot_mf2'", topicId);
+        assertThat(row.get("framework_id")).isEqualTo("codex");
+        assertThat(row.get("model_id")).isEqualTo("gpt-5");
+        assertThat(((Number) row.get("config_generation")).longValue()).isEqualTo(2L);
+        assertThat(((Number) row.get("workspace_generation")).longValue()).isEqualTo(3L);
+
+        // 5. Parent-dissolved topic also unifies on 404 ROOM_FORBIDDEN.
+        groups.dissolve(groupId, humanReq("u_owner"));
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.updateBotWorkspace(topicId, "bot_mf2",
+                json.valueToTree(fields("customCwd", "/ws/after-dissolve")), humanReq("u_owner")));
+    }
+
     // ---- helpers ----
 
     @SuppressWarnings("unchecked")

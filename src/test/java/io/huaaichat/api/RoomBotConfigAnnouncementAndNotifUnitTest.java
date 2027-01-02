@@ -347,6 +347,129 @@ class RoomBotConfigAnnouncementAndNotifUnitTest {
         assertThat(empty.get("nextCursor")).isNull();
     }
 
+    // =========================================================================
+    // PR #167 Must-Fix 1 & Must-Fix 2 targeted unit regressions
+    // =========================================================================
+
+    @Test
+    void mf1BotNicknameLocksOnlySingleRoomMemberTableAndReadsAccountAndBotUnlocked() {
+        var db = mock(JdbcTemplate.class);
+        var sessions = mock(HumanSession.class);
+        var changes = mock(GroupChanges.class);
+        var avatars = mock(AvatarController.class);
+        var controller = new GroupRoomsController(db, sessions, changes, avatars, new BotPolicy("ALL"));
+
+        var req = new MockHttpServletRequest("PATCH", "/api/v2/rooms/r_grp/members/bot_1/nickname");
+        when(sessions.require(req)).thenReturn(new HumanSession.Session("s_1", "u_bot_owner", "WINDOWS", Instant.MAX, Map.of()));
+        when(db.queryForList("SELECT * FROM room WHERE id=? AND room_type='GROUP' AND dissolved_at IS NULL", "r_grp"))
+                .thenReturn(List.of(fields("id", "r_grp", "room_type", "GROUP")));
+        when(db.queryForList("SELECT role FROM room_member WHERE room_id=? AND user_id=? AND active=1",
+                String.class, "r_grp", "u_bot_owner"))
+                .thenReturn(List.of("MEMBER"));
+        when(db.queryForList(contains("FROM room_member"), eq("r_grp"), eq("bot_1")))
+                .thenReturn(List.of(fields("nickname_in_room", null)));
+        when(db.queryForList("SELECT account_type FROM account WHERE id = ?", String.class, "bot_1"))
+                .thenReturn(List.of("BOT"));
+        when(db.queryForList("SELECT owner_id FROM bot WHERE bot_id = ?", String.class, "bot_1"))
+                .thenReturn(List.of("u_bot_owner"));
+
+        var resp = controller.botNickname("r_grp", "bot_1",
+                json.valueToTree(fields("nicknameInRoom", "小助手")), req);
+        assertThat(resp).isEqualTo(fields("roomId", "r_grp", "userId", "bot_1", "nicknameInRoom", "小助手"));
+
+        var inOrder = inOrder(db);
+        // Only single-table room_member carries FOR UPDATE (no JOIN with account/bot).
+        inOrder.verify(db).queryForList(argThat((String sql) ->
+                sql.contains("FROM room_member")
+                        && sql.contains("FOR UPDATE")
+                        && !sql.toUpperCase(Locale.ROOT).contains("JOIN")
+                        && !sql.contains("account")
+                        && !sql.contains("bot")), eq("r_grp"), eq("bot_1"));
+        // account.account_type and bot.owner_id are separate plain unlocked queries.
+        inOrder.verify(db).queryForList(argThat((String sql) ->
+                sql.equals("SELECT account_type FROM account WHERE id = ?")
+                        && !sql.contains("FOR UPDATE")
+                        && !sql.contains("LOCK IN SHARE MODE")
+                        && !sql.contains("FOR SHARE")), eq(String.class), eq("bot_1"));
+        inOrder.verify(db).queryForList(argThat((String sql) ->
+                sql.equals("SELECT owner_id FROM bot WHERE bot_id = ?")
+                        && !sql.contains("FOR UPDATE")
+                        && !sql.contains("LOCK IN SHARE MODE")
+                        && !sql.contains("FOR SHARE")), eq(String.class), eq("bot_1"));
+        inOrder.verify(db).update(contains("UPDATE room_member SET nickname_in_room=?"),
+                eq("小助手"), eq("r_grp"), eq("bot_1"));
+        verify(changes).roomEvent("r_grp", "MEMBER_PROFILE_CHANGED", null, (String) null);
+    }
+
+    @Test
+    void mf2UpdateBotWorkspaceRejectsInvalidInputBeforeAnyDbQueryOrLockAndAvoidsDuplicateAuth() {
+        var db = mock(JdbcTemplate.class);
+        var sessions = mock(HumanSession.class);
+        var changes = mock(GroupChanges.class);
+        var roomMembers = mock(RoomMembersCache.class);
+        var roomSequence = mock(RoomSequence.class);
+        var accessPolicy = mock(RoomAccessPolicy.class);
+        var roomBotConfigs = new RoomBotConfigs(db, sessions, accessPolicy);
+        var topics = new TopicsController(db, sessions, changes, roomMembers, roomSequence, accessPolicy, roomBotConfigs);
+
+        var req = new MockHttpServletRequest("PUT", "/api/v2/topics/r_t1/bot-workspaces/bot_1");
+        when(sessions.require(req)).thenReturn(new HumanSession.Session("s_1", "u_owner", "WINDOWS", Instant.MAX, Map.of()));
+
+        // 1. Non-object / missing field / non-string customCwd -> 400 INVALID_ARGUMENT with ZERO DB queries and ZERO locks.
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.updateBotWorkspace("r_t1", "bot_1", null, req));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.updateBotWorkspace("r_t1", "bot_1", json.createArrayNode(), req));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.updateBotWorkspace("r_t1", "bot_1", json.createObjectNode(), req));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.updateBotWorkspace("r_t1", "bot_1",
+                json.valueToTree(fields("customCwd", 123)), req));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.updateBotWorkspace("r_t1", "bot_1",
+                json.valueToTree(fields("customCwd", true)), req));
+        assertProblem(400, "INVALID_ARGUMENT", () -> topics.updateBotWorkspace("r_t1", "bot_1",
+                json.valueToTree(fields("customCwd", List.of("/a"))), req));
+        // 2. Invalid path content (control char incl. U+0085, >1024 code points) -> 400 WORKSPACE_PATH_INVALID with ZERO DB queries.
+        assertProblem(400, "WORKSPACE_PATH_INVALID", () -> topics.updateBotWorkspace("r_t1", "bot_1",
+                json.valueToTree(fields("customCwd", "/bad\0path")), req));
+        assertProblem(400, "WORKSPACE_PATH_INVALID", () -> topics.updateBotWorkspace("r_t1", "bot_1",
+                json.valueToTree(fields("customCwd", "/bad\u0085path")), req));
+        assertProblem(400, "WORKSPACE_PATH_INVALID", () -> topics.updateBotWorkspace("r_t1", "bot_1",
+                json.valueToTree(fields("customCwd", "/" + "a".repeat(1024))), req));
+        verifyNoInteractions(db, accessPolicy);
+
+        // 3. Missing topic returns unified 404 ROOM_FORBIDDEN (not TOPIC_NOT_FOUND).
+        when(db.queryForList(contains("SELECT parent_room_id FROM room"), eq("r_missing"))).thenReturn(List.of());
+        assertProblem(404, "ROOM_FORBIDDEN", () -> topics.updateBotWorkspace("r_missing", "bot_1",
+                json.valueToTree(fields("customCwd", "/valid")), req));
+
+        // 4. Valid path: parent LOCK IN SHARE MODE -> topic FOR UPDATE -> SINGLE accessPolicy.access() -> upsertResolved.
+        when(db.queryForList(contains("SELECT parent_room_id FROM room"), eq("r_t1")))
+                .thenReturn(List.of(fields("parent_room_id", "r_grp")));
+        when(db.queryForList(contains("LOCK IN SHARE MODE"), eq("r_grp")))
+                .thenReturn(List.of(fields("id", "r_grp", "room_type", "GROUP")));
+        when(db.queryForList(contains("room_type = 'TOPIC'"), eq("r_t1")))
+                .thenReturn(List.of(fields("id", "r_t1", "parent_room_id", "r_grp")));
+        when(accessPolicy.access("r_t1", "u_owner", false, false))
+                .thenReturn(new RoomAccess("r_t1", "r_grp", "TOPIC", "GROUP", "r_t1",
+                        BigInteger.ONE, BigInteger.ZERO, BigInteger.ZERO, BigInteger.ZERO, "1", null, false, false));
+        when(db.queryForList(contains("FROM bot b JOIN account a"), eq("bot_1")))
+                .thenReturn(List.of(fields("bot_id", "bot_1", "owner_id", "u_owner", "enabled", 1, "deleted_at", null, "status", "ACTIVE")));
+        when(db.queryForList("SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1", "r_t1", "bot_1"))
+                .thenReturn(List.of(fields("user_id", "bot_1")));
+        when(db.queryForList("SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1", "r_grp", "bot_1"))
+                .thenReturn(List.of(fields("user_id", "bot_1")));
+        when(db.queryForList(contains("FROM room_bot_config"), eq("r_t1"), eq("bot_1")))
+                .thenReturn(List.of());
+        when(db.queryForMap(contains("FROM room_bot_config"), eq("r_t1"), eq("bot_1")))
+                .thenReturn(fields("custom_cwd", "/valid/dir", "framework_id", null, "model_id", null, "reasoning_effort", null,
+                        "config_generation", 1L, "workspace_generation", 2L,
+                        "updated_at", Timestamp.from(Instant.parse("2027-01-02T10:00:00Z"))));
+
+        var resp = topics.updateBotWorkspace("r_t1", "bot_1",
+                json.valueToTree(fields("customCwd", "  /valid/dir  ")), req);
+        assertThat(resp.get("topicId")).isEqualTo("r_t1");
+        assertThat(resp.get("customCwd")).isEqualTo("/valid/dir");
+        assertThat(resp.get("workspaceGeneration")).isEqualTo("2");
+        verify(accessPolicy, times(1)).access("r_t1", "u_owner", false, false);
+    }
+
     private static void assertProblem(int status, String code, Runnable action) {
         assertThatThrownBy(action::run)
                 .isInstanceOfSatisfying(ChatApi.Problem.class, ex -> {

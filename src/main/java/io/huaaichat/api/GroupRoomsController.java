@@ -245,26 +245,31 @@ class GroupRoomsController {
         }
         group(roomId, false);
         String actorRole = activeRole(roomId, actor);
-        var rows = db.queryForList("""
-                SELECT m.nickname_in_room, a.account_type, b.owner_id
-                FROM room_member m
-                JOIN account a ON a.id = m.user_id
-                LEFT JOIN bot b ON b.bot_id = m.user_id
-                WHERE m.room_id = ? AND m.user_id = ? AND m.active = 1
+        // Lock ONLY the single room_member row (never join account/bot under FOR UPDATE).
+        var memberRows = db.queryForList("""
+                SELECT nickname_in_room
+                FROM room_member
+                WHERE room_id = ? AND user_id = ? AND active = 1
                 FOR UPDATE
                 """, roomId, targetBotId);
-        if (rows.isEmpty()) {
+        if (memberRows.isEmpty()) {
             throw problem(404, "MEMBER_NOT_FOUND");
         }
-        var row = rows.getFirst();
-        if (!"BOT".equals(row.get("account_type"))) {
+        // Plain unlocked reads for account.account_type and bot.owner_id.
+        var accountTypes = db.queryForList(
+                "SELECT account_type FROM account WHERE id = ?",
+                String.class, targetBotId);
+        if (accountTypes.isEmpty() || !"BOT".equals(accountTypes.getFirst())) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        String botOwnerId = (String) row.get("owner_id");
+        var botOwners = db.queryForList(
+                "SELECT owner_id FROM bot WHERE bot_id = ?",
+                String.class, targetBotId);
+        String botOwnerId = botOwners.isEmpty() ? null : botOwners.getFirst();
         if (!actor.equals(botOwnerId) && !GroupPolicy.isManager(actorRole)) {
             throw problem(403, "GROUP_PERMISSION_DENIED");
         }
-        if (!Objects.equals(nickname, row.get("nickname_in_room"))) {
+        if (!Objects.equals(nickname, memberRows.getFirst().get("nickname_in_room"))) {
             db.update("""
                     UPDATE room_member SET nickname_in_room=?,updated_at=UTC_TIMESTAMP(3)
                     WHERE room_id=? AND user_id=? AND active=1

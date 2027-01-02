@@ -440,13 +440,12 @@ class TopicsController {
         String actor = sessions.require(request).userId();
         String tid = identifier(topicId);
         String targetBotId = identifier(botId);
-        if (input == null || !input.isObject() || !input.has("customCwd")) {
-            throw problem(400, "INVALID_ARGUMENT");
-        }
-        var topic = requireTopic(tid, true);
-        String parentId = (String) topic.get("parent_room_id");
-        String parentType = (String) topic.get("parent_room_type");
-        var saved = roomBotConfigs.updateWorkspaceOnly(tid, parentId, parentType, targetBotId, actor, input);
+        // Pure pre-DB validation: zero DB queries and zero row locks on malformed input or invalid customCwd.
+        RoomBotConfigs.ParsedPatch patch = RoomBotConfigs.parseWorkspaceOnlyPatch(input);
+        // Positive lock order (parent LOCK IN SHARE MODE -> topic FOR UPDATE) then single access check;
+        // missing/dissolved/non-topic/parent-dissolved and non-member unify on 404 ROOM_FORBIDDEN.
+        RoomAccess access = roomBotConfigs.lockTopicAndAuthorize(tid, actor);
+        var saved = roomBotConfigs.upsertResolved(tid, access, targetBotId, actor, patch, "TOPIC_PERMISSION_DENIED");
         return fields(
                 "topicId", tid,
                 "botId", saved.get("botId"),

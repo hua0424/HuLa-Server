@@ -79,7 +79,7 @@ class RoomBotConfigs {
         ParsedPatch patch = parsePatch(input, false);
         RoomAccess access = lockRoomAndAuthorize(rid, actor);
         String forbiddenCode = access.isTopic() ? "TOPIC_PERMISSION_DENIED" : "GROUP_PERMISSION_DENIED";
-        return applyPatch(rid, access, targetBotId, actor, patch, forbiddenCode);
+        return upsertResolved(rid, access, targetBotId, actor, patch, forbiddenCode);
     }
 
     /**
@@ -142,17 +142,23 @@ class RoomBotConfigs {
     }
 
     /**
-     * Thin-proxy helper for {@code PUT /api/v2/topics/{topicId}/bot-workspaces/{botId}}.
-     * Caller has already locked the topic room (parent S -> topic X) and verified topic membership.
+     * Locates and locks a TOPIC room in positive lock order (parent {@code LOCK IN SHARE MODE} -> topic {@code FOR UPDATE})
+     * and performs a single {@link RoomAccessPolicy#access} check. Missing, dissolved, non-topic, parent-dissolved, and
+     * non-member requests all unify on {@code 404 ROOM_FORBIDDEN}.
      */
-    Map<String, Object> updateWorkspaceOnly(String topicId, String parentRoomId, String parentRoomType,
-                                            String targetBotId, String actor, JsonNode input) {
-        if (input == null || !input.isObject() || !input.has("customCwd")) {
-            throw problem(400, "INVALID_ARGUMENT");
+    RoomAccess lockTopicAndAuthorize(String topicId, String actor) {
+        var lookup = db.queryForList("""
+                SELECT parent_room_id FROM room
+                WHERE id = ? AND room_type = 'TOPIC' AND dissolved_at IS NULL
+                """, topicId);
+        if (lookup.isEmpty()) {
+            throw problem(404, "ROOM_FORBIDDEN");
         }
-        ParsedPatch patch = parsePatch(input, true);
-        RoomAccess access = accessPolicy.access(topicId, actor, false, false);
-        return applyPatch(topicId, access, targetBotId, actor, patch, "TOPIC_PERMISSION_DENIED");
+        String parentId = (String) lookup.getFirst().get("parent_room_id");
+        if (parentId == null) {
+            throw problem(404, "ROOM_FORBIDDEN");
+        }
+        return lockTopicByParentAndAuthorize(topicId, parentId, actor);
     }
 
     /**
@@ -170,6 +176,27 @@ class RoomBotConfigs {
         }
     }
 
+    private RoomAccess lockTopicByParentAndAuthorize(String topicId, String parentId, String actor) {
+        // Positive lock order matching #636 / #645: parent (LOCK IN SHARE MODE) -> topic (FOR UPDATE).
+        var parentRows = db.queryForList("""
+                SELECT id, room_type FROM room
+                WHERE id = ? AND dissolved_at IS NULL
+                LOCK IN SHARE MODE
+                """, parentId);
+        if (parentRows.isEmpty() || parentRows.getFirst().get("room_type") == null) {
+            throw problem(404, "ROOM_FORBIDDEN");
+        }
+        var topicRows = db.queryForList("""
+                SELECT id, parent_room_id FROM room
+                WHERE id = ? AND room_type = 'TOPIC' AND dissolved_at IS NULL
+                FOR UPDATE
+                """, topicId);
+        if (topicRows.isEmpty() || !parentId.equals(topicRows.getFirst().get("parent_room_id"))) {
+            throw problem(404, "ROOM_FORBIDDEN");
+        }
+        return accessPolicy.access(topicId, actor, false, false);
+    }
+
     private RoomAccess lockRoomAndAuthorize(String roomId, String actor) {
         var lookup = db.queryForList("""
                 SELECT id, room_type, parent_room_id, dissolved_at FROM room WHERE id = ?
@@ -183,24 +210,7 @@ class RoomBotConfigs {
             if (parentId == null) {
                 throw problem(404, "ROOM_FORBIDDEN");
             }
-            // Positive lock order matching #636 / #645: parent (LOCK IN SHARE MODE) -> topic (FOR UPDATE).
-            var parentRows = db.queryForList("""
-                    SELECT id, room_type FROM room
-                    WHERE id = ? AND dissolved_at IS NULL
-                    LOCK IN SHARE MODE
-                    """, parentId);
-            if (parentRows.isEmpty() || parentRows.getFirst().get("room_type") == null) {
-                throw problem(404, "ROOM_FORBIDDEN");
-            }
-            var topicRows = db.queryForList("""
-                    SELECT id, parent_room_id FROM room
-                    WHERE id = ? AND room_type = 'TOPIC' AND dissolved_at IS NULL
-                    FOR UPDATE
-                    """, roomId);
-            if (topicRows.isEmpty() || !parentId.equals(topicRows.getFirst().get("parent_room_id"))) {
-                throw problem(404, "ROOM_FORBIDDEN");
-            }
-            return accessPolicy.access(roomId, actor, false, false);
+            return lockTopicByParentAndAuthorize(roomId, parentId, actor);
         }
         if ("GROUP".equals(roomType)) {
             var groupRows = db.queryForList("""
@@ -219,8 +229,11 @@ class RoomBotConfigs {
         throw problem(400, "INVALID_ARGUMENT");
     }
 
-    private Map<String, Object> applyPatch(String roomId, RoomAccess access, String targetBotId,
-                                           String actor, ParsedPatch patch, String forbiddenCode) {
+    /**
+     * Persists an already-validated {@link ParsedPatch} under a room lock already held and authorized by the caller.
+     */
+    Map<String, Object> upsertResolved(String roomId, RoomAccess access, String targetBotId,
+                                       String actor, ParsedPatch patch, String forbiddenCode) {
         var botRows = db.queryForList("""
                 SELECT b.bot_id, b.owner_id, b.enabled, b.deleted_at, a.status
                 FROM bot b JOIN account a ON a.id = b.bot_id
@@ -416,12 +429,19 @@ class RoomBotConfigs {
 
     // ---- Pure input parsing & validation helpers ----
 
-    private record ParsedPatch(
+    record ParsedPatch(
             boolean hasCustomCwd, String customCwd,
             boolean hasFrameworkId, String frameworkId,
             boolean hasModelId, String modelId,
             boolean hasReasoningEffort, String reasoningEffort
     ) {}
+
+    static ParsedPatch parseWorkspaceOnlyPatch(JsonNode input) {
+        if (input == null || !input.isObject() || !input.has("customCwd")) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        return parsePatch(input, true);
+    }
 
     private static ParsedPatch parsePatch(JsonNode input, boolean workspaceOnly) {
         boolean hasCustomCwd = input.has("customCwd");
