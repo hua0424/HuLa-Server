@@ -142,6 +142,72 @@ class Bots {
         db.update("UPDATE account SET status='DISABLED',updated_at=UTC_TIMESTAMP(3) WHERE id=?", botId);
     }
 
+    @GetMapping("/api/v2/bots/{botId}/runtime")
+    @Transactional(readOnly = true)
+    Map<String, Object> runtime(@PathVariable String botId,
+                                @RequestParam(required = false) String roomId,
+                                HttpServletRequest request) {
+        String actor = humans.require(request).userId();
+        String targetBotId = identifier(botId);
+        var botRows = db.queryForList("""
+                SELECT b.bot_id, b.owner_id, b.framework_id, b.model_id, b.reasoning_effort,
+                       b.enabled, b.deleted_at, a.status
+                FROM bot b
+                JOIN account a ON a.id = b.bot_id
+                WHERE b.bot_id = ?
+                """, targetBotId);
+        if (botRows.isEmpty()
+                || botRows.getFirst().get("deleted_at") != null
+                || !"ACTIVE".equals(botRows.getFirst().get("status"))) {
+            throw problem(404, "BOT_NOT_FOUND");
+        }
+        var botRow = botRows.getFirst();
+        if (roomId != null && !roomId.isEmpty()) {
+            String rid = identifier(roomId);
+            RoomAccess access = RoomAccessPolicy.access(db, rid, actor, false, false);
+            boolean botActiveInRoom = !db.queryForList(
+                    "SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1",
+                    rid, targetBotId).isEmpty();
+            boolean botActiveInParent = !(access.isTopic() && "GROUP".equals(access.parentRoomType()))
+                    || !db.queryForList(
+                    "SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1",
+                    access.governanceRoomId(), targetBotId).isEmpty();
+            if (!botActiveInRoom || !botActiveInParent) {
+                throw problem(404, "MEMBER_NOT_FOUND");
+            }
+            var roomMeta = new RoomBotConfigs.RoomMeta(
+                    rid, access.roomType(),
+                    access.isTopic() ? access.governanceRoomId() : null,
+                    access.parentRoomType());
+            EffectiveBotConfig effective = RoomBotConfigs.resolveEffective(db, roomMeta, targetBotId, botRow);
+            return fields(
+                    "botId", targetBotId,
+                    "roomId", rid,
+                    "frameworkId", effective.frameworkId(),
+                    "modelId", effective.modelId(),
+                    "reasoningEffort", effective.reasoningEffort());
+        }
+        boolean visible = actor.equals(botRow.get("owner_id"))
+                || ContactsController.isFriend(db, ContactsController.Pair.of(actor, targetBotId))
+                || Boolean.TRUE.equals(db.queryForObject("""
+                        SELECT EXISTS (
+                          SELECT 1 FROM room_member m1
+                          JOIN room_member m2 ON m2.room_id = m1.room_id AND m2.user_id = ? AND m2.active = 1
+                          JOIN room r ON r.id = m1.room_id AND r.room_type = 'GROUP' AND r.dissolved_at IS NULL
+                          WHERE m1.user_id = ? AND m1.active = 1
+                        )
+                        """, Boolean.class, targetBotId, actor));
+        if (!visible) {
+            throw problem(404, "BOT_NOT_FOUND");
+        }
+        EffectiveBotConfig effective = EffectiveBotConfig.resolve(botRow, null, null);
+        return fields(
+                "botId", targetBotId,
+                "frameworkId", effective.frameworkId(),
+                "modelId", effective.modelId(),
+                "reasoningEffort", effective.reasoningEffort());
+    }
+
     @GetMapping("/api/v2/bots/{botId}/access")
     @Transactional(readOnly = true)
     Map<String, Object> access(@PathVariable String botId, HttpServletRequest request) {

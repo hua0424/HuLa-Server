@@ -585,13 +585,14 @@ class AcceptedGroupTaskDatabaseTest {
 
     @Test void archiveBatchPersistsClientMessageIdAndSourceRunIdAndTieredReadFallsBackToMysql() {
         String cid1 = UUID.randomUUID().toString();
+        Instant archiveBase = Instant.now().minusSeconds(120);
         var humanMsg = fields("messageId", id("m_"), "seq", "10", "senderId", sender, "senderType", "HUMAN",
                 "kind", "TEXT", "body", fields("text", "archived human"), "mentions", List.of(),
-                "inReplyTo", null, "committedAt", "2026-12-24T10:00:00.000Z", "clientMessageId", cid1);
+                "inReplyTo", null, "committedAt", HumanSession.time(archiveBase), "clientMessageId", cid1);
         String runId = id("run_");
         var botMsg = fields("messageId", id("m_"), "seq", "11", "senderId", target, "senderType", "BOT",
                 "kind", "TEXT", "body", fields("text", "archived bot"), "mentions", List.of(),
-                "inReplyTo", humanMsg.get("messageId"), "committedAt", "2026-12-24T10:01:00.000Z");
+                "inReplyTo", humanMsg.get("messageId"), "committedAt", HumanSession.time(archiveBase.plusSeconds(60)));
 
         var archive = new MessageArchiveConsumer(db, manager, outbox,
                 (org.apache.rocketmq.client.consumer.DefaultLitePullConsumer) null,

@@ -12,9 +12,11 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.DateTimeException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import static io.huaaichat.api.ChatApi.*;
@@ -24,41 +26,77 @@ import static io.huaaichat.api.ChatApi.*;
 @RequestMapping("/api/v2/notifications")
 class NotificationsController {
     private static final Pattern NOTICE_ID = Pattern.compile("n_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    private static final Set<String> ALLOWED_KINDS = Set.of("CONTACT_REQUEST", "ROOM_INVITE");
+    private static final Set<String> ALLOWED_STATUSES = Set.of("PENDING", "ACCEPTED", "DECLINED", "EXPIRED");
     private final JdbcTemplate db;
     private final HumanSession sessions;
     private final GroupChanges changes;
     private final boolean n2Enabled;
 
     NotificationsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
-                            @Value("${aichat.notifications.v2-enabled:false}") boolean n2Enabled) {
+                            @Value("${aichat.notifications.v2-enabled:true}") boolean n2Enabled) {
         this.db = db;
         this.sessions = sessions;
         this.changes = changes;
         this.n2Enabled = n2Enabled;
     }
 
+    Map<String, Object> notifications(String cursor, int limit, HttpServletRequest request) {
+        return notifications(cursor, limit, null, null, request);
+    }
+
     @GetMapping
     Map<String, Object> notifications(@RequestParam(defaultValue = "") String cursor,
-                                      @RequestParam(defaultValue = "30") int limit, HttpServletRequest request) {
+                                      @RequestParam(defaultValue = "30") int limit,
+                                      @RequestParam(required = false) String kind,
+                                      @RequestParam(required = false) String status,
+                                      HttpServletRequest request) {
         String actor = sessions.require(request).userId();
         limit(limit, 100);
-        boolean newer = cursor.startsWith("n2.") || cursor.isEmpty() && n2Enabled;
+        String safeCursor = cursor == null ? "" : cursor;
+        String kindFilter = (kind == null || kind.isEmpty()) ? null : kind;
+        if (kindFilter != null && !ALLOWED_KINDS.contains(kindFilter)) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        String statusFilter = (status == null || status.isEmpty()) ? null : status;
+        if (statusFilter != null && !ALLOWED_STATUSES.contains(statusFilter)) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        boolean filtered = kindFilter != null || statusFilter != null;
+        if (filtered && !safeCursor.isEmpty() && !safeCursor.startsWith("n2.")) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        boolean newer = filtered || safeCursor.startsWith("n2.") || (safeCursor.isEmpty() && n2Enabled);
         List<Map<String, Object>> rows;
-        if (cursor.startsWith("n2.")) {
-            Cursor key = Cursor.decode(cursor, actor);
-            rows = db.queryForList("""
-                    SELECT * FROM notification WHERE recipient_id=? AND (created_at<? OR (created_at=? AND id<?))
-                    ORDER BY created_at DESC,id DESC LIMIT ?
-                    """, actor, key.time, key.time, key.id, limit + 1);
-        } else if (newer) {
-            rows = db.queryForList("""
-                    SELECT * FROM notification WHERE recipient_id=? ORDER BY created_at DESC,id DESC LIMIT ?
-                    """, actor, limit + 1);
+        if (newer) {
+            var sql = new StringBuilder("SELECT * FROM notification WHERE recipient_id=?");
+            var args = new ArrayList<Object>(7);
+            args.add(actor);
+            if (kindFilter != null) {
+                sql.append(" AND kind=?");
+                args.add(kindFilter);
+            }
+            if (statusFilter != null) {
+                sql.append(" AND status=?");
+                args.add(statusFilter);
+            }
+            if (safeCursor.startsWith("n2.")) {
+                Cursor key = Cursor.decode(safeCursor, actor);
+                sql.append(" AND (created_at<? OR (created_at=? AND id<?))");
+                args.add(key.time);
+                args.add(key.time);
+                args.add(key.id);
+            }
+            sql.append(" ORDER BY created_at DESC,id DESC LIMIT ?");
+            args.add(limit + 1);
+            rows = db.queryForList(sql.toString(), args.toArray());
         } else {
-            if (!cursor.isEmpty() && !NOTICE_ID.matcher(cursor).matches()) throw problem(400, "INVALID_ARGUMENT");
+            if (!safeCursor.isEmpty() && !NOTICE_ID.matcher(safeCursor).matches()) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
             rows = db.queryForList("""
                     SELECT * FROM notification WHERE recipient_id=? AND id>? ORDER BY id LIMIT ?
-                    """, actor, cursor, limit + 1);
+                    """, actor, safeCursor, limit + 1);
         }
         var page = rows.subList(0, Math.min(rows.size(), limit));
         String next = null;
