@@ -16,7 +16,6 @@ import java.util.*;
 
 import static io.huaaichat.api.ChatApi.*;
 import static io.huaaichat.api.RoomAccessPolicy.bool;
-import static io.huaaichat.api.RoomAccessPolicy.nullableTime;
 import static io.huaaichat.api.RoomAccessPolicy.time;
 
 /**
@@ -30,7 +29,6 @@ import static io.huaaichat.api.RoomAccessPolicy.time;
 @Transactional(isolation = Isolation.READ_COMMITTED)
 class TopicsController {
     private static final int MAX_TOPIC_NAME_CODE_POINTS = 64;
-    private static final int MAX_CUSTOM_CWD_CODE_POINTS = 1024;
     private static final int MAX_BATCH_MEMBERS = 100;
 
     private final JdbcTemplate db;
@@ -39,16 +37,25 @@ class TopicsController {
     private final RoomMembersCache roomMembers;
     private final RoomSequence roomSequence;
     private final RoomAccessPolicy accessPolicy;
+    private final RoomBotConfigs roomBotConfigs;
+
+    TopicsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
+                     RoomMembersCache roomMembers, RoomSequence roomSequence, RoomAccessPolicy accessPolicy) {
+        this(db, sessions, changes, roomMembers, roomSequence, accessPolicy,
+                new RoomBotConfigs(db, sessions, accessPolicy));
+    }
 
     @Autowired
     TopicsController(JdbcTemplate db, HumanSession sessions, GroupChanges changes,
-                     RoomMembersCache roomMembers, RoomSequence roomSequence, RoomAccessPolicy accessPolicy) {
+                     RoomMembersCache roomMembers, RoomSequence roomSequence, RoomAccessPolicy accessPolicy,
+                     RoomBotConfigs roomBotConfigs) {
         this.db = db;
         this.sessions = sessions;
         this.changes = changes;
         this.roomMembers = roomMembers;
         this.roomSequence = roomSequence;
         this.accessPolicy = accessPolicy;
+        this.roomBotConfigs = roomBotConfigs != null ? roomBotConfigs : new RoomBotConfigs(db, sessions, accessPolicy);
     }
 
     @GetMapping("/rooms/{roomId}/topics")
@@ -62,7 +69,7 @@ class TopicsController {
         }
         String parentRoomType = parentAccess.roomType();
         var rows = db.queryForList("""
-                SELECT t.id, t.parent_room_id, t.name, t.creator_id, t.last_seq, t.created_at, t.updated_at,
+                SELECT t.id, t.parent_room_id, t.name, t.announcement, t.creator_id, t.last_seq, t.created_at, t.updated_at,
                        tm.active AS joined_active, tm.read_seq, tm.last_mention_seq
                 FROM room t
                 LEFT JOIN room_member tm ON tm.room_id = t.id AND tm.user_id = ? AND tm.active = 1
@@ -101,6 +108,9 @@ class TopicsController {
                 item.put("readSeq", readSeq.toString());
                 item.put("lastMentionSeq", lastMentionSeq.toString());
                 item.put("hasUnreadMention", lastMentionSeq.compareTo(readSeq) > 0);
+                if ("GROUP".equals(parentRoomType)) {
+                    item.put("announcement", row.get("announcement"));
+                }
             } else {
                 item.put("hasUnreadMention", false);
             }
@@ -151,14 +161,7 @@ class TopicsController {
                     VALUES (?,?,?,1,1,0,0,0,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
                     """, topicId, entry.getKey(), entry.getValue());
         }
-        for (var entry : initialWorkspaces.entrySet()) {
-            if (entry.getValue() != null) {
-                db.update("""
-                        INSERT INTO topic_bot_workspace(topic_room_id,bot_id,custom_cwd,workspace_generation,updated_by,updated_at)
-                        VALUES (?,?,?,1,?,UTC_TIMESTAMP(3))
-                        """, topicId, entry.getKey(), entry.getValue(), actor);
-            }
-        }
+        roomBotConfigs.insertInitialWorkspaces(topicId, initialWorkspaces, actor);
         if (roomMembers != null) {
             roomMembers.evictAfterCommit(topicId);
         }
@@ -178,6 +181,9 @@ class TopicsController {
                 "hasUnreadMention", false,
                 "updatedAt", time(createdRow.get("updated_at")),
                 "createdAt", time(createdRow.get("created_at")));
+        if ("GROUP".equals(parentType)) {
+            topicView.put("announcement", null);
+        }
         return ResponseEntity.status(201).body(fields("topic", topicView));
     }
 
@@ -190,22 +196,38 @@ class TopicsController {
         if (input == null || !input.isObject()) {
             throw problem(400, "INVALID_ARGUMENT");
         }
-        String newName = topicName(input);
+        boolean hasName = input.has("name");
+        boolean hasAnnouncement = input.has("announcement");
+        if (!hasName && !hasAnnouncement) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        String parsedName = hasName ? topicName(input) : null;
+        String parsedAnnouncement = hasAnnouncement ? GroupPolicy.normalizeAnnouncement(input.get("announcement")) : null;
+
         var topic = requireTopic(tid, true);
         String parentId = (String) topic.get("parent_room_id");
         String parentType = (String) topic.get("parent_room_type");
+        // Authenticate & authorize before checking room type for announcement (MF-3 invariant).
         requireParentMemberAndManagePermission(parentId, parentType, (String) topic.get("creator_id"), actor);
+        if (hasAnnouncement && !"GROUP".equals(parentType)) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
 
-        if (!Objects.equals(newName, topic.get("name"))) {
+        String effectiveName = hasName ? parsedName : (String) topic.get("name");
+        String effectiveAnnouncement = hasAnnouncement ? parsedAnnouncement : (String) topic.get("announcement");
+        if (!Objects.equals(effectiveName, topic.get("name"))
+                || !Objects.equals(effectiveAnnouncement, topic.get("announcement"))) {
             db.update("""
-                    UPDATE room SET name=?,membership_version=membership_version+1,updated_at=UTC_TIMESTAMP(3)
+                    UPDATE room SET name=?,announcement=?,membership_version=membership_version+1,updated_at=UTC_TIMESTAMP(3)
                     WHERE id=?
-                    """, newName, tid);
+                    """, effectiveName, effectiveAnnouncement, tid);
             String version = db.queryForObject("SELECT membership_version FROM room WHERE id=?", String.class, tid);
             changes.topicEvent(parentId, tid, "TOPIC_UPDATED", version);
         }
         var updatedAt = db.queryForObject("SELECT updated_at FROM room WHERE id=?", Object.class, tid);
-        return fields("topicId", tid, "parentRoomId", parentId, "name", newName, "updatedAt", time(updatedAt));
+        return fields("topicId", tid, "parentRoomId", parentId, "name", effectiveName,
+                "announcement", "GROUP".equals(parentType) ? effectiveAnnouncement : null,
+                "updatedAt", time(updatedAt));
     }
 
     @DeleteMapping("/topics/{topicId}")
@@ -396,32 +418,16 @@ class TopicsController {
         String actor = sessions.require(request).userId();
         String tid = identifier(topicId);
         requireTopic(tid, false);
-        accessPolicy.access(tid, actor, false, false);
-
-        var rows = db.queryForList("""
-                SELECT b.bot_id, tw.custom_cwd, tw.workspace_generation, tw.updated_at,
-                       EXISTS (
-                         SELECT 1 FROM bot_task bt
-                         WHERE bt.room_id = ? AND bt.target_bot_id = b.bot_id
-                         LIMIT 1
-                       ) AS has_conversation
-                FROM room_member tm
-                JOIN bot b ON b.bot_id = tm.user_id AND b.owner_id = ? AND b.enabled = 1 AND b.deleted_at IS NULL
-                JOIN account a ON a.id = b.bot_id AND a.status = 'ACTIVE'
-                LEFT JOIN topic_bot_workspace tw ON tw.topic_room_id = tm.room_id AND tw.bot_id = b.bot_id
-                WHERE tm.room_id = ? AND tm.active = 1
-                ORDER BY b.bot_id
-                """, tid, actor, tid);
-
-        List<Map<String, Object>> items = new ArrayList<>(rows.size());
-        for (var row : rows) {
-            Object wsGen = row.get("workspace_generation");
+        RoomAccess access = accessPolicy.access(tid, actor, false, false);
+        List<Map<String, Object>> configs = roomBotConfigs.listOwnedBotConfigs(tid, access, actor);
+        List<Map<String, Object>> items = new ArrayList<>(configs.size());
+        for (var cfg : configs) {
             items.add(fields(
-                    "botId", row.get("bot_id"),
-                    "customCwd", row.get("custom_cwd"),
-                    "workspaceGeneration", wsGen == null ? "1" : wsGen.toString(),
-                    "hasConversation", bool(row.get("has_conversation")),
-                    "updatedAt", nullableTime(row.get("updated_at"))));
+                    "botId", cfg.get("botId"),
+                    "customCwd", cfg.get("customCwd"),
+                    "workspaceGeneration", cfg.get("workspaceGeneration"),
+                    "hasConversation", cfg.get("hasConversation"),
+                    "updatedAt", cfg.get("updatedAt")));
         }
         return fields("topicId", tid, "items", items);
     }
@@ -434,93 +440,18 @@ class TopicsController {
         String actor = sessions.require(request).userId();
         String tid = identifier(topicId);
         String targetBotId = identifier(botId);
-        if (input == null || !input.isObject() || !input.has("customCwd")) {
-            throw problem(400, "INVALID_ARGUMENT");
-        }
-        String newCwd = normalizeCustomCwd(input.get("customCwd"));
-
-        var topic = requireTopic(tid, true);
-        accessPolicy.access(tid, actor, false, false);
-
-        var botRows = db.queryForList("""
-                SELECT b.bot_id, b.owner_id, b.enabled, b.deleted_at, a.status
-                FROM bot b JOIN account a ON a.id = b.bot_id
-                WHERE b.bot_id = ?
-                """, targetBotId);
-        if (botRows.isEmpty() || botRows.getFirst().get("deleted_at") != null
-                || !bool(botRows.getFirst().get("enabled"))
-                || !"ACTIVE".equals(botRows.getFirst().get("status"))) {
-            throw problem(404, "BOT_NOT_FOUND");
-        }
-        if (!actor.equals(botRows.getFirst().get("owner_id"))) {
-            throw problem(403, "TOPIC_PERMISSION_DENIED");
-        }
-
-        String parentId = (String) topic.get("parent_room_id");
-        String parentType = (String) topic.get("parent_room_type");
-        boolean botActiveInTopic = !db.queryForList(
-                "SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1",
-                tid, targetBotId).isEmpty();
-        boolean botActiveInParent = !"GROUP".equals(parentType) || !db.queryForList(
-                "SELECT user_id FROM room_member WHERE room_id=? AND user_id=? AND active=1",
-                parentId, targetBotId).isEmpty();
-        if (!botActiveInTopic || !botActiveInParent) {
-            throw problem(404, "MEMBER_NOT_FOUND");
-        }
-
-        var existing = db.queryForList("""
-                SELECT custom_cwd, workspace_generation, updated_at
-                FROM topic_bot_workspace
-                WHERE topic_room_id=? AND bot_id=?
-                FOR UPDATE
-                """, tid, targetBotId);
-
-        if (existing.isEmpty()) {
-            if (newCwd == null) {
-                return fields(
-                        "topicId", tid,
-                        "botId", targetBotId,
-                        "customCwd", null,
-                        "workspaceGeneration", "1",
-                        "updatedAt", null);
-            }
-            // First non-null PUT after topic creation transitions implicit gen 1 (default dir) -> gen 2,
-            // guaranteeing contextGeneration "<botGen>:w2" so plugin SQLite bot_sessions never collides with "<botGen>".
-            db.update("""
-                    INSERT INTO topic_bot_workspace(topic_room_id,bot_id,custom_cwd,workspace_generation,updated_by,updated_at)
-                    VALUES (?,?,?,2,?,UTC_TIMESTAMP(3))
-                    """, tid, targetBotId, newCwd, actor);
-        } else {
-            var row = existing.getFirst();
-            String oldCwd = (String) row.get("custom_cwd");
-            if (Objects.equals(oldCwd, newCwd)) {
-                return fields(
-                        "topicId", tid,
-                        "botId", targetBotId,
-                        "customCwd", oldCwd,
-                        "workspaceGeneration", row.get("workspace_generation").toString(),
-                        "updatedAt", time(row.get("updated_at")));
-            }
-            // Never DELETE the row on clear; always UPDATE custom_cwd=NULL and increment workspace_generation
-            // so contextGeneration stays "<botGen>:w<wsGen>" and never reverts to an earlier "<botGen>" slot.
-            db.update("""
-                    UPDATE topic_bot_workspace
-                    SET custom_cwd=?, workspace_generation=workspace_generation+1, updated_by=?, updated_at=UTC_TIMESTAMP(3)
-                    WHERE topic_room_id=? AND bot_id=?
-                    """, newCwd, actor, tid, targetBotId);
-        }
-
-        var saved = db.queryForMap("""
-                SELECT custom_cwd, workspace_generation, updated_at
-                FROM topic_bot_workspace
-                WHERE topic_room_id=? AND bot_id=?
-                """, tid, targetBotId);
+        // Pure pre-DB validation: zero DB queries and zero row locks on malformed input or invalid customCwd.
+        RoomBotConfigs.ParsedPatch patch = RoomBotConfigs.parseWorkspaceOnlyPatch(input);
+        // Positive lock order (parent LOCK IN SHARE MODE -> topic FOR UPDATE) then single access check;
+        // missing/dissolved/non-topic/parent-dissolved and non-member unify on 404 ROOM_FORBIDDEN.
+        RoomAccess access = roomBotConfigs.lockTopicAndAuthorize(tid, actor);
+        var saved = roomBotConfigs.upsertResolved(tid, access, targetBotId, actor, patch, "TOPIC_PERMISSION_DENIED");
         return fields(
                 "topicId", tid,
-                "botId", targetBotId,
-                "customCwd", saved.get("custom_cwd"),
-                "workspaceGeneration", saved.get("workspace_generation").toString(),
-                "updatedAt", time(saved.get("updated_at")));
+                "botId", saved.get("botId"),
+                "customCwd", saved.get("customCwd"),
+                "workspaceGeneration", saved.get("workspaceGeneration"),
+                "updatedAt", saved.get("updatedAt"));
     }
 
     private LinkedHashMap<String, String> resolveInitialMembers(String parentId, String parentType,
@@ -626,7 +557,7 @@ class TopicsController {
     private Map<String, Object> requireTopic(String topicId, boolean lock) {
         if (!lock) {
             var rows = db.queryForList("""
-                    SELECT t.id, t.parent_room_id, t.name, t.creator_id, t.last_seq, t.membership_version,
+                    SELECT t.id, t.parent_room_id, t.name, t.announcement, t.creator_id, t.last_seq, t.membership_version,
                            t.dissolved_at, p.room_type AS parent_room_type, p.dissolved_at AS parent_dissolved_at
                     FROM room t
                     LEFT JOIN room p ON p.id = t.parent_room_id
@@ -668,7 +599,7 @@ class TopicsController {
         String parentRoomType = (String) parentRows.getFirst().get("room_type");
 
         var topicRows = db.queryForList("""
-                SELECT id, parent_room_id, name, creator_id, last_seq, membership_version, dissolved_at
+                SELECT id, parent_room_id, name, announcement, creator_id, last_seq, membership_version, dissolved_at
                 FROM room
                 WHERE id = ? AND room_type = 'TOPIC' AND dissolved_at IS NULL
                 FOR UPDATE
@@ -736,53 +667,7 @@ class TopicsController {
         return trimmed;
     }
 
-    private static boolean isEcmaTrimWhitespace(int cp) {
-        return cp == 0xFEFF
-                || cp == 0x2028
-                || cp == 0x2029
-                || Character.getType(cp) == Character.SPACE_SEPARATOR;
-    }
-
-    private static String trimEcmaWhitespace(String raw) {
-        int start = 0;
-        int end = raw.length();
-        while (start < end) {
-            int cp = raw.codePointAt(start);
-            if (!isEcmaTrimWhitespace(cp)) {
-                break;
-            }
-            start += Character.charCount(cp);
-        }
-        while (end > start) {
-            int cp = raw.codePointBefore(end);
-            if (!isEcmaTrimWhitespace(cp)) {
-                break;
-            }
-            end -= Character.charCount(cp);
-        }
-        return raw.substring(start, end);
-    }
-
     static String normalizeCustomCwd(JsonNode node) {
-        if (node == null || node.isNull()) {
-            return null;
-        }
-        if (!node.isTextual()) {
-            throw problem(400, "INVALID_ARGUMENT");
-        }
-        String raw = node.textValue();
-        // Reject all Unicode CONTROL code points (C0 U+0000..U+001F, DEL U+007F, C1 U+0080..U+009F incl. U+0085 NEL)
-        // before trimming so control characters never slip through.
-        if (raw.codePoints().anyMatch(cp -> Character.getType(cp) == Character.CONTROL)) {
-            throw problem(400, "WORKSPACE_PATH_INVALID");
-        }
-        String trimmed = trimEcmaWhitespace(raw);
-        if (trimmed.isEmpty()) {
-            return null;
-        }
-        if (trimmed.codePointCount(0, trimmed.length()) > MAX_CUSTOM_CWD_CODE_POINTS) {
-            throw problem(400, "WORKSPACE_PATH_INVALID");
-        }
-        return trimmed;
+        return RoomBotConfigs.normalizeCustomCwd(node);
     }
 }

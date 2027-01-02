@@ -153,7 +153,7 @@ class TopicsAnd7dHistoryDatabaseTest {
     @BeforeEach
     void resetState() {
         redis.getConnectionFactory().getConnection().serverCommands().flushDb();
-        db.update("DELETE FROM topic_bot_workspace");
+        db.update("DELETE FROM room_bot_config");
         db.update("DELETE FROM attachment");
         db.update("DELETE FROM bot_task");
         db.update("DELETE FROM chat_message");
@@ -550,7 +550,7 @@ class TopicsAnd7dHistoryDatabaseTest {
                 json.valueToTree(fields("customCwd", "   ")), humanReq("u_owner"));
         assertThat(putClear.get("customCwd")).isNull();
         assertThat(putClear.get("workspaceGeneration")).isEqualTo("4");
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM topic_bot_workspace WHERE topic_room_id=? AND bot_id='bot_1'",
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM room_bot_config WHERE room_id=? AND bot_id='bot_1'",
                 Integer.class, t1)).isEqualTo(1);
 
         Map<String, Object> trigD = sendAndCaptureTrigger(t1, "u_owner", "@bot_1 round 4", List.of("bot_1"));
@@ -722,7 +722,7 @@ class TopicsAnd7dHistoryDatabaseTest {
                 assertThat(resp.get("workspaceGeneration")).isEqualTo("2");
             }
             assertThat(db.queryForObject(
-                    "SELECT workspace_generation FROM topic_bot_workspace WHERE topic_room_id=? AND bot_id=?",
+                    "SELECT workspace_generation FROM room_bot_config WHERE room_id=? AND bot_id=?",
                     Long.class, topicSame, "bot_1")).isEqualTo(2L);
 
             // Case B: 6 concurrent threads racing to do the first PUT with distinct paths -> zero DuplicateKeyException, deterministic 2..7.
@@ -750,7 +750,7 @@ class TopicsAnd7dHistoryDatabaseTest {
             }
             assertThat(seenGens).containsExactlyInAnyOrder("2", "3", "4", "5", "6", "7");
             assertThat(db.queryForObject(
-                    "SELECT workspace_generation FROM topic_bot_workspace WHERE topic_room_id=? AND bot_id=?",
+                    "SELECT workspace_generation FROM room_bot_config WHERE room_id=? AND bot_id=?",
                     Long.class, topicDistinct, "bot_1")).isEqualTo(7L);
         } finally {
             pool.shutdownNow();

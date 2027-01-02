@@ -98,4 +98,23 @@ final class GroupPolicy {
         }
         return seconds;
     }
+
+    static final int MAX_ANNOUNCEMENT_CODE_POINTS = 500;
+
+    static String normalizeAnnouncement(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        if (!node.isTextual()) {
+            throw ChatApi.problem(400, "INVALID_ARGUMENT");
+        }
+        String trimmed = node.textValue().trim();
+        if (trimmed.isEmpty() || trimmed.isBlank()) {
+            return null;
+        }
+        if (trimmed.codePointCount(0, trimmed.length()) > MAX_ANNOUNCEMENT_CODE_POINTS) {
+            throw ChatApi.problem(400, "INVALID_ARGUMENT");
+        }
+        return trimmed;
+    }
 }

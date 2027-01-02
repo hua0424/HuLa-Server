@@ -242,10 +242,12 @@ class BotTasks {
             ensureNoInFlightLegacy(room, sender, senderEpoch, mentions);
         }
         var enqueued = new ArrayList<EnqueuedBotTask>();
+        var roomMeta = RoomBotConfigs.loadRoomMeta(db, room);
         for (String actor : mentions.stream().sorted().toList()) {
             var instance = bot(actor, false);
             if (!Hosts.enabled(instance)) continue;
-            boolean missing = instance.get("framework_id") == null;
+            var effective = RoomBotConfigs.resolveEffective(db, roomMeta, actor, instance);
+            boolean missing = effective.frameworkId() == null;
             String host = str(instance, "host_id");
             String epoch = null;
             String delivery = id("del_");
@@ -307,12 +309,18 @@ class BotTasks {
     void triggers(String eventId, JsonNode message, Map<String, List<Map<String, Object>>> batches) {
         for (var task : db.queryForList("""
                 SELECT t.*, r.room_type, r.parent_room_id, pr.room_type AS parent_room_type,
-                       tw.custom_cwd, tw.workspace_generation
+                       rc.custom_cwd, rc.framework_id AS room_framework_id, rc.model_id AS room_model_id,
+                       rc.reasoning_effort AS room_reasoning_effort, rc.config_generation, rc.workspace_generation,
+                       pc.custom_cwd AS parent_custom_cwd, pc.framework_id AS parent_framework_id,
+                       pc.model_id AS parent_model_id, pc.reasoning_effort AS parent_reasoning_effort,
+                       pc.config_generation AS parent_config_generation, pc.workspace_generation AS parent_workspace_generation
                 FROM bot_task t
                 JOIN room r ON r.id=t.room_id AND r.dissolved_at IS NULL
                 LEFT JOIN room pr ON r.room_type='TOPIC' AND pr.id=r.parent_room_id
-                LEFT JOIN topic_bot_workspace tw ON r.room_type='TOPIC'
-                  AND tw.topic_room_id=r.id AND tw.bot_id=t.target_bot_id
+                LEFT JOIN room_bot_config rc ON r.room_type IN ('GROUP','TOPIC')
+                  AND rc.room_id=r.id AND rc.bot_id=t.target_bot_id
+                LEFT JOIN room_bot_config pc ON r.room_type='TOPIC' AND pr.room_type='GROUP'
+                  AND pc.room_id=pr.id AND pc.bot_id=t.target_bot_id
                 WHERE t.message_id=? AND t.state='PENDING_HANDOVER'
                   AND handover_deadline>=UTC_TIMESTAMP(3)
                   AND (r.room_type<>'TOPIC' OR (pr.id IS NOT NULL AND pr.dissolved_at IS NULL))
@@ -336,7 +344,8 @@ class BotTasks {
             }
             String roomType = str(task, "room_type");
             boolean isTopic = "TOPIC".equals(roomType);
-            String effectiveRoomType = isTopic ? str(task, "parent_room_type") : roomType;
+            String parentRoomType = isTopic ? str(task, "parent_room_type") : null;
+            String effectiveRoomType = isTopic ? parentRoomType : roomType;
             boolean group = "GROUP".equals(effectiveRoomType);
             String topicId = isTopic ? str(task, "room_id") : null;
             String groupId = isTopic ? str(task, "parent_room_id") : str(task, "room_id");
@@ -349,23 +358,35 @@ class BotTasks {
                     scope.put("topicId", topicId);
                 }
             }
+            EffectiveBotConfig.ConfigLayer groupCfg;
+            EffectiveBotConfig.ConfigLayer topicCfg;
+            if (isTopic) {
+                topicCfg = EffectiveBotConfig.ConfigLayer.fromPrefixedRow(task, "", "room_");
+                groupCfg = "GROUP".equals(parentRoomType)
+                        ? EffectiveBotConfig.ConfigLayer.fromPrefixedRow(task, "parent_", "parent_")
+                        : null;
+            } else if ("GROUP".equals(roomType)) {
+                groupCfg = EffectiveBotConfig.ConfigLayer.fromPrefixedRow(task, "", "room_");
+                topicCfg = null;
+            } else {
+                groupCfg = null;
+                topicCfg = null;
+            }
+            EffectiveBotConfig effective = EffectiveBotConfig.resolve(instance, groupCfg, topicCfg);
             String botGen = instance.get("context_generation").toString();
-            Object rawWsGen = isTopic ? task.get("workspace_generation") : null;
-            long wsGen = rawWsGen instanceof Number n ? n.longValue()
-                    : rawWsGen != null ? Long.parseLong(rawWsGen.toString()) : 1L;
-            String contextGeneration = wsGen > 1L ? botGen + ":w" + wsGen : botGen;
-            String customCwd = isTopic ? str(task, "custom_cwd") : null;
+            String contextGeneration = EffectiveBotConfig.synthesizeContextGeneration(
+                    botGen, isTopic, groupCfg, topicCfg);
 
             var payload = fields("deliveryId", task.get("delivery_id"), "roomId", task.get("room_id"),
                     "botId", actor, "connectionEpoch", expected, "scope", scope,
-                    "ownerAccountId", instance.get("owner_id"), "frameworkId", instance.get("framework_id"),
-                    "modelId", instance.get("model_id"), "reasoningEffort", instance.get("reasoning_effort"),
+                    "ownerAccountId", instance.get("owner_id"), "frameworkId", effective.frameworkId(),
+                    "modelId", effective.modelId(), "reasoningEffort", effective.reasoningEffort(),
                     "persona", instance.get("persona"), "contextGeneration", contextGeneration,
                     "targetMemberEpoch", task.get("target_member_epoch").toString(),
                     "handoverDeadline", RoomAccessPolicy.time(task.get("handover_deadline")),
                     "triggerUserId", task.get("trigger_user_id"), "message", view);
-            if (customCwd != null) {
-                payload.put("customCwd", customCwd);
+            if (effective.customCwd() != null) {
+                payload.put("customCwd", effective.customCwd());
             }
             routes.deliverHost(eventId, host, expected, "bot.trigger", payload, batches);
         }

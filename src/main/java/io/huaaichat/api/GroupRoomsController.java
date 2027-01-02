@@ -81,16 +81,21 @@ class GroupRoomsController {
         GroupPolicy.requireCanEditGroup(actorRole);
         String name = input.has("name") ? name(input) : (String) group.get("name");
         String avatar = input.has("avatarUrl") ? avatars.avatarUrl(input) : (String) group.get("avatar_url");
+        String announcement = input.has("announcement")
+                ? GroupPolicy.normalizeAnnouncement(input.get("announcement"))
+                : (String) group.get("announcement");
         boolean currentAllMuted = bool(group.get("all_muted"));
         boolean allMuted = hasAllMuted ? requireBoolean(input, "allMuted") : currentAllMuted;
         String version = group.get("membership_version").toString();
         if (!Objects.equals(name, group.get("name"))
                 || !Objects.equals(avatar, group.get("avatar_url"))
+                || !Objects.equals(announcement, group.get("announcement"))
                 || allMuted != currentAllMuted) {
-            db.update("UPDATE room SET name=?,avatar_url=?,all_muted=? WHERE id=?", name, avatar, allMuted, room);
+            db.update("UPDATE room SET name=?,avatar_url=?,announcement=?,all_muted=? WHERE id=?",
+                    name, avatar, announcement, allMuted, room);
             version = changed(room, "ROOM_UPDATED", null);
         }
-        return fields("roomId", room, "name", name, "avatarUrl", avatar,
+        return fields("roomId", room, "name", name, "avatarUrl", avatar, "announcement", announcement,
                 "allMuted", allMuted, "membershipVersion", version);
     }
 
@@ -214,6 +219,64 @@ class GroupRoomsController {
             changes.roomEvent(room, "MEMBER_PROFILE_CHANGED", null, (String) null);
         }
         return fields("roomId", room, "memberEpoch", access.epoch().toString(), "nicknameInRoom", nickname);
+    }
+
+    @PatchMapping("/rooms/{room}/members/{botId}/nickname")
+    Map<String, Object> botNickname(@PathVariable String room,
+                                    @PathVariable String botId,
+                                    @RequestBody JsonNode input,
+                                    HttpServletRequest request) {
+        String actor = sessions.require(request).userId();
+        String roomId = identifier(room);
+        String targetBotId = identifier(botId);
+        if (input == null || !input.isObject() || !input.has("nicknameInRoom")) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        JsonNode nickNode = input.get("nicknameInRoom");
+        String nickname;
+        if (nickNode == null || nickNode.isNull()) {
+            nickname = null;
+        } else {
+            if (!nickNode.isTextual() || nickNode.textValue().codePointCount(0, nickNode.textValue().length()) > 64) {
+                throw problem(400, "INVALID_ARGUMENT");
+            }
+            String trimmed = nickNode.textValue().trim();
+            nickname = trimmed.isEmpty() ? null : nickNode.textValue();
+        }
+        group(roomId, false);
+        String actorRole = activeRole(roomId, actor);
+        // Lock ONLY the single room_member row (never join account/bot under FOR UPDATE).
+        var memberRows = db.queryForList("""
+                SELECT nickname_in_room
+                FROM room_member
+                WHERE room_id = ? AND user_id = ? AND active = 1
+                FOR UPDATE
+                """, roomId, targetBotId);
+        if (memberRows.isEmpty()) {
+            throw problem(404, "MEMBER_NOT_FOUND");
+        }
+        // Plain unlocked reads for account.account_type and bot.owner_id.
+        var accountTypes = db.queryForList(
+                "SELECT account_type FROM account WHERE id = ?",
+                String.class, targetBotId);
+        if (accountTypes.isEmpty() || !"BOT".equals(accountTypes.getFirst())) {
+            throw problem(400, "INVALID_ARGUMENT");
+        }
+        var botOwners = db.queryForList(
+                "SELECT owner_id FROM bot WHERE bot_id = ?",
+                String.class, targetBotId);
+        String botOwnerId = botOwners.isEmpty() ? null : botOwners.getFirst();
+        if (!actor.equals(botOwnerId) && !GroupPolicy.isManager(actorRole)) {
+            throw problem(403, "GROUP_PERMISSION_DENIED");
+        }
+        if (!Objects.equals(nickname, memberRows.getFirst().get("nickname_in_room"))) {
+            db.update("""
+                    UPDATE room_member SET nickname_in_room=?,updated_at=UTC_TIMESTAMP(3)
+                    WHERE room_id=? AND user_id=? AND active=1
+                    """, nickname, roomId, targetBotId);
+            changes.roomEvent(roomId, "MEMBER_PROFILE_CHANGED", null, (String) null);
+        }
+        return fields("roomId", roomId, "userId", targetBotId, "nicknameInRoom", nickname);
     }
 
     @PostMapping("/rooms/{room}/invites")
@@ -632,6 +695,16 @@ class GroupRoomsController {
         }
         if (roomMembers != null) roomMembers.evictAfterCommit(room);
         changes.expireInvites("room_id=? AND inviter_id=?", room, actor);
+        var allChildTopics = db.queryForList("""
+                SELECT id FROM room WHERE parent_room_id=? AND room_type='TOPIC' ORDER BY id
+                """, String.class, room);
+        var configRooms = new java.util.ArrayList<Object>(allChildTopics.size() + 2);
+        configRooms.add(actor);
+        configRooms.add(room);
+        configRooms.addAll(allChildTopics);
+        String configPlaceholders = String.join(",", java.util.Collections.nCopies(allChildTopics.size() + 1, "?"));
+        db.update("DELETE FROM room_bot_config WHERE bot_id=? AND room_id IN (" + configPlaceholders + ")",
+                configRooms.toArray());
         return changed(room, reason, actor);
     }
 

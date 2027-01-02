@@ -172,7 +172,7 @@ class DirectRoomsController {
         pageArgs.add(limit + 1);
         String sql = includeHumanDetails
                 ? """
-                  SELECT r.id,r.updated_at,r.room_type,r.name,r.avatar_url,r.owner_id,r.all_muted,r.membership_version,r.last_seq,
+                  SELECT r.id,r.updated_at,r.room_type,r.name,r.avatar_url,r.announcement,r.owner_id,r.all_muted,r.membership_version,r.last_seq,
                     me.role,me.speak_muted_until,me.member_epoch,me.read_seq,
                     me.join_after_seq,me.pinned,me.muted,UTC_TIMESTAMP(3) AS db_now,peer.user_id AS peer_id,
                     IF(f.pair_low_id=me.user_id,f.low_remark,f.high_remark) AS remark,
@@ -270,6 +270,9 @@ class DirectRoomsController {
             if ("GROUP".equals(roomType)) {
                 item.put("name", row.get("name"));
                 item.put("avatarUrl", row.get("avatar_url"));
+                if (includeHumanDetails) {
+                    item.put("announcement", row.get("announcement"));
+                }
                 item.put("ownerId", row.get("owner_id"));
                 item.put("myRole", row.get("role"));
                 item.put("allMuted", bool(row.get("all_muted")));
